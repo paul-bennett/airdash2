@@ -1,0 +1,6 @@
+# RFC 5997 - Use of Status-Server Packets in the RADIUS Protocol
+# Status-Server uses packet code 12 and requires Message-Authenticator (80).
+# Packet-Type metadata values for Status-Server / Status-Client.
+
+DEFINE	Packet-Type-Status-Server	12
+DEFINE	Packet-Type-Status-Client	13

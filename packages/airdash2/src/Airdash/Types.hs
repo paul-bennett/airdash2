@@ -1,0 +1,304 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+module Airdash.Types
+  ( TargetId (..)
+  , ClientId (..)
+  , PeerAddr (..)
+  , TransportKind (..)
+  , ListenerRole (..)
+  , TlsConfig (..)
+  , HealthCheckConfig (..)
+  , defaultHealthCheckConfig
+  , ClientDef (..)
+  , UpstreamDef (..)
+  , upstreamSecret
+  , IncomingRequest (..)
+  , RequestContext (..)
+  , UpstreamOutcome (..)
+  , LogLevel (..)
+  , ResponsePolicy (..)
+  , AttrMergePolicy (..)
+  , PostDecisionMode (..)
+  , FanOutState (..)
+  , MuxPlan (..)
+  , PacketDecision (..)
+  , TargetHealth (..)
+  , isPositiveResponse
+  ) where
+
+import Data.Aeson (FromJSON (..), ToJSON (..), withObject, withText, (.!=), (.:), (.:?))
+import Data.Text (Text)
+import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
+import GHC.Generics (Generic)
+import Data.Hashable (Hashable)
+import Network.Radius'.Types
+
+newtype TargetId = TargetId {unTargetId :: Text}
+  deriving stock (Eq, Ord, Show, Generic)
+  deriving newtype (Hashable, FromJSON, ToJSON)
+
+newtype ClientId = ClientId {unClientId :: Text}
+  deriving stock (Eq, Ord, Show, Generic)
+  deriving newtype (Hashable, FromJSON, ToJSON)
+
+data PeerAddr = PeerAddr
+  { paHost :: !Text
+  , paPort :: !Int
+  }
+  deriving stock (Eq, Ord, Show, Generic)
+
+data TransportKind
+  = TransportUDP
+  | TransportTCP
+  | TransportRadSec
+  deriving stock (Eq, Ord, Show, Generic)
+
+instance FromJSON TransportKind where
+  parseJSON = withText "TransportKind" $ \t ->
+    case T.toLower t of
+      "udp" -> pure TransportUDP
+      "tcp" -> pure TransportTCP
+      "radsec" -> pure TransportRadSec
+      "tls" -> pure TransportRadSec
+      other -> fail ("Unknown transport kind: " <> T.unpack other)
+
+instance ToJSON TransportKind where
+  toJSON TransportUDP = toJSON ("udp" :: Text)
+  toJSON TransportTCP = toJSON ("tcp" :: Text)
+  toJSON TransportRadSec = toJSON ("radsec" :: Text)
+
+data ListenerRole
+  = RoleAuth
+  | RoleAcct
+  | RoleCoA
+  | RoleRadSec
+  deriving stock (Eq, Ord, Show, Generic)
+
+instance FromJSON ListenerRole where
+  parseJSON = withText "ListenerRole" $ \t ->
+    case T.toLower t of
+      "auth" -> pure RoleAuth
+      "acct" -> pure RoleAcct
+      "accounting" -> pure RoleAcct
+      "coa" -> pure RoleCoA
+      "dyna" -> pure RoleCoA
+      "radsec" -> pure RoleRadSec
+      other -> fail ("Unknown listener role: " <> T.unpack other)
+
+instance ToJSON ListenerRole where
+  toJSON RoleAuth = toJSON ("auth" :: Text)
+  toJSON RoleAcct = toJSON ("acct" :: Text)
+  toJSON RoleCoA = toJSON ("coa" :: Text)
+  toJSON RoleRadSec = toJSON ("radsec" :: Text)
+
+data TlsConfig = TlsConfig
+  { tlsCertFile :: !(Maybe FilePath)
+  , tlsKeyFile :: !(Maybe FilePath)
+  , tlsCaFile :: !(Maybe FilePath)
+  , tlsRequireClientCert :: !Bool
+  , tlsInsecureSkipVerify :: !Bool
+  , tlsServerName :: !(Maybe String)
+  }
+  deriving stock (Eq, Show, Generic)
+
+instance FromJSON TlsConfig where
+  parseJSON = withObject "TlsConfig" $ \o ->
+    TlsConfig
+      <$> o .:? "cert_file"
+      <*> o .:? "key_file"
+      <*> o .:? "ca_file"
+      <*> o .:? "require_client_cert" .!= False
+      <*> o .:? "insecure_skip_verify" .!= False
+      <*> o .:? "server_name"
+
+data HealthCheckConfig = HealthCheckConfig
+  { hcEnabled :: !Bool
+  , hcIntervalMs :: !Int
+  , hcTimeoutMs :: !Int
+  , hcUnhealthyThreshold :: !Int
+  , hcRevivalCount :: !Int
+  }
+  deriving stock (Eq, Show, Generic)
+
+defaultHealthCheckConfig :: HealthCheckConfig
+defaultHealthCheckConfig = HealthCheckConfig False 5000 2000 3 2
+
+instance FromJSON HealthCheckConfig where
+  parseJSON = withObject "HealthCheckConfig" $ \o ->
+    HealthCheckConfig
+      <$> o .:? "enabled" .!= False
+      <*> o .:? "interval_ms" .!= 5000
+      <*> o .:? "timeout_ms" .!= 2000
+      <*> o .:? "unhealthy_threshold" .!= 3
+      <*> o .:? "revival_count" .!= 2
+
+data ClientDef = ClientDef
+  { cdId :: !ClientId
+  , cdName :: !Text
+  , cdAddress :: !Text
+  -- ^ IPv4 address, CIDR (e.g., @"10.0.0.0/8"@), or @"*"@ wildcard.
+  , cdSecret :: !SharedSecret
+  }
+  deriving stock (Eq, Show, Generic)
+
+instance FromJSON ClientDef where
+  parseJSON = withObject "ClientDef" $ \o ->
+    ClientDef
+      <$> o .: "id"
+      <*> o .:? "name" .!= "unnamed-client"
+      <*> o .: "address"
+      <*> (SharedSecret . TE.encodeUtf8 <$> o .: "secret")
+
+data UpstreamDef = UpstreamDef
+  { udId :: !TargetId
+  , udHost :: !String
+  , udPort :: !Int
+  , udTransport :: !TransportKind
+  , udSecret :: !(Maybe SharedSecret)
+  -- ^ Defaults to @"radsec"@ per RFC 6614 §3.4.3 for RadSec.
+  , udTimeoutMs :: !Int
+  , udRetries :: !Int
+  , udMinPoolSize :: !Int
+  , udMaxPoolSize :: !Int
+  , udTls :: !(Maybe TlsConfig)
+  , udStatusServerProbe :: !HealthCheckConfig
+  }
+  deriving stock (Eq, Show, Generic)
+
+instance FromJSON UpstreamDef where
+  parseJSON = withObject "UpstreamDef" $ \o -> do
+    mSecTxt <- o .:? "secret"
+    mProbe <- o .:? "status_server_probe"
+    mHc <- o .:? "health_check"
+    let hc = maybe (maybe defaultHealthCheckConfig id mHc) id mProbe
+    UpstreamDef
+      <$> o .: "id"
+      <*> o .: "host"
+      <*> o .: "port"
+      <*> o .:? "transport" .!= TransportUDP
+      <*> pure (SharedSecret . TE.encodeUtf8 <$> mSecTxt)
+      <*> o .:? "timeout_ms" .!= 3000
+      <*> o .:? "retries" .!= 1
+      <*> o .:? "min_pool_size" .!= 1
+      <*> o .:? "max_pool_size" .!= 8
+      <*> o .:? "tls"
+      <*> pure hc
+
+upstreamSecret :: UpstreamDef -> SharedSecret
+upstreamSecret ud =
+  case (udSecret ud, udTransport ud) of
+    (Just s, _) -> s
+    (Nothing, TransportRadSec) -> SharedSecret "radsec"
+    (Nothing, _) -> SharedSecret ""
+
+data IncomingRequest = IncomingRequest
+  { irPeer :: !PeerAddr
+  , irTransport :: !TransportKind
+  , irRole :: !ListenerRole
+  , irPacket :: !Packet
+  }
+  deriving stock (Eq, Show, Generic)
+
+data RequestContext = RequestContext
+  { rcClient :: !ClientDef
+  , rcPeer :: !PeerAddr
+  , rcTransport :: !TransportKind
+  , rcRole :: !ListenerRole
+  }
+  deriving stock (Eq, Show, Generic)
+
+data UpstreamOutcome
+  = OutcomeOk !TargetId !Packet !Double
+  | OutcomeErr !TargetId !Text
+  deriving stock (Eq, Show, Generic)
+
+data LogLevel
+  = LogDebug
+  | LogInfo
+  | LogWarn
+  | LogError
+  deriving stock (Eq, Ord, Show, Enum, Bounded, Generic)
+
+-- | Attribute merging strategy for multi-target responses.
+data AttrMergePolicy
+  = MergeFromPrimary
+  | MergePreferOrder
+  | MergeConcatAll
+  | MergeCustom ([Packet] -> [RawAvp])
+
+instance Show AttrMergePolicy where
+  show MergeFromPrimary = "MergeFromPrimary"
+  show MergePreferOrder = "MergePreferOrder"
+  show MergeConcatAll = "MergeConcatAll"
+  show (MergeCustom _) = "MergeCustom <fn>"
+
+-- | Streaming fan-out response policy (aligned with implementation_plan.md).
+data ResponsePolicy
+  = PrimaryOnly !TargetId
+  | AllAck
+  | Quorum !Int !AttrMergePolicy
+  | FirstResponse
+  | FirstAccept
+  | AllAccept !AttrMergePolicy
+  | CustomPolicy (FanOutState -> Maybe Packet)
+
+instance Show ResponsePolicy where
+  show (PrimaryOnly t) = "PrimaryOnly " <> show t
+  show AllAck = "AllAck"
+  show (Quorum k m) = "Quorum " <> show k <> " " <> show m
+  show FirstResponse = "FirstResponse"
+  show FirstAccept = "FirstAccept"
+  show (AllAccept m) = "AllAccept " <> show m
+  show (CustomPolicy _) = "CustomPolicy <fn>"
+
+-- | Post-decision lifecycle for remaining in-flight upstream legs.
+data PostDecisionMode
+  = CancelRemaining
+  | DrainInBackground !Int
+  -- ^ Bounded concurrency limit for background shadow drainers.
+  deriving stock (Eq, Show, Generic)
+
+-- | Incremental streaming state fed to 'ResponsePolicy'.
+data FanOutState = FanOutState
+  { fosTargets :: ![TargetId]
+  , fosResponses :: ![(TargetId, Packet)]
+  , fosErrors :: ![(TargetId, Text)]
+  , fosCompleted :: !Bool
+  }
+  deriving stock (Eq, Show, Generic)
+
+-- | Full multiplexing dispatch plan.
+data MuxPlan = MuxPlan
+  { mpTargets :: ![TargetId]
+  , mpResponsePolicy :: !ResponsePolicy
+  , mpPostDecision :: !PostDecisionMode
+  , mpRequestPacket :: !Packet
+  , mpStripDecoration :: !Bool
+  , mpUseStatePinning :: !Bool
+  , mpAddProxyState :: !Bool
+  }
+  deriving stock (Show)
+
+-- | Pure policy decision returned by @Policy = Packet -> RadiusM PacketDecision@.
+data PacketDecision
+  = DecisionAccept ![RawAvp]
+  | DecisionReject ![RawAvp]
+  | DecisionRespond !Packet
+  | DecisionMux !MuxPlan
+  | DecisionDrop !Text
+  deriving stock (Show)
+
+-- | RFC 5997 upstream health state machine.
+data TargetHealth
+  = TargetHealthy
+  | TargetZombie !Int
+  | TargetDead
+  deriving stock (Eq, Ord, Show, Generic)
+
+isPositiveResponse :: PacketCode -> Bool
+isPositiveResponse AccessAccept = True
+isPositiveResponse AccountingResponse = True
+isPositiveResponse DisconnectAck = True
+isPositiveResponse CoAAck = True
+isPositiveResponse _ = False

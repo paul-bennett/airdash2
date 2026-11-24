@@ -1,0 +1,110 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+module Main (main) where
+
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
+import Data.List (sortOn)
+import Data.Map.Strict qualified as Map
+import Data.Text qualified as T
+import Data.Text.IO qualified as TIO
+import Network.ProtoDict
+import Options.Applicative
+import System.Exit (exitFailure)
+import System.IO (stderr)
+import System.Posix.Signals qualified as Sig
+import Airdash.Config
+import Airdash.Server
+
+data CliOpts
+  = OptServe !FilePath
+  | OptCheckConfig !FilePath
+  | OptDumpDict !FilePath
+  | OptVersion
+
+cliParser :: Parser CliOpts
+cliParser =
+  (OptCheckConfig <$> strOption (long "check-config" <> metavar "FILE" <> help "Validate a YAML configuration file and exit"))
+    <|> (OptDumpDict <$> strOption (long "dump-dictionary" <> metavar "FILE" <> help "Load config dictionaries and dump compiled attributes"))
+    <|> flag' OptVersion (long "version" <> short 'v' <> help "Print Airdash2 version")
+    <|> (OptServe <$> strOption (long "config" <> short 'c' <> metavar "FILE" <> help "Run Airdash2 with the given YAML config file"))
+
+main :: IO ()
+main = do
+  opts <-
+    execParser
+      ( info
+          (cliParser <**> helper)
+          (fullDesc <> progDesc "Airdash2 — High-Performance Multiplexing RADIUS Server (UDP, TCP, RadSec)")
+      )
+  case opts of
+    OptVersion ->
+      putStrLn "airdash2 0.1.0.0"
+    OptCheckConfig cfgPath -> do
+      eCfg <- loadConfigFile cfgPath
+      case eCfg of
+        Left err -> do
+          TIO.hPutStrLn stderr ("Invalid configuration: " <> err)
+          exitFailure
+        Right cfg -> do
+          eDict <- loadConfiguredDictionaries cfg
+          case eDict of
+            Left err -> do
+              TIO.hPutStrLn stderr ("Dictionary error: " <> err)
+              exitFailure
+            Right dict -> do
+              putStrLn ("Configuration OK: " <> cfgPath)
+              putStrLn ("  Listeners:   " <> show (length (cfgListeners cfg)))
+              putStrLn ("  Clients:     " <> show (length (cfgClients cfg)))
+              putStrLn ("  Upstreams:   " <> show (length (cfgUpstreams cfg)))
+              putStrLn ("  Routes:      " <> show (length (cfgRoutes cfg)))
+              putStrLn ("  Attributes:  " <> show (length (allAttributes dict)))
+              putStrLn ("  Encrypted:   " <> show (Map.size (dictEncryptedMap dict)))
+    OptDumpDict cfgPath -> do
+      eCfg <- loadConfigFile cfgPath
+      cfg <- case eCfg of
+        Left err -> TIO.hPutStrLn stderr ("Invalid configuration: " <> err) >> exitFailure
+        Right c -> pure c
+      eDict <- loadConfiguredDictionaries cfg
+      dict <- case eDict of
+        Left err -> TIO.hPutStrLn stderr ("Dictionary error: " <> err) >> exitFailure
+        Right d -> pure d
+      let attrs = sortOn (\a -> (adOid a, adName a)) (allAttributes dict)
+      putStrLn ("# Compiled Dictionary (" <> show (length attrs) <> " attributes, " <> show (length (allVendors dict)) <> " vendors)")
+      mapM_
+        ( \a ->
+            putStrLn
+              ( T.unpack (adName a)
+                  <> "\t"
+                  <> show (adOid a)
+                  <> "\t"
+                  <> show (adType a)
+                  <> (if flagEncrypt (adFlags a) /= EncryptNone then "\t" <> show (flagEncrypt (adFlags a)) else "")
+              )
+        )
+        attrs
+    OptServe cfgPath -> do
+      eCfg <- loadConfigFile cfgPath
+      cfg <- case eCfg of
+        Left err -> TIO.hPutStrLn stderr ("Failed to load config: " <> err) >> exitFailure
+        Right c -> pure c
+      eSrv <- runServerFromConfig cfg
+      srv <- case eSrv of
+        Left err -> TIO.hPutStrLn stderr ("Failed to start Airdash2: " <> err) >> exitFailure
+        Right s -> pure s
+      putStrLn ("Airdash2 started. Bound listeners: " <> show (Map.toList (serverBoundPorts srv)))
+      shutdownVar <- newEmptyMVar
+      _ <- Sig.installHandler Sig.sigINT (Sig.CatchOnce (putMVar shutdownVar ())) Nothing
+      _ <- Sig.installHandler Sig.sigTERM (Sig.CatchOnce (putMVar shutdownVar ())) Nothing
+      _ <-
+        Sig.installHandler
+          Sig.sigHUP
+          ( Sig.Catch $ do
+              res <- reloadServerFromFile srv cfgPath
+              case res of
+                Left err -> TIO.hPutStrLn stderr ("Hot-reload failed: " <> err)
+                Right gen -> putStrLn ("Hot-reloaded configuration (generation " <> show gen <> ")")
+          )
+          Nothing
+      takeMVar shutdownVar
+      putStrLn "Shutting down Airdash2..."
+      stopServer srv

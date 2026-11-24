@@ -1,0 +1,256 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+module Airdash.Transport.UDP
+  ( -- * UDP Listener (with SO_REUSEADDR & tuned SO_RCVBUF/SO_SNDBUF)
+    startUdpListener
+  , sockAddrToPeer
+
+    -- * Auto-Scaling Multi-Socket UDP Upstream Pool (>256 concurrent IDs)
+  , UdpClientPool
+  , newUdpClientPool
+  , closeUdpClientPool
+  , sendViaUdpPool
+  , udpPoolSlotCount
+  ) where
+
+import Control.Concurrent.Async (Async, async, cancel)
+import Control.Concurrent.STM
+import Control.Exception (SomeException, bracket, catch, try)
+import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
+import Data.IntMap.Strict (IntMap)
+import Data.IntMap.Strict qualified as IntMap
+import Data.Text (Text)
+import Data.Text qualified as T
+import Network.Radius'.Types (Packet (..), PacketId)
+import Network.Radius'.Wire (decodePacket, encodePacket)
+import Network.Socket (AddrInfo (..), SockAddr (..), Socket, SocketType (..))
+import Network.Socket qualified as Sock
+import Network.Socket.ByteString qualified as SB
+import System.Timeout (timeout)
+import Airdash.Transport.Stream (IdMask256, allocIdFromMask, freeIdInMask, fullIdMask)
+import Airdash.Types (PeerAddr (..))
+
+-- | Default 4 MiB kernel UDP socket buffer target (silently falls back to OS max).
+defaultSocketBufBytes :: Int
+defaultSocketBufBytes = 4 * 1024 * 1024
+
+tuneUdpSocket :: Socket -> IO ()
+tuneUdpSocket sock = do
+  Sock.setSocketOption sock Sock.RecvBuffer defaultSocketBufBytes `catch` (\(_ :: SomeException) -> pure ())
+  Sock.setSocketOption sock Sock.SendBuffer defaultSocketBufBytes `catch` (\(_ :: SomeException) -> pure ())
+
+startUdpListener ::
+  String ->
+  Int ->
+  (PeerAddr -> ByteString -> IO (Maybe ByteString)) ->
+  IO (Int, Socket, Async ())
+startUdpListener host port onDatagram = do
+  let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Datagram}
+  addrs <- Sock.getAddrInfo (Just hints) (Just host) (Just (show port))
+  case addrs of
+    [] -> ioError (userError ("Cannot resolve UDP listener address: " <> host))
+    (ai : _) -> do
+      sock <- Sock.openSocket ai
+      Sock.setSocketOption sock Sock.ReuseAddr 1
+      tuneUdpSocket sock
+      Sock.bind sock (addrAddress ai)
+      boundPort <- fromIntegral <$> Sock.socketPort sock
+      worker <- async (loop sock)
+      pure (boundPort, sock, worker)
+  where
+    loop sock = do
+      (raw, peerSa) <- SB.recvFrom sock 4096
+      _ <- async $ do
+        let peer = sockAddrToPeer peerSa
+        mReply <- onDatagram peer raw `catch` (\(_ :: SomeException) -> pure Nothing)
+        case mReply of
+          Nothing -> pure ()
+          Just replyBytes ->
+            SB.sendAllTo sock replyBytes peerSa `catch` (\(_ :: SomeException) -> pure ())
+      loop sock
+
+sockAddrToPeer :: SockAddr -> PeerAddr
+sockAddrToPeer (SockAddrInet p hostAddr) =
+  let (a, b, c, d) = Sock.hostAddressToTuple hostAddr
+   in PeerAddr (T.intercalate "." (map (T.pack . show) [a, b, c, d])) (fromIntegral p)
+sockAddrToPeer (SockAddrInet6 p _ hostAddr6 _) =
+  PeerAddr (T.pack (show hostAddr6)) (fromIntegral p)
+sockAddrToPeer other = PeerAddr (T.pack (show other)) 0
+
+-- Auto-scaling multi-socket UDP upstream pool
+
+data UdpSlot = UdpSlot
+  { usFreeIds :: !(TVar IdMask256)
+  , usPending :: !(TVar (IntMap (TMVar (Either Text Packet))))
+  , usAlive :: !(TVar Bool)
+  , usSock :: !Socket
+  , usReader :: !(Async ())
+  }
+
+data UdpClientPool = UdpClientPool
+  { ucpHost :: !String
+  , ucpPort :: !Int
+  , ucpMaxSlots :: !Int
+  , ucpSlots :: !(TVar [UdpSlot])
+  }
+
+newUdpClientPool :: String -> Int -> Int -> IO UdpClientPool
+newUdpClientPool host port maxSlots = do
+  slotsVar <- newTVarIO []
+  pure UdpClientPool {ucpHost = host, ucpPort = port, ucpMaxSlots = max 1 maxSlots, ucpSlots = slotsVar}
+
+closeUdpClientPool :: UdpClientPool -> IO ()
+closeUdpClientPool pool = do
+  slots <- atomically $ do
+    ss <- readTVar (ucpSlots pool)
+    writeTVar (ucpSlots pool) []
+    pure ss
+  mapM_ closeUdpSlot slots
+
+udpPoolSlotCount :: UdpClientPool -> IO Int
+udpPoolSlotCount pool = length <$> readTVarIO (ucpSlots pool)
+
+closeUdpSlot :: UdpSlot -> IO ()
+closeUdpSlot slot = do
+  atomically $ writeTVar (usAlive slot) False
+  ws <- atomically $ do
+    m <- readTVar (usPending slot)
+    writeTVar (usPending slot) IntMap.empty
+    pure (IntMap.elems m)
+  mapM_ (\mv -> atomically (voidTryPut mv (Left "UDP slot closed"))) ws
+  cancel (usReader slot)
+  Sock.close (usSock slot) `catch` (\(_ :: SomeException) -> pure ())
+
+voidTryPut :: TMVar a -> a -> STM ()
+voidTryPut mv x = do
+  _ <- tryPutTMVar mv x
+  pure ()
+
+sendViaUdpPool ::
+  UdpClientPool ->
+  Int ->
+  (PacketId -> IO Packet) ->
+  IO (Either Text Packet)
+sendViaUdpPool pool timeoutMs buildPkt = do
+  eLease <- acquireSlotAndId pool
+  case eLease of
+    Left err -> pure (Left err)
+    Right (slot, pid, respVar) ->
+      bracket (pure ()) (\_ -> releaseSlotId slot pid) $ \_ -> do
+        pkt <- buildPkt pid
+        let wire = encodePacket pkt
+        eSend <- try (SB.sendAll (usSock slot) wire)
+        case eSend of
+          Left (ex :: SomeException) -> do
+            markUdpSlotDead pool slot
+            pure (Left ("UDP send error: " <> T.pack (show ex)))
+          Right () -> do
+            mResp <- timeout (max 50 timeoutMs * 1000) (atomically (takeTMVar respVar))
+            case mResp of
+              Nothing -> pure (Left "UDP upstream timed out")
+              Just res -> pure res
+
+acquireSlotAndId ::
+  UdpClientPool ->
+  IO (Either Text (UdpSlot, PacketId, TMVar (Either Text Packet)))
+acquireSlotAndId pool = do
+  mExisting <- atomically $ readTVar (ucpSlots pool) >>= tryAllocExisting
+  case mExisting of
+    Just lease -> pure (Right lease)
+    Nothing -> do
+      aliveCount <- atomically $ do
+        ss <- readTVar (ucpSlots pool)
+        alive <- filterMAlive ss
+        writeTVar (ucpSlots pool) alive
+        pure (length alive)
+      if aliveCount >= ucpMaxSlots pool
+        then pure (Left ("UDP pool exhausted (max=" <> T.pack (show (ucpMaxSlots pool)) <> ")"))
+        else do
+          eSlot <- openUdpSlot (ucpHost pool) (ucpPort pool)
+          case eSlot of
+            Left err -> pure (Left err)
+            Right slot -> do
+              mLease <- atomically $ do
+                modifyTVar' (ucpSlots pool) (<> [slot])
+                tryAllocOne slot
+              case mLease of
+                Just lease -> pure (Right lease)
+                Nothing -> pure (Left "Failed to allocate ID on new UDP slot")
+
+openUdpSlot :: String -> Int -> IO (Either Text UdpSlot)
+openUdpSlot host port = do
+  let hints = Sock.defaultHints {addrSocketType = Datagram}
+  eAddrs <- try (Sock.getAddrInfo (Just hints) (Just host) (Just (show port)))
+  case eAddrs of
+    Left (ex :: SomeException) -> pure (Left ("UDP resolve failed: " <> T.pack (show ex)))
+    Right [] -> pure (Left ("No address resolved for " <> T.pack host))
+    Right (ai : _) -> do
+      eSlot <- try $ do
+        sock <- Sock.openSocket ai
+        tuneUdpSocket sock
+        Sock.connect sock (addrAddress ai)
+        freeVar <- newTVarIO fullIdMask
+        pendVar <- newTVarIO IntMap.empty
+        aliveVar <- newTVarIO True
+        reader <- async (udpReaderLoop sock pendVar aliveVar)
+        pure UdpSlot {usFreeIds = freeVar, usPending = pendVar, usAlive = aliveVar, usSock = sock, usReader = reader}
+      case eSlot of
+        Left (ex :: SomeException) -> pure (Left ("UDP open failed: " <> T.pack (show ex)))
+        Right s -> pure (Right s)
+
+udpReaderLoop :: Socket -> TVar (IntMap (TMVar (Either Text Packet))) -> TVar Bool -> IO ()
+udpReaderLoop sock pendVar aliveVar =
+  go `catch` (\(_ :: SomeException) -> atomically (writeTVar aliveVar False))
+  where
+    go = do
+      raw <- SB.recv sock 4096
+      if BS.null raw
+        then go
+        else do
+          case decodePacket raw of
+            Right pkt -> do
+              mMv <- atomically $ IntMap.lookup (fromIntegral (pktId pkt)) <$> readTVar pendVar
+              maybe (pure ()) (\mv -> atomically (voidTryPut mv (Right pkt))) mMv
+            Left _ -> pure ()
+          go
+
+filterMAlive :: [UdpSlot] -> STM [UdpSlot]
+filterMAlive [] = pure []
+filterMAlive (s : ss) = do
+  ok <- readTVar (usAlive s)
+  rest <- filterMAlive ss
+  pure (if ok then s : rest else rest)
+
+tryAllocExisting :: [UdpSlot] -> STM (Maybe (UdpSlot, PacketId, TMVar (Either Text Packet)))
+tryAllocExisting [] = pure Nothing
+tryAllocExisting (s : ss) = do
+  ok <- readTVar (usAlive s)
+  if not ok
+    then tryAllocExisting ss
+    else tryAllocOne s >>= maybe (tryAllocExisting ss) (pure . Just)
+
+tryAllocOne :: UdpSlot -> STM (Maybe (UdpSlot, PacketId, TMVar (Either Text Packet)))
+tryAllocOne slot = do
+  mask <- readTVar (usFreeIds slot)
+  case allocIdFromMask mask of
+    Nothing -> pure Nothing
+    Just (pid, mask') -> do
+      mv <- newEmptyTMVar
+      writeTVar (usFreeIds slot) mask'
+      modifyTVar' (usPending slot) (IntMap.insert (fromIntegral pid) mv)
+      pure (Just (slot, pid, mv))
+
+releaseSlotId :: UdpSlot -> PacketId -> IO ()
+releaseSlotId slot pid =
+  atomically $ do
+    modifyTVar' (usPending slot) (IntMap.delete (fromIntegral pid))
+    modifyTVar' (usFreeIds slot) (freeIdInMask pid)
+
+markUdpSlotDead :: UdpClientPool -> UdpSlot -> IO ()
+markUdpSlotDead pool slot = do
+  closeUdpSlot slot
+  atomically $ do
+    ss <- readTVar (ucpSlots pool)
+    alive <- filterMAlive ss
+    writeTVar (ucpSlots pool) alive

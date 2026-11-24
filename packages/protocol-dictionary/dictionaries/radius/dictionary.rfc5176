@@ -1,0 +1,23 @@
+# RFC 5176 - Dynamic Authorization Extensions to RADIUS (CoA & Disconnect)
+
+ATTRIBUTE	NAS-Filter-Rule			92	string
+ATTRIBUTE	Error-Cause			101	integer
+
+# Error-Cause values (RFC 5176 Section 3.5)
+VALUE	Error-Cause	Residual-Session-Context-Removed	201
+VALUE	Error-Cause	Invalid-EAP-Packet			202
+VALUE	Error-Cause	Unsupported-Attribute			401
+VALUE	Error-Cause	Missing-Attribute			402
+VALUE	Error-Cause	NAS-Identification-Mismatch		403
+VALUE	Error-Cause	Invalid-Request				404
+VALUE	Error-Cause	Unsupported-Service			405
+VALUE	Error-Cause	Unsupported-Extension			406
+VALUE	Error-Cause	Invalid-Attribute-Value			407
+VALUE	Error-Cause	Administratively-Prohibited		501
+VALUE	Error-Cause	Request-Not-Routable			502
+VALUE	Error-Cause	Session-Context-Not-Found		503
+VALUE	Error-Cause	Session-Context-Not-Removable		504
+VALUE	Error-Cause	Other-Proxy-Processing-Error		505
+VALUE	Error-Cause	Resources-Unavailable			506
+VALUE	Error-Cause	Request-Initiated			507
+VALUE	Error-Cause	Multiple-Session-Selection-Unsupported	508

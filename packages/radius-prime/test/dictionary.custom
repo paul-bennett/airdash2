@@ -1,0 +1,9 @@
+# Custom Vendor Test Dictionary for Template Haskell Codegen
+VENDOR		AcmeCorp	42424	format=2,1
+BEGIN-VENDOR	AcmeCorp
+ATTRIBUTE	Acme-Tenant-Id		100	string
+ATTRIBUTE	Acme-Tier		101	integer
+ATTRIBUTE	Acme-Shared-Key		102	octets	encrypt=2
+VALUE		Acme-Tier	Free		0
+VALUE		Acme-Tier	Enterprise	10
+END-VENDOR	AcmeCorp

@@ -1,0 +1,58 @@
+cabal-version:      3.0
+name:               radius-prime
+version:            0.1.0.0
+synopsis:           Pure, dictionary-driven RADIUS wire codec, RFC 6929, RFC 7542 NAI, crypto, and TH codegen library
+license:            BSD-3-Clause
+author:             Paul Bennett
+maintainer:         paul-bennett
+category:           Network
+build-type:         Simple
+
+common shared-options
+    default-language:   GHC2021
+    default-extensions: DerivingStrategies
+    ghc-options:        -Wall -Wcompat -Widentities -Wincomplete-record-updates
+                        -Wincomplete-uni-patterns -Wpartial-fields -Wredundant-constraints
+
+library
+    import:             shared-options
+    hs-source-dirs:     src
+    exposed-modules:
+        Network.Radius'
+        Network.Radius'.Types
+        Network.Radius'.Wire
+        Network.Radius'.Extended
+        Network.Radius'.NAI
+        Network.Radius'.Attribute
+        Network.Radius'.Crypto
+        Network.Radius'.TH
+    build-depends:
+        base >= 4.17 && < 5,
+        bytestring >= 0.11,
+        containers >= 0.6,
+        crypton >= 2.0,
+        protocol-dictionary,
+        ram >= 0.21,
+        template-haskell >= 2.19,
+        text >= 2.0
+
+test-suite radius-prime-test
+    import:             shared-options
+    type:               exitcode-stdio-1.0
+    hs-source-dirs:     test
+    main-is:            Main.hs
+    other-modules:
+        GeneratedBindings
+        CustomVendorBindings
+    ghc-options:        -threaded -rtsopts -with-rtsopts=-N
+    build-depends:
+        base >= 4.17 && < 5,
+        bytestring >= 0.11,
+        containers >= 0.6,
+        hedgehog >= 1.2,
+        protocol-dictionary,
+        radius-prime,
+        tasty >= 1.4,
+        tasty-hedgehog >= 1.4,
+        tasty-hunit >= 0.10,
+        text >= 2.0

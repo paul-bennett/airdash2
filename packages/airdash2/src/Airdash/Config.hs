@@ -1,0 +1,521 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+module Airdash.Config
+  ( AirdashConfig (..)
+  , ListenerConfig (..)
+  , RouteConfig (..)
+  , RouteMatchConfig (..)
+  , AttrMutation (..)
+  , ForwardActionConfig (..)
+  , RouteActionConfig (..)
+  , ResponsePolicyConfig (..)
+  , AttrMergeConfig (..)
+  , PostDecisionConfig (..)
+  , DedupConfig (..)
+  , StatePinConfig (..)
+  , defaultDedupConfig
+  , defaultStatePinConfig
+  , loadConfigFile
+  , parseConfigYaml
+  , validateConfig
+  , loadConfiguredDictionaries
+  , compileConfigPolicy
+
+    -- * Atomic TVar Hot-Reload Store & Client Matching
+  , RuntimeConfig (..)
+  , ConfigStore (..)
+  , newConfigStore
+  , readConfigStore
+  , reloadConfigStore
+  , reloadConfigFromFile
+  , setCustomPolicy
+  , matchClient
+  ) where
+
+import Control.Concurrent.STM
+import Data.Aeson
+import Data.Bits (shiftL, (.&.))
+import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
+import Data.Text (Text)
+import Data.Text qualified as T
+import Data.Word (Word32)
+import Data.Yaml qualified as Yaml
+import GHC.Generics (Generic)
+import Network.ProtoDict
+import Network.Radius'.Types (IPv4 (..), PacketCode (..), parseIPv4)
+import Airdash.Pipeline
+import Airdash.Policy (Policy)
+import Airdash.Telemetry.Types (TelemetryConfig, defaultTelemetryConfig)
+import Airdash.Types
+
+data AirdashConfig = AirdashConfig
+  { cfgDictionaries :: ![FilePath]
+  -- ^ Optional dictionary paths to load & merge on top of the bundled RADIUS dictionary.
+  , cfgListeners :: ![ListenerConfig]
+  , cfgClients :: ![ClientDef]
+  , cfgUpstreams :: ![UpstreamDef]
+  , cfgRoutes :: ![RouteConfig]
+  , cfgDedup :: !DedupConfig
+  , cfgStatePin :: !StatePinConfig
+  , cfgTelemetry :: !TelemetryConfig
+  }
+  deriving stock (Eq, Show, Generic)
+
+instance FromJSON AirdashConfig where
+  parseJSON = withObject "AirdashConfig" $ \o -> do
+    mDictSingle <- o .:? "dictionary"
+    dictsList <- o .:? "dictionaries" .!= []
+    let dicts = maybe dictsList (: dictsList) mDictSingle
+    ups1 <- o .:? "upstreams"
+    ups2 <- o .:? "targets" .!= []
+    let ups = maybe ups2 id ups1
+    AirdashConfig dicts
+      <$> o .:? "listeners" .!= []
+      <*> o .:? "clients" .!= []
+      <*> pure ups
+      <*> o .:? "routes" .!= []
+      <*> o .:? "dedup" .!= defaultDedupConfig
+      <*> o .:? "state_pinning" .!= defaultStatePinConfig
+      <*> o .:? "telemetry" .!= defaultTelemetryConfig
+
+data ListenerConfig = ListenerConfig
+  { lcName :: !Text
+  , lcHost :: !String
+  , lcPort :: !Int
+  , lcTransport :: !TransportKind
+  , lcRole :: !ListenerRole
+  , lcTls :: !(Maybe TlsConfig)
+  }
+  deriving stock (Eq, Show, Generic)
+
+instance FromJSON ListenerConfig where
+  parseJSON = withObject "ListenerConfig" $ \o ->
+    ListenerConfig
+      <$> o .: "name"
+      <*> o .:? "host" .!= "0.0.0.0"
+      <*> o .: "port"
+      <*> o .:? "transport" .!= TransportUDP
+      <*> o .:? "role" .!= RoleAuth
+      <*> o .:? "tls"
+
+data RouteMatchConfig = RouteMatchConfig
+  { rmPacketCodes :: !(Maybe [Text])
+  , rmClientIds :: !(Maybe [ClientId])
+  , rmRealmExact :: !(Maybe Text)
+  , rmRealmSuffix :: !(Maybe Text)
+  , rmAttrPresent :: ![Text]
+  , rmAttrEquals :: !(Map Text Text)
+  }
+  deriving stock (Eq, Show, Generic)
+
+instance FromJSON RouteMatchConfig where
+  parseJSON = withObject "RouteMatchConfig" $ \o ->
+    RouteMatchConfig
+      <$> o .:? "packet_codes"
+      <*> o .:? "client_ids"
+      <*> o .:? "realm_exact"
+      <*> o .:? "realm_suffix"
+      <*> o .:? "attr_present" .!= []
+      <*> o .:? "attr_equals" .!= Map.empty
+
+data AttrMutation = AttrMutation
+  { amOp :: !Text
+  , amAttr :: !Text
+  , amValue :: !(Maybe Text)
+  }
+  deriving stock (Eq, Show, Generic)
+
+instance FromJSON AttrMutation where
+  parseJSON = withObject "AttrMutation" $ \o ->
+    AttrMutation <$> o .: "op" <*> o .: "attr" <*> o .:? "value"
+
+data ResponsePolicyConfig
+  = RpcPrimaryOnly !(Maybe TargetId)
+  | RpcAllAck
+  | RpcQuorum !Int
+  | RpcFirstResponse
+  | RpcFirstAccept
+  | RpcAllAccept
+  deriving stock (Eq, Show, Generic)
+
+instance FromJSON ResponsePolicyConfig where
+  parseJSON v =
+    case v of
+      String s ->
+        case T.toLower s of
+          "primary_only" -> pure (RpcPrimaryOnly Nothing)
+          "all_ack" -> pure RpcAllAck
+          "first_response" -> pure RpcFirstResponse
+          "first_accept" -> pure RpcFirstAccept
+          "all_accept" -> pure RpcAllAccept
+          other -> fail ("Unknown response_policy: " <> T.unpack other)
+      Object o -> do
+        kind <- o .: "type"
+        case T.toLower kind of
+          "quorum" -> RpcQuorum <$> o .: "quorum"
+          "primary_only" -> RpcPrimaryOnly <$> o .:? "primary"
+          "all_ack" -> pure RpcAllAck
+          "first_response" -> pure RpcFirstResponse
+          "first_accept" -> pure RpcFirstAccept
+          "all_accept" -> pure RpcAllAccept
+          other -> fail ("Unknown response_policy type: " <> T.unpack other)
+      _ -> fail "Invalid response_policy"
+
+data AttrMergeConfig
+  = AmcFromPrimary
+  | AmcPreferOrder
+  | AmcConcatAll
+  deriving stock (Eq, Show, Generic)
+
+instance FromJSON AttrMergeConfig where
+  parseJSON = withText "AttrMergeConfig" $ \t ->
+    case T.toLower t of
+      "primary" -> pure AmcFromPrimary
+      "from_primary" -> pure AmcFromPrimary
+      "prefer_order" -> pure AmcPreferOrder
+      "union" -> pure AmcPreferOrder
+      "concat_all" -> pure AmcConcatAll
+      "append" -> pure AmcConcatAll
+      other -> fail ("Unknown attr_merge: " <> T.unpack other)
+
+data PostDecisionConfig
+  = PdcCancelRemaining
+  | PdcDrainInBackground !Int
+  deriving stock (Eq, Show, Generic)
+
+instance FromJSON PostDecisionConfig where
+  parseJSON v =
+    case v of
+      String s ->
+        case T.toLower s of
+          "cancel_remaining" -> pure PdcCancelRemaining
+          "drain_in_background" -> pure (PdcDrainInBackground 64)
+          other -> fail ("Unknown post_decision: " <> T.unpack other)
+      Object o -> do
+        mode <- o .: "mode"
+        case T.toLower mode of
+          "cancel_remaining" -> pure PdcCancelRemaining
+          "drain_in_background" -> PdcDrainInBackground <$> o .:? "max_concurrent" .!= 64
+          other -> fail ("Unknown post_decision mode: " <> T.unpack other)
+      _ -> fail "Invalid post_decision"
+
+data ForwardActionConfig = ForwardActionConfig
+  { facTargets :: ![TargetId]
+  , facResponsePolicy :: !ResponsePolicyConfig
+  , facAttrMerge :: !AttrMergeConfig
+  , facPostDecision :: !PostDecisionConfig
+  , facStripDecoration :: !Bool
+  , facUseStatePinning :: !Bool
+  , facAddProxyState :: !Bool
+  }
+  deriving stock (Eq, Show, Generic)
+
+data RouteActionConfig
+  = ActionAccept ![AttrMutation]
+  | ActionReject ![AttrMutation]
+  | ActionDrop !Text
+  | ActionForward !ForwardActionConfig
+  deriving stock (Eq, Show, Generic)
+
+instance FromJSON RouteActionConfig where
+  parseJSON = withObject "RouteActionConfig" $ \o -> do
+    kind <- o .: "type"
+    case T.toLower kind of
+      "accept" -> ActionAccept <$> o .:? "reply_attrs" .!= []
+      "reject" -> ActionReject <$> o .:? "reply_attrs" .!= []
+      "drop" -> ActionDrop <$> o .:? "reason" .!= "dropped by policy"
+      "forward" ->
+        ActionForward
+          <$> ( ForwardActionConfig
+                  <$> o .: "targets"
+                  <*> o .:? "response_policy" .!= RpcPrimaryOnly Nothing
+                  <*> o .:? "attr_merge" .!= AmcFromPrimary
+                  <*> o .:? "post_decision" .!= PdcCancelRemaining
+                  <*> o .:? "strip_decoration" .!= False
+                  <*> o .:? "state_pinning" .!= True
+                  <*> o .:? "proxy_state" .!= False
+              )
+      "mux" ->
+        ActionForward
+          <$> ( ForwardActionConfig
+                  <$> o .: "targets"
+                  <*> o .:? "response_policy" .!= RpcPrimaryOnly Nothing
+                  <*> o .:? "attr_merge" .!= AmcFromPrimary
+                  <*> o .:? "post_decision" .!= PdcCancelRemaining
+                  <*> o .:? "strip_decoration" .!= False
+                  <*> o .:? "state_pinning" .!= True
+                  <*> o .:? "proxy_state" .!= False
+              )
+      other -> fail ("Unknown route action type: " <> T.unpack other)
+
+data RouteConfig = RouteConfig
+  { rcName :: !Text
+  , rcMatch :: !RouteMatchConfig
+  , rcTransforms :: ![AttrMutation]
+  , rcAction :: !RouteActionConfig
+  }
+  deriving stock (Eq, Show, Generic)
+
+instance FromJSON RouteConfig where
+  parseJSON = withObject "RouteConfig" $ \o ->
+    RouteConfig
+      <$> o .: "name"
+      <*> o .:? "match" .!= RouteMatchConfig Nothing Nothing Nothing Nothing [] Map.empty
+      <*> o .:? "transforms" .!= []
+      <*> o .: "action"
+
+data DedupConfig = DedupConfig
+  { dcShards :: !Int
+  , dcTtlSeconds :: !Int
+  , dcMaxEntriesPerShard :: !Int
+  }
+  deriving stock (Eq, Show, Generic)
+
+defaultDedupConfig :: DedupConfig
+defaultDedupConfig = DedupConfig 16 30 4096
+
+instance FromJSON DedupConfig where
+  parseJSON = withObject "DedupConfig" $ \o ->
+    DedupConfig
+      <$> o .:? "shards" .!= 16
+      <*> o .:? "ttl_seconds" .!= 30
+      <*> o .:? "max_entries_per_shard" .!= 4096
+
+data StatePinConfig = StatePinConfig
+  { spShards :: !Int
+  , spTtlSeconds :: !Int
+  }
+  deriving stock (Eq, Show, Generic)
+
+defaultStatePinConfig :: StatePinConfig
+defaultStatePinConfig = StatePinConfig 16 60
+
+instance FromJSON StatePinConfig where
+  parseJSON = withObject "StatePinConfig" $ \o ->
+    StatePinConfig
+      <$> o .:? "shards" .!= 16
+      <*> o .:? "ttl_seconds" .!= 60
+
+parseConfigYaml :: ByteString -> Either Text AirdashConfig
+parseConfigYaml bs =
+  case Yaml.decodeEither' bs of
+    Left err -> Left (T.pack (Yaml.prettyPrintParseException err))
+    Right cfg -> do
+      validateConfig cfg
+      Right cfg
+
+loadConfigFile :: FilePath -> IO (Either Text AirdashConfig)
+loadConfigFile path = do
+  bs <- BS.readFile path
+  pure (parseConfigYaml bs)
+
+validateConfig :: AirdashConfig -> Either Text ()
+validateConfig cfg = do
+  let knownTargets = map udId (cfgUpstreams cfg)
+  mapM_ (validateRoute knownTargets) (cfgRoutes cfg)
+  if dcShards (cfgDedup cfg) < 1
+    then Left "dedup.shards must be >= 1"
+    else
+      if spShards (cfgStatePin cfg) < 1
+        then Left "state_pinning.shards must be >= 1"
+        else Right ()
+  where
+    validateRoute knownTargets route =
+      case rcAction route of
+        ActionForward fac ->
+          if null (facTargets fac)
+            then Left ("Route " <> rcName route <> " has empty target list")
+            else
+              case filter (`notElem` knownTargets) (facTargets fac) of
+                [] -> Right ()
+                (missing : _) ->
+                  Left ("Route " <> rcName route <> " references unknown upstream: " <> unTargetId missing)
+        _ -> Right ()
+
+-- | Load the bundled RADIUS dictionary and merge any extra dictionaries configured in YAML.
+loadConfiguredDictionaries :: AirdashConfig -> IO (Either Text Dictionary)
+loadConfiguredDictionaries cfg = do
+  eBase <- loadBundledRadiusDictionary
+  case eBase of
+    Left err -> pure (Left ("Failed to load bundled RADIUS dictionary: " <> T.pack (show err)))
+    Right baseLoaded -> go (ldDictionary baseLoaded) (cfgDictionaries cfg)
+  where
+    go acc [] = pure (Right acc)
+    go acc (fp : rest) = do
+      eExtra <- loadDictionary fp
+      case eExtra of
+        Left err -> pure (Left ("Failed to load dictionary " <> T.pack fp <> ": " <> T.pack (show err)))
+        Right extra -> go (mergeDictionaries acc (ldDictionary extra)) rest
+
+-- | Compile YAML routes directly into a pure 'Policy' via 'Airdash.Pipeline.compileRoutes'.
+compileConfigPolicy :: AirdashConfig -> Policy
+compileConfigPolicy cfg = compileRoutes (map toRoute (cfgRoutes cfg))
+
+toRoute :: RouteConfig -> Route
+toRoute rc =
+  Route
+    { routeName = rcName rc
+    , routePredicate = toPredicate (rcMatch rc)
+    , routeTransforms = map toTransform (rcTransforms rc)
+    , routeAction = toRouteAction (rcAction rc)
+    }
+
+toPredicate :: RouteMatchConfig -> Predicate
+toPredicate rm =
+  let preds =
+        concat
+          [ maybe [] (\cs -> [PredPacketCode (map parseCodeName cs)]) (rmPacketCodes rm)
+          , maybe [] (\cids -> [PredClientId cids]) (rmClientIds rm)
+          , maybe [] (\r -> [PredRealmExact r]) (rmRealmExact rm)
+          , maybe [] (\s -> [PredRealmSuffix s]) (rmRealmSuffix rm)
+          , map PredAttrPresent (rmAttrPresent rm)
+          , [PredAttrEquals k v | (k, v) <- Map.toList (rmAttrEquals rm)]
+          ]
+   in foldr PredAnd PredAny preds
+
+parseCodeName :: Text -> PacketCode
+parseCodeName raw =
+  case T.toLower raw of
+    "access-request" -> AccessRequest
+    "access-accept" -> AccessAccept
+    "access-reject" -> AccessReject
+    "accounting-request" -> AccountingRequest
+    "accounting-response" -> AccountingResponse
+    "access-challenge" -> AccessChallenge
+    "status-server" -> StatusServer
+    "disconnect-request" -> DisconnectRequest
+    "disconnect-ack" -> DisconnectAck
+    "disconnect-nak" -> DisconnectNak
+    "coa-request" -> CoARequest
+    "coa-ack" -> CoAAck
+    "coa-nak" -> CoANak
+    other ->
+      case reads (T.unpack other) of
+        [(n, "")] -> UnknownCode n
+        _ -> UnknownCode 0
+
+toTransform :: AttrMutation -> AttrTransform
+toTransform (AttrMutation op aName mVal) =
+  case T.toLower op of
+    "delete" -> TransformDelete aName
+    "set" -> maybe (TransformDelete aName) (TransformSet aName) mVal
+    "add" -> maybe (TransformDelete aName) (TransformAdd aName) mVal
+    "strip_decoration" -> TransformStripNaiDecoration
+    _ -> TransformDelete aName
+
+toRouteAction :: RouteActionConfig -> RouteAction
+toRouteAction (ActionAccept muts) = RouteAccept (map toTransform muts)
+toRouteAction (ActionReject muts) = RouteReject (map toTransform muts)
+toRouteAction (ActionDrop reason) = RouteDrop reason
+toRouteAction (ActionForward fac) =
+  let targets = facTargets fac
+      mergePol =
+        case facAttrMerge fac of
+          AmcFromPrimary -> MergeFromPrimary
+          AmcPreferOrder -> MergePreferOrder
+          AmcConcatAll -> MergeConcatAll
+      respPol =
+        case facResponsePolicy fac of
+          RpcPrimaryOnly (Just p) -> PrimaryOnly p
+          RpcPrimaryOnly Nothing ->
+            case targets of
+              (t : _) -> PrimaryOnly t
+              [] -> FirstResponse
+          RpcAllAck -> AllAck
+          RpcQuorum k -> Quorum k mergePol
+          RpcFirstResponse -> FirstResponse
+          RpcFirstAccept -> FirstAccept
+          RpcAllAccept -> AllAccept mergePol
+      postMode =
+        case facPostDecision fac of
+          PdcCancelRemaining -> CancelRemaining
+          PdcDrainInBackground n -> DrainInBackground n
+   in RouteMux targets respPol postMode (facStripDecoration fac) (facUseStatePinning fac) (facAddProxyState fac)
+
+-- Atomic TVar hot-reload ConfigStore
+
+data RuntimeConfig = RuntimeConfig
+  { rcfgRaw :: !AirdashConfig
+  , rcfgDictionary :: !Dictionary
+  , rcfgPolicy :: !Policy
+  , rcfgUpstreams :: !(Map TargetId UpstreamDef)
+  , rcfgGeneration :: !Int
+  }
+
+newtype ConfigStore = ConfigStore
+  { csVar :: TVar RuntimeConfig
+  }
+
+newConfigStore :: Dictionary -> AirdashConfig -> Maybe Policy -> IO ConfigStore
+newConfigStore dict cfg mCustom = do
+  let rcfg = buildRuntimeConfig dict cfg 1 mCustom
+  ConfigStore <$> newTVarIO rcfg
+
+readConfigStore :: ConfigStore -> IO RuntimeConfig
+readConfigStore (ConfigStore var) = readTVarIO var
+
+reloadConfigStore :: ConfigStore -> AirdashConfig -> IO (Either Text Int)
+reloadConfigStore (ConfigStore var) newCfg =
+  case validateConfig newCfg of
+    Left err -> pure (Left err)
+    Right () ->
+      atomically $ do
+        old <- readTVar var
+        let nextGen = rcfgGeneration old + 1
+            nextRcfg = buildRuntimeConfig (rcfgDictionary old) newCfg nextGen Nothing
+        writeTVar var nextRcfg
+        pure (Right nextGen)
+
+reloadConfigFromFile :: ConfigStore -> FilePath -> IO (Either Text Int)
+reloadConfigFromFile store path = do
+  res <- loadConfigFile path
+  case res of
+    Left err -> pure (Left err)
+    Right cfg -> reloadConfigStore store cfg
+
+setCustomPolicy :: ConfigStore -> Policy -> IO Int
+setCustomPolicy (ConfigStore var) customPol =
+  atomically $ do
+    old <- readTVar var
+    let nextGen = rcfgGeneration old + 1
+    writeTVar var old {rcfgPolicy = customPol, rcfgGeneration = nextGen}
+    pure nextGen
+
+buildRuntimeConfig :: Dictionary -> AirdashConfig -> Int -> Maybe Policy -> RuntimeConfig
+buildRuntimeConfig dict cfg gen mCustom =
+  RuntimeConfig
+    { rcfgRaw = cfg
+    , rcfgDictionary = dict
+    , rcfgPolicy = maybe (compileConfigPolicy cfg) id mCustom
+    , rcfgUpstreams = Map.fromList [(udId u, u) | u <- cfgUpstreams cfg]
+    , rcfgGeneration = gen
+    }
+
+-- | Match an incoming peer IP address against configured RADIUS clients (exact IP, CIDR, or @*@).
+matchClient :: [ClientDef] -> PeerAddr -> TransportKind -> ListenerRole -> Maybe RequestContext
+matchClient clients peer transport role = go clients
+  where
+    go [] = Nothing
+    go (c : cs)
+      | addressMatches (cdAddress c) (paHost peer) =
+          Just (RequestContext c peer transport role)
+      | otherwise = go cs
+
+addressMatches :: Text -> Text -> Bool
+addressMatches spec peer
+  | spec == "*" || spec == "0.0.0.0/0" = True
+  | spec == peer = True
+  | otherwise =
+      case T.splitOn "/" spec of
+        [netStr, prefixStr] ->
+          case (parseIPv4 netStr, parseIPv4 peer, reads (T.unpack prefixStr)) of
+            (Just (IPv4 netIp), Just (IPv4 peerIp), [(pLen :: Int, "")])
+              | pLen >= 0 && pLen <= 32 ->
+                  let mask :: Word32
+                      mask = if pLen == 0 then 0 else maxBound `shiftL` (32 - pLen)
+                   in (netIp .&. mask) == (peerIp .&. mask)
+            _ -> False
+        _ -> False

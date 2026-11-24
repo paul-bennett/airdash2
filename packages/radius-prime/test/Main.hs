@@ -1,0 +1,348 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+module Main (main) where
+
+import CustomVendorBindings qualified as CVB
+import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
+import Data.Char (digitToInt)
+import Data.Text qualified as T
+import GeneratedBindings qualified as GB
+import Hedgehog
+import Hedgehog.Gen qualified as Gen
+import Hedgehog.Range qualified as Range
+import Network.ProtoDict
+import Network.Radius'
+import Test.Tasty
+import Test.Tasty.Hedgehog (testProperty)
+import Test.Tasty.HUnit
+
+main :: IO ()
+main =
+  defaultMain $
+    testGroup
+      "radius-prime"
+      [ rfcVectorTests
+      , dictAndCryptoTests
+      , extendedAndTlvTests
+      , naiTests
+      , thCodegenTests
+      , propertyTests
+      ]
+
+fromHex :: String -> ByteString
+fromHex = BS.pack . go . filter (/= ' ')
+  where
+    go [] = []
+    go (a : b : rest) = fromIntegral (digitToInt a * 16 + digitToInt b) : go rest
+    go [_] = error "odd hex string"
+
+rfcVectorTests :: TestTree
+rfcVectorTests =
+  testGroup
+    "RFC Test Vectors"
+    [ testCase "RFC 2865 §7.1 Access-Request wire decode, User-Password decrypt, and Access-Accept verification" $ do
+        let secret = "xyzzy5461" :: SharedSecret
+            reqBytes =
+              fromHex $
+                "01 00 00 38 0f 40 3f 94 73 97 80 57 bd 83 d5 cb"
+                  <> "98 f4 22 7a 01 06 6e 65 6d 6f 02 12 0d be 70 8d"
+                  <> "93 d4 13 ce 31 96 e4 3f 78 2a 0a ee 04 06 c0 a8"
+                  <> "01 10 05 06 00 00 00 03"
+            respBytes =
+              fromHex $
+                "02 00 00 26 86 fe 22 0e 76 24 ba 2a 10 05 f6 bf"
+                  <> "9b 55 e0 b2 06 06 00 00 00 01 0f 06 00 00 00 00"
+                  <> "0e 06 c0 a8 01 03"
+        show secret @?= "SharedSecret <redacted>"
+        reqPkt <- either (assertFailure . show) pure (decodePacket reqBytes)
+        pktCode reqPkt @?= AccessRequest
+        pktId reqPkt @?= 0
+        encodePacket reqPkt @?= reqBytes
+        GB.getUserName reqPkt @?= Right (Just "nemo")
+        GB.getNasIpAddress reqPkt @?= Right (Just (ipv4FromOctets 192 168 1 16))
+        GB.getNasPort reqPkt @?= Right (Just 3)
+        decRes <-
+          either (assertFailure . show) pure $
+            getDecryptedAttr GB.radiusDictionary (StandardAttr 2) secret (pktAuthenticator reqPkt) reqPkt
+        decRes @?= Just (Nothing, "arctangent")
+        respPkt <- either (assertFailure . show) pure (decodePacket respBytes)
+        pktCode respPkt @?= AccessAccept
+        assertBool
+          "RFC 2865 §7.1 Response Authenticator must verify"
+          (verifyResponseAuth secret (pktAuthenticator reqPkt) respPkt)
+        GB.getServiceType respPkt @?= Right (Just GB.valServiceTypeLoginUser)
+        GB.serviceTypeName GB.valServiceTypeLoginUser @?= Just "Login-User"
+        GB.getLoginIpHost respPkt @?= Right (Just (ipv4FromOctets 192 168 1 3))
+    , testCase "RFC 2866 Accounting-Request & RFC 5176 CoA/Disconnect authenticators" $ do
+        let secret = "acct-secret" :: SharedSecret
+        pkt0 <-
+          either (assertFailure . show) pure $
+            GB.setUserName "alice@example.com" (Packet AccountingRequest 42 zeroAuthenticator [])
+              >>= GB.setAcctSessionId "sess-001"
+              >>= GB.setAcctStatusType GB.valAcctStatusTypeStart
+        let signed = signRequest secret pkt0
+        assertBool "Accounting Request Authenticator verifies" (verifyRequestAuth secret signed)
+        assertBool "Tampered secret fails verification" (not (verifyRequestAuth "wrong" signed))
+        let resp = signResponse secret (pktAuthenticator signed) (Packet AccountingResponse 42 zeroAuthenticator [])
+        assertBool "Accounting Response Authenticator verifies" (verifyResponseAuth secret (pktAuthenticator signed) resp)
+        -- RFC 5176 Disconnect-Request
+        let disc = signRequest secret (Packet DisconnectRequest 9 zeroAuthenticator [RawAvp 44 "sess-001"])
+        assertBool "Disconnect-Request verifies" (verifyRequestAuth secret disc)
+        let dAck = signResponse secret (pktAuthenticator disc) (Packet DisconnectAck 9 zeroAuthenticator [])
+        assertBool "Disconnect-ACK verifies" (verifyResponseAuth secret (pktAuthenticator disc) dAck)
+    , testCase "RFC 3579 EAP-Message concat & Message-Authenticator enforcement" $ do
+        let secret = "eap-secret" :: SharedSecret
+            reqAuth = Authenticator (BS.pack [1 .. 16])
+            eapPayload = BS.replicate 400 0xAB
+        pktNoMa <- either (assertFailure . show) pure (GB.setEapMessage eapPayload (Packet AccessRequest 7 reqAuth []))
+        length [a | a <- pktAvps pktNoMa, avpType a == 79] @?= 2
+        GB.getEapMessage pktNoMa @?= Right (Just eapPayload)
+        validateEapSecurity GB.radiusDictionary secret reqAuth pktNoMa
+          @?= Left CryptoMissingMessageAuthenticator
+        let pktWithMa = finalizeRequest GB.radiusDictionary secret False pktNoMa
+        validateEapSecurity GB.radiusDictionary secret reqAuth pktWithMa @?= Right ()
+        validateEapSecurity GB.radiusDictionary secret reqAuth (pktWithMa {pktId = 8})
+          @?= Left CryptoInvalidMessageAuthenticator
+    , testCase "RFC 5997 Status-Server mandates Message-Authenticator" $ do
+        let secret = "status-secret" :: SharedSecret
+            reqAuth = Authenticator (BS.pack [10 .. 25])
+            bare = Packet StatusServer 9 reqAuth []
+        validateEapSecurity GB.radiusDictionary secret reqAuth bare
+          @?= Left CryptoMissingMessageAuthenticator
+        let signed = finalizeRequest GB.radiusDictionary secret True bare
+        validateEapSecurity GB.radiusDictionary secret reqAuth signed @?= Right ()
+    ]
+
+dictAndCryptoTests :: TestTree
+dictAndCryptoTests =
+  testGroup
+    "Dictionary-Driven Attributes & Cross-Secret Re-Keying"
+    [ testCase "RFC 2868 Tunnel-Password (has_tag, encrypt=2) and MS-MPPE-Send-Key (untagged, encrypt=2)" $ do
+        let secret = "tunnel-secret" :: SharedSecret
+            reqAuth = Authenticator (BS.pack [20 .. 35])
+            salt = BS.pack [0x12, 0x34]
+            pkt0 = Packet AccessAccept 5 reqAuth []
+        pkt1 <- either (assertFailure . show) pure (setEncryptedAttr GB.radiusDictionary (StandardAttr 69) secret reqAuth salt (Just 3) "s3cr3t-tunnel" pkt0)
+        pkt2 <- either (assertFailure . show) pure (setEncryptedAttr GB.radiusDictionary (VsaAttr 311 16) secret reqAuth salt Nothing "mppe-key-16bytes" pkt1)
+        decTun <- either (assertFailure . show) pure (getDecryptedAttr GB.radiusDictionary (StandardAttr 69) secret reqAuth pkt2)
+        decTun @?= Just (Just 3, "s3cr3t-tunnel")
+        decMppe <- either (assertFailure . show) pure (getDecryptedAttr GB.radiusDictionary (VsaAttr 311 16) secret reqAuth pkt2)
+        decMppe @?= Just (Nothing, "mppe-key-16bytes")
+    , testCase "Cross-secret dictionary-driven rekeyRequestPure & rekeyResponsePure" $ do
+        let oldSec = "client-secret" :: SharedSecret
+            newSec = "upstream-secret" :: SharedSecret
+            oldAuth = Authenticator (BS.pack [1 .. 16])
+            newAuth = Authenticator (BS.pack [101 .. 116])
+            salt = BS.pack [0xAA, 0x55]
+        pkt0 <- either (assertFailure . show) pure (GB.setUserName "bob@corp.example" (Packet AccessRequest 11 oldAuth []))
+        pkt1 <- either (assertFailure . show) pure (setEncryptedAttr GB.radiusDictionary (StandardAttr 2) oldSec oldAuth salt Nothing "hunter2-long-password-12345" pkt0)
+        pkt2 <- either (assertFailure . show) pure (setEncryptedAttr GB.radiusDictionary (StandardAttr 69) oldSec oldAuth salt (Just 2) "tun-pass" pkt1)
+        pkt3 <- either (assertFailure . show) pure (setEncryptedAttr GB.radiusDictionary (VsaAttr 311 16) oldSec oldAuth salt Nothing "send-key-xyz" pkt2)
+        let pktIn = finalizeRequest GB.radiusDictionary oldSec True pkt3
+        pktOut <- either (assertFailure . show) pure (rekeyRequestPure GB.radiusDictionary oldSec oldAuth newSec newAuth "rekey-seed" pktIn)
+        assertBool "Re-keyed Message-Authenticator verifies" (verifyMessageAuthenticator GB.radiusDictionary newSec newAuth pktOut)
+        GB.getUserName pktOut @?= Right (Just "bob@corp.example")
+        getDecryptedAttr GB.radiusDictionary (StandardAttr 2) newSec newAuth pktOut @?= Right (Just (Nothing, "hunter2-long-password-12345"))
+        getDecryptedAttr GB.radiusDictionary (StandardAttr 69) newSec newAuth pktOut @?= Right (Just (Just 2, "tun-pass"))
+        getDecryptedAttr GB.radiusDictionary (VsaAttr 311 16) newSec newAuth pktOut @?= Right (Just (Nothing, "send-key-xyz"))
+        -- Response re-keying
+        let upResp = finalizeResponse GB.radiusDictionary newSec newAuth True (Packet AccessAccept 11 newAuth [RawAvp 18 "Welcome"])
+        cliResp <- either (assertFailure . show) pure (rekeyResponsePure GB.radiusDictionary newSec newAuth oldSec oldAuth "resp-seed" upResp)
+        assertBool "Re-keyed response auth verifies" (verifyResponseAuth oldSec oldAuth cliResp)
+        assertBool "Re-keyed response MA verifies" (verifyMessageAuthenticator GB.radiusDictionary oldSec oldAuth cliResp)
+    , testCase "decodeAllAttrs preserves unknown raw AVPs losslessly" $ do
+        let unknownAvp = RawAvp 222 "opaque-vendor-bytes"
+            pkt0 = Packet AccessRequest 3 (Authenticator (BS.replicate 16 0x42)) [unknownAvp]
+        pkt1 <- either (assertFailure . show) pure (GB.setUserName "alice" pkt0)
+        encoded <- either (assertFailure . show) pure (encodePacketStrict pkt1)
+        decoded <- either (assertFailure . show) pure (decodePacket encoded)
+        let allDec = decodeAllAttrs GB.radiusDictionary decoded
+        assertBool "DecodedUnknown preserved" (DecodedUnknown unknownAvp `elem` allDec)
+    ]
+
+extendedAndTlvTests :: TestTree
+extendedAndTlvTests =
+  testGroup
+    "RFC 6929 Extended, Long-Extended, EVS & Recursive TLV"
+    [ testCase "Short Extended, Long Extended fragmentation, EVS, and nested TLV round-trip" $ do
+        p1 <- either (assertFailure . show) pure (GB.setFragStatus GB.valFragStatusFragmentationSupported (Packet AccessRequest 1 zeroAuthenticator []))
+        GB.getFragStatus p1 @?= Right (Just 1)
+        -- Long-Extended fragmentation (> 251 bytes)
+        let bigPayload = BS.pack (take 600 (cycle [0 .. 255]))
+        frags <- either (assertFailure . show) pure (encodeExtendedAvp 245 7 bigPayload)
+        assertBool "Long-Extended > 251 bytes fragments into >= 3 AVPs" (length frags >= 3)
+        extractExtendedValues 245 7 frags @?= Right [bigPayload]
+        -- EVS
+        evsAvps <- either (assertFailure . show) pure (encodeEvsAvp 241 311 9 "evs-data")
+        extractEvsValues 241 311 9 evsAvps @?= Right ["evs-data"]
+        -- Recursive TLV
+        let tree = TlvNode 1 [TlvLeaf 2 "hello", TlvNode 3 [TlvLeaf 4 "nested"]]
+        entry <- either (assertFailure . show) pure (encodeNestedTlv tree)
+        wire <- either (assertFailure . show) pure (encodeTlvEntries [entry])
+        decodedTree <- either (assertFailure . show) pure (decodeNestedTlv (\p -> p == [1] || p == [1, 3]) wire)
+        decodedTree @?= [tree]
+    ]
+
+naiTests :: TestTree
+naiTests =
+  testGroup
+    "RFC 7542 NAI Parser & Normalizer"
+    [ testCase "parses user@realm, @realm, bare user, and multi-hop decorated NAIs" $ do
+        nai <- either (assertFailure . show) pure (parseNai "Alice.Smith@Corp.EXAMPLE.COM")
+        naiUsername nai @?= Just "Alice.Smith"
+        naiHomeRealm nai @?= Just "Corp.EXAMPLE.COM"
+        naiRoutingRealm nai @?= Just "Corp.EXAMPLE.COM"
+        formatNai (normalizeNai nai) @?= "Alice.Smith@corp.example.com"
+
+        anon <- either (assertFailure . show) pure (parseNai "@roaming.example.org")
+        naiUsername anon @?= Nothing
+        naiHomeRealm anon @?= Just "roaming.example.org"
+
+        bare <- either (assertFailure . show) pure (parseNai "localuser")
+        naiUsername bare @?= Just "localuser"
+        naiHomeRealm bare @?= Nothing
+        naiRoutingRealm bare @?= Nothing
+        formatNai bare @?= "localuser"
+
+        dec <- either (assertFailure . show) pure (parseNai "r1.org!r2.net!bob@r3.com")
+        naiHomeRealm dec @?= Just "r1.org"
+        naiRoutingRealm dec @?= Just "r3.com"
+        formatNai (stripDecoration dec) @?= "r1.org!bob@r2.net"
+        formatNai (stripDecoration (stripDecoration dec)) @?= "bob@r1.org"
+    , testCase "rejects malformed NAIs" $ do
+        parseNai "" @?= Left NAIEmpty
+        parseNai "a@b@c.com" @?= Left NAIMultipleAtSigns
+        parseNai "user@-bad.com" @?= Left (NAIInvalidRealm "-bad.com")
+        parseNai "!user@visited.com" @?= Left NAIEmptyDecoration
+    ]
+
+thCodegenTests :: TestTree
+thCodegenTests =
+  testGroup
+    "Template Haskell Generated Bindings (Bundled RFCs + Custom Vendor)"
+    [ testCase "bundled RFC bindings: attr*, get*, get*s, set*, add*, delete*, val*, *Name" $ do
+        adOid GB.attrUserName @?= StandardAttr 1
+        adOid GB.attrMsMppeSendKey @?= VsaAttr 311 16
+        GB.valServiceTypeFramedUser @?= 2
+        GB.serviceTypeName 2 @?= Just "Framed-User"
+        let p0 = Packet AccessRequest 1 zeroAuthenticator []
+        p1 <- either (assertFailure . show) pure (GB.setUserName "alice" p0 >>= GB.addFilterId "acl-out" >>= GB.addFilterId "acl-in")
+        GB.getUserName p1 @?= Right (Just "alice")
+        GB.getFilterIds p1 @?= Right ["acl-out", "acl-in"]
+        let p2 = GB.deleteFilterId p1
+        GB.getFilterIds p2 @?= Right []
+        p3 <- either (assertFailure . show) pure (GB.setTunnelType (4, GB.valTunnelTypeVlan) p2 >>= GB.setTunnelPrivateGroupId (4, "vlan100"))
+        GB.getTunnelType p3 @?= Right (Just (4, 13))
+        GB.getTunnelPrivateGroupId p3 @?= Right (Just (4, "vlan100"))
+    , testCase "custom vendor dictionary bindings (format=2,1 VSA)" $ do
+        adOid CVB.attrAcmeTenantId @?= VsaAttr 42424 100
+        CVB.valAcmeTierEnterprise @?= 10
+        CVB.acmeTierName 10 @?= Just "Enterprise"
+        let p0 = Packet AccessRequest 1 zeroAuthenticator []
+        p1 <- either (assertFailure . show) pure (CVB.setAcmeTenantId "tenant-42" p0 >>= CVB.setAcmeTier CVB.valAcmeTierEnterprise)
+        CVB.getAcmeTenantId p1 @?= Right (Just "tenant-42")
+        CVB.getAcmeTier p1 @?= Right (Just 10)
+    ]
+
+propertyTests :: TestTree
+propertyTests =
+  testGroup
+    "Hedgehog Properties"
+    [ testProperty "lossless Packet wire encode/decode round-trip" prop_wireRoundTrip
+    , testProperty "encrypt=1 User-Password round-trip" prop_encryptUserPassword
+    , testProperty "encrypt=2 Tunnel-Password (tagged & untagged) round-trip" prop_encryptTunnelPassword
+    , testProperty "encrypt=3 Ascend round-trip" prop_encryptAscend
+    , testProperty "NAI format/parse round-trip" prop_naiRoundTrip
+    ]
+
+genPacketCode :: Gen PacketCode
+genPacketCode =
+  Gen.element
+    [ AccessRequest
+    , AccessAccept
+    , AccessReject
+    , AccountingRequest
+    , AccountingResponse
+    , AccessChallenge
+    , StatusServer
+    , DisconnectRequest
+    , DisconnectAck
+    , DisconnectNak
+    , CoARequest
+    , CoAAck
+    , CoANak
+    ]
+
+prop_wireRoundTrip :: Property
+prop_wireRoundTrip = property $ do
+  code <- forAll genPacketCode
+  pid <- forAll (Gen.word8 Range.constantBounded)
+  auth <- Authenticator <$> forAll (Gen.bytes (Range.singleton 16))
+  avps <- forAll (Gen.list (Range.linear 0 15) (RawAvp <$> Gen.word8 (Range.linear 1 255) <*> Gen.bytes (Range.linear 0 120)))
+  let pkt = Packet code pid auth avps
+  bs <- evalEither (encodePacketStrict pkt)
+  decoded <- evalEither (decodePacket bs)
+  decoded === pkt
+
+prop_encryptUserPassword :: Property
+prop_encryptUserPassword = property $ do
+  secret <- SharedSecret <$> forAll (Gen.bytes (Range.linear 1 64))
+  reqAuth <- Authenticator <$> forAll (Gen.bytes (Range.singleton 16))
+  plain <- forAll (Gen.bytes (Range.linear 0 120))
+  let plainClean = fst (BS.spanEnd (== 0) plain)
+  cipher <- evalEither (encryptUserPassword secret reqAuth plainClean)
+  dec <- evalEither (decryptUserPassword secret reqAuth cipher)
+  dec === plainClean
+
+prop_encryptTunnelPassword :: Property
+prop_encryptTunnelPassword = property $ do
+  secret <- SharedSecret <$> forAll (Gen.bytes (Range.linear 1 64))
+  reqAuth <- Authenticator <$> forAll (Gen.bytes (Range.singleton 16))
+  salt <- forAll (Gen.bytes (Range.singleton 2))
+  hasTag <- forAll Gen.bool
+  tag <- forAll (Gen.word8 (Range.linear 0 31))
+  plain <- forAll (Gen.bytes (Range.linear 0 120))
+  let mTag = if hasTag then Just tag else Nothing
+  cipher <- evalEither (encryptTunnelPassword secret reqAuth salt mTag plain)
+  (decTag, decPlain) <- evalEither (decryptTunnelPassword hasTag secret reqAuth cipher)
+  decTag === mTag
+  decPlain === plain
+
+prop_encryptAscend :: Property
+prop_encryptAscend = property $ do
+  secret <- SharedSecret <$> forAll (Gen.bytes (Range.linear 1 64))
+  reqAuth <- Authenticator <$> forAll (Gen.bytes (Range.singleton 16))
+  plain <- forAll (Gen.bytes (Range.linear 0 128))
+  cipher <- evalEither (encryptAscendSecret secret reqAuth plain)
+  dec <- evalEither (decryptAscendSecret secret reqAuth cipher)
+  dec === plain
+
+genLabel :: Gen T.Text
+genLabel = do
+  firstC <- Gen.alphaNum
+  mid <- Gen.text (Range.linear 0 8) Gen.alphaNum
+  pure (T.cons firstC mid)
+
+genRealm :: Gen T.Text
+genRealm = T.intercalate "." <$> Gen.list (Range.linear 2 3) genLabel
+
+prop_naiRoundTrip :: Property
+prop_naiRoundTrip = property $ do
+  mUser <- forAll (Gen.maybe (Gen.text (Range.linear 1 16) Gen.alphaNum))
+  homeR <- forAll genRealm
+  visited <- forAll (Gen.list (Range.linear 0 2) genRealm)
+  let nai0 =
+        NAI
+          { naiUsername = mUser
+          , naiHomeRealm = Just homeR
+          , naiVisitedRealms = visited
+          , naiDecorated = not (null visited)
+          , naiRaw = ""
+          }
+      rendered = formatNai nai0
+  parsed <- evalEither (parseNai rendered)
+  naiUsername parsed === naiUsername nai0
+  naiHomeRealm parsed === naiHomeRealm nai0
+  naiVisitedRealms parsed === naiVisitedRealms nai0
+  naiDecorated parsed === naiDecorated nai0

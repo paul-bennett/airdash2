@@ -1,0 +1,17 @@
+# RFC 7268 - RADIUS Attributes for IEEE 802 Networks
+
+ATTRIBUTE	Allowed-Called-Station-Id	174	string
+ATTRIBUTE	EAP-Peer-Id			175	octets
+ATTRIBUTE	EAP-Server-Id			176	octets
+ATTRIBUTE	Mobility-Domain-Id		177	integer
+ATTRIBUTE	Preauth-Timeout			178	integer
+ATTRIBUTE	MN-HA-MIP6-Key			179	octets
+ATTRIBUTE	WLAN-Pairwise-Cipher		186	integer
+ATTRIBUTE	WLAN-Group-Cipher		187	integer
+ATTRIBUTE	WLAN-AKM-Suite			188	integer
+ATTRIBUTE	WLAN-Group-Mgmt-Cipher		189	integer
+ATTRIBUTE	WLAN-RF-Band			190	integer
+
+VALUE	WLAN-RF-Band	2.4-GHz		1
+VALUE	WLAN-RF-Band	5-GHz		2
+VALUE	WLAN-RF-Band	60-GHz		3

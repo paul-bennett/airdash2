@@ -1,0 +1,771 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+module Main (main) where
+
+import Control.Concurrent (threadDelay)
+import Control.Concurrent.Async (Async, async, cancel, mapConcurrently)
+import Control.Concurrent.STM
+import Control.Exception (SomeException, bracket, catch)
+import Control.Monad (when)
+import Data.Aeson qualified as Aeson
+import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
+import Data.ByteString.Char8 qualified as BS8
+import Data.ByteString.Lazy qualified as BL
+import Data.Map.Strict qualified as Map
+import Data.Maybe (isJust)
+import Data.Text (Text)
+import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
+import Data.Time (UTCTime (..), fromGregorian)
+import Data.Word (Word32)
+import Hedgehog
+import Hedgehog.Gen qualified as Gen
+import Hedgehog.Range qualified as Range
+import Network.ProtoDict
+import Network.Radius'
+import Network.Socket (AddrInfo (..), Socket, SocketType (..))
+import Network.Socket qualified as Sock
+import Network.Socket.ByteString qualified as SB
+import System.FilePath ((</>))
+import System.IO.Temp (withSystemTempDirectory)
+import System.Process (callProcess)
+import Test.Tasty
+import Test.Tasty.Hedgehog (testProperty)
+import Test.Tasty.HUnit
+import Airdash.Config
+import Airdash.Mux
+import Airdash.Mux.ChallengePin
+import Airdash.Mux.Dedup
+import Airdash.Policy
+import Airdash.Server
+import Airdash.StatusServer
+import Airdash.Telemetry
+import Airdash.Telemetry.Types
+import Airdash.Transport
+import Airdash.Transport.RadSec
+import Airdash.Transport.Stream
+import Airdash.Types
+
+main :: IO ()
+main = do
+  eLoaded <- loadBundledRadiusDictionary
+  dict <- either (fail . show) (pure . ldDictionary) eLoaded
+  defaultMain $
+    testGroup
+      "airdash2"
+      [ pureCoreTests dict
+      , configAndReloadTests dict
+      , cacheTests
+      , propertyTests
+      , liveIntegrationTests dict
+      ]
+
+sampleContext :: RequestContext
+sampleContext =
+  RequestContext
+    { rcClient = ClientDef (ClientId "nas-1") "Test NAS" "127.0.0.1" (SharedSecret "client-secret")
+    , rcPeer = PeerAddr "127.0.0.1" 50000
+    , rcTransport = TransportUDP
+    , rcRole = RoleAuth
+    }
+
+sampleTime :: UTCTime
+sampleTime = UTCTime (fromGregorian 2026 11 24) 0
+
+pureCoreTests :: Dictionary -> TestTree
+pureCoreTests dict =
+  testGroup
+    "Pure Functional Core (RadiusM, Pipeline, Streaming ResponsePolicy)"
+    [ testCase "runPolicyPure executes multi-step RadiusM deterministically with zero IO" $ do
+        let policy :: Policy
+            policy pkt = do
+              d <- getDictionary
+              ctx <- getRequestContext
+              addSpanAttr "client" (unClientId (cdId (rcClient ctx)))
+              incCounter "test.packets" 1 [("code", "access")]
+              logEvent LogInfo "Evaluating pure policy" [("src", paHost (rcPeer ctx))]
+              case getAttrByName d "User-Name" pkt of
+                Right (Just (ValText "admin@corp.example")) -> do
+                  saveChallengePin "st-1" (TargetId "t-primary")
+                  _ <- forwardTo (TargetId "t-primary") pkt
+                  pure (DecisionAccept [RawAvp 18 "Welcome admin"])
+                _ ->
+                  pure (DecisionReject [RawAvp 18 "Denied"])
+            env =
+              PureEnv
+                { peDictionary = dict
+                , peRequestContext = sampleContext
+                , peTimestamp = sampleTime
+                , peChallengePins = Map.empty
+                , peMockMux = \_ -> Right (Packet AccessAccept 1 zeroAuthenticator [])
+                }
+            pktOk = either (error . show) id (setAttrByName dict "User-Name" (ValText "admin@corp.example") (Packet AccessRequest 1 zeroAuthenticator []))
+            (dec1, tr1) = runPolicyPure env policy pktOk
+        case dec1 of
+          DecisionAccept [RawAvp 18 "Welcome admin"] -> pure ()
+          other -> assertFailure ("Expected DecisionAccept, got " <> show other)
+        ptSpanAttrs tr1 @?= [("client", "nas-1")]
+        length (ptCounters tr1) @?= 1
+        length (ptLogs tr1) @?= 1
+        ptSavedPins tr1 @?= [("st-1", TargetId "t-primary")]
+        length (ptMuxPlans tr1) @?= 1
+    , testCase "stepResponsePolicy evaluates PrimaryOnly, FirstResponse, FirstAccept, AllAccept, Quorum, AllAck, CustomPolicy" $ do
+        let t1 = TargetId "t1"
+            t2 = TargetId "t2"
+            t3 = TargetId "t3"
+            accept1 = Packet AccessAccept 1 zeroAuthenticator [RawAvp 18 "from-t1"]
+            reject2 = Packet AccessReject 1 zeroAuthenticator [RawAvp 18 "from-t2"]
+            accept3 = Packet AccessAccept 1 zeroAuthenticator [RawAvp 18 "from-t3"]
+
+        -- PrimaryOnly waits for t1 even if t2 arrives first
+        stepResponsePolicy (PrimaryOnly t1) (FanOutState [t1, t2] [(t2, reject2)] [] False) @?= Nothing
+        (pktCode <$> stepResponsePolicy (PrimaryOnly t1) (FanOutState [t1, t2] [(t2, reject2), (t1, accept1)] [] True))
+          @?= Just AccessAccept
+
+        -- FirstResponse decides immediately on first arrival
+        (pktAvps <$> stepResponsePolicy FirstResponse (FanOutState [t1, t2] [(t2, reject2)] [] False))
+          @?= Just [RawAvp 18 "from-t2"]
+
+        -- FirstAccept ignores reject2 while incomplete, accepts immediately when accept3 arrives
+        stepResponsePolicy FirstAccept (FanOutState [t1, t2, t3] [(t2, reject2)] [] False) @?= Nothing
+        (pktCode <$> stepResponsePolicy FirstAccept (FanOutState [t1, t2, t3] [(t2, reject2), (t3, accept3)] [] False))
+          @?= Just AccessAccept
+
+        -- AllAccept short-circuits immediately on first reject!
+        (pktCode <$> stepResponsePolicy (AllAccept MergeFromPrimary) (FanOutState [t1, t2, t3] [(t1, accept1), (t2, reject2)] [] False))
+          @?= Just AccessReject
+        stepResponsePolicy (AllAccept MergeFromPrimary) (FanOutState [t1, t2] [(t1, accept1)] [] False) @?= Nothing
+        (pktCode <$> stepResponsePolicy (AllAccept MergePreferOrder) (FanOutState [t1, t3] [(t1, accept1), (t3, accept3)] [] True))
+          @?= Just AccessAccept
+
+        -- Quorum 2 decides as soon as 2 positive responses arrive and merges attributes via MergePreferOrder
+        stepResponsePolicy (Quorum 2 MergePreferOrder) (FanOutState [t1, t2, t3] [(t1, accept1)] [] False) @?= Nothing
+        Just qRes <- pure (stepResponsePolicy (Quorum 2 MergePreferOrder) (FanOutState [t1, t2, t3] [(t1, accept1), (t3, accept3)] [] False))
+        pktAvps qRes @?= [RawAvp 18 "from-t1", RawAvp 18 "from-t3"]
+
+        -- AllAck waits for all positive acks
+        stepResponsePolicy AllAck (FanOutState [t1, t3] [(t1, accept1)] [] False) @?= Nothing
+        isJust (stepResponsePolicy AllAck (FanOutState [t1, t3] [(t1, accept1), (t3, accept3)] [] True)) @?= True
+
+        -- CustomPolicy
+        let customPol = CustomPolicy (\st -> if length (fosResponses st) >= 1 then Just accept3 else Nothing)
+        stepResponsePolicy customPol (FanOutState [t1] [(t1, accept1)] [] False) @?= Just accept3
+    , testCase "RFC 5997 inbound Status-Server enforces Message-Authenticator and ignores RoleCoA" $ do
+        let reqAuth = Authenticator (BS.pack [1 .. 16])
+            bare = Packet StatusServer 5 reqAuth []
+            sec = cdSecret (rcClient sampleContext)
+        handleStatusServer dict sampleContext bare @?= Nothing
+        let signed = buildStatusServerProbe dict sec 5 reqAuth
+        Just reply <- pure (handleStatusServer dict sampleContext signed)
+        pktCode reply @?= AccessAccept
+        assertBool "Response Auth verifies" (verifyResponseAuth sec reqAuth reply)
+        assertBool "Message-Authenticator verifies" (verifyMessageAuthenticator dict sec reqAuth reply)
+        Just acctReply <- pure (handleStatusServer dict sampleContext {rcRole = RoleAcct} signed)
+        pktCode acctReply @?= AccountingResponse
+        handleStatusServer dict sampleContext {rcRole = RoleCoA} signed @?= Nothing
+    ]
+
+configAndReloadTests :: Dictionary -> TestTree
+configAndReloadTests dict =
+  testGroup
+    "YAML Config Compilation & Atomic TVar Hot-Reload"
+    [ testCase "parses YAML config, compiles to pure Policy via Pipeline, and hot-reloads atomically" $ do
+        let yaml1 =
+              BS8.unlines
+                [ "clients:"
+                , "  - id: nas-1"
+                , "    name: Campus NAS"
+                , "    address: 10.0.0.0/8"
+                , "    secret: s3cr3t"
+                , "upstreams:"
+                , "  - id: home-idp"
+                , "    host: 127.0.0.1"
+                , "    port: 1812"
+                , "    transport: udp"
+                , "    secret: up-sec"
+                , "routes:"
+                , "  - name: corp-route"
+                , "    match:"
+                , "      realm_exact: corp.example"
+                , "    transforms:"
+                , "      - op: set"
+                , "        attr: Reply-Message"
+                , "        value: routed-v1"
+                , "    action:"
+                , "      type: mux"
+                , "      targets: [home-idp]"
+                , "      response_policy: first_accept"
+                , "      attr_merge: prefer_order"
+                , "      post_decision:"
+                , "        mode: drain_in_background"
+                , "        max_concurrent: 16"
+                , "      strip_decoration: true"
+                ]
+            yaml2 =
+              BS8.unlines
+                [ "clients:"
+                , "  - id: nas-1"
+                , "    name: Campus NAS"
+                , "    address: 10.0.0.0/8"
+                , "    secret: s3cr3t"
+                , "routes:"
+                , "  - name: local-accept-v2"
+                , "    match:"
+                , "      realm_exact: corp.example"
+                , "    action:"
+                , "      type: accept"
+                , "      reply_attrs:"
+                , "        - op: set"
+                , "          attr: Reply-Message"
+                , "          value: local-v2"
+                ]
+        cfg1 <- either (assertFailure . T.unpack) pure (parseConfigYaml yaml1)
+        store <- newConfigStore dict cfg1 Nothing
+        rcfg1 <- readConfigStore store
+        rcfgGeneration rcfg1 @?= 1
+        isJust (matchClient (cfgClients cfg1) (PeerAddr "10.42.1.5" 12345) TransportUDP RoleAuth) @?= True
+        isJust (matchClient (cfgClients cfg1) (PeerAddr "192.168.1.1" 12345) TransportUDP RoleAuth) @?= False
+
+        let pkt = either (error . show) id (setAttrByName dict "User-Name" (ValText "home.org!alice@CORP.EXAMPLE") (Packet AccessRequest 1 zeroAuthenticator []))
+            env = PureEnv dict sampleContext sampleTime Map.empty (const (Left "none"))
+            (dec1, _) = runPolicyPure env (rcfgPolicy rcfg1) pkt
+        case dec1 of
+          DecisionMux plan -> do
+            mpTargets plan @?= [TargetId "home-idp"]
+            mpPostDecision plan @?= DrainInBackground 16
+            mpStripDecoration plan @?= True
+          other -> assertFailure ("Expected DecisionMux, got " <> show other)
+
+        cfg2 <- either (assertFailure . T.unpack) pure (parseConfigYaml yaml2)
+        gen2 <- either (assertFailure . T.unpack) pure =<< reloadConfigStore store cfg2
+        gen2 @?= 2
+        rcfg2 <- readConfigStore store
+        let (dec2, _) = runPolicyPure env (rcfgPolicy rcfg2) pkt
+        case dec2 of
+          DecisionAccept _ -> pure ()
+          other -> assertFailure ("Expected DecisionAccept after hot-reload, got " <> show other)
+    ]
+
+cacheTests :: TestTree
+cacheTests =
+  testGroup
+    "Sharded Caches (RFC 5080 Dedup & Access-Challenge Pinning)"
+    [ testCase "RFC 5080 sharded dedup cache handles new, in-flight drop, cached replay, and count" $ do
+        cache <- newDedupCache 16 30 128
+        let key = DedupKey "127.0.0.1" 7 (BS.replicate 16 0x11)
+        checkAndRegister cache key >>= (@?= DedupNew)
+        checkAndRegister cache key >>= (@?= DedupDuplicateInFlight)
+        completeDedup cache key "cached-wire-reply"
+        checkAndRegister cache key >>= (@?= DedupCachedReply "cached-wire-reply")
+        dedupEntryCount cache >>= (@?= 1)
+    , testCase "sharded ChallengePinCache stores and retrieves pinned TargetId" $ do
+        sp <- newChallengePinCache 16 60
+        lookupChallengePinCache sp "opaque-state-1" >>= (@?= Nothing)
+        insertChallengePinCache sp "opaque-state-1" (TargetId "up-eap-2")
+        lookupChallengePinCache sp "opaque-state-1" >>= (@?= Just (TargetId "up-eap-2"))
+    ]
+
+propertyTests :: TestTree
+propertyTests =
+  testGroup
+    "Hedgehog Properties"
+    [ testProperty "AllAccept rejects immediately iff any response is non-positive" prop_allAcceptShortCircuit
+    , testProperty "FirstResponse returns Just iff responses non-empty" prop_firstResponseNonEmpty
+    ]
+
+prop_allAcceptShortCircuit :: Property
+prop_allAcceptShortCircuit = property $ do
+  n <- forAll (Gen.int (Range.linear 1 6))
+  codes <- forAll (Gen.list (Range.singleton n) (Gen.element [AccessAccept, AccessReject, AccessChallenge]))
+  let targets = [TargetId ("t" <> T.pack (show i)) | i <- [1 .. n]]
+      resps = zip targets [Packet c 1 zeroAuthenticator [] | c <- codes]
+      st = FanOutState targets resps [] True
+      mWin = stepResponsePolicy (AllAccept MergeFromPrimary) st
+  case mWin of
+    Nothing -> failure
+    Just p -> isPositiveResponse (pktCode p) === all isPositiveResponse codes
+
+prop_firstResponseNonEmpty :: Property
+prop_firstResponseNonEmpty = property $ do
+  n <- forAll (Gen.int (Range.linear 0 5))
+  let targets = [TargetId ("t" <> T.pack (show i)) | i <- [1 .. max 1 n]]
+      resps = [(TargetId ("t" <> T.pack (show i)), Packet AccessAccept 1 zeroAuthenticator []) | i <- [1 .. n]]
+      st = FanOutState targets resps [] (n > 0)
+  isJust (stepResponsePolicy FirstResponse st) === (n > 0)
+
+-- Live Integration Tests
+
+liveIntegrationTests :: Dictionary -> TestTree
+liveIntegrationTests dict =
+  testGroup
+    "Live Integration Tests (UDP, TCP, RadSec, CoA, Mixed Fan-out, >256 Pool, Health, OTLP)"
+    [ testCase "Mixed UDP + TCP + RadSec concurrent fan-out, CoA fan-out, Proxy-State, re-keying, dedup, Status-Server, and mock OTLP collector" $
+        withSystemTempDirectory "airdash2-tls" $ \tmpDir -> do
+          let certFile = tmpDir </> "server.crt"
+              keyFile = tmpDir </> "server.key"
+          callProcess
+            "openssl"
+            [ "req"
+            , "-x509"
+            , "-newkey"
+            , "rsa:2048"
+            , "-nodes"
+            , "-keyout"
+            , keyFile
+            , "-out"
+            , certFile
+            , "-days"
+            , "1"
+            , "-subj"
+            , "/CN=127.0.0.1"
+            ]
+
+          udpHits <- newTVarIO (0 :: Int)
+          tcpHits <- newTVarIO (0 :: Int)
+          radsecHits <- newTVarIO (0 :: Int)
+          otlpPaths <- newTVarIO ([] :: [(ByteString, ByteString)])
+
+          let clientSecret = SharedSecret "front-client-secret"
+              udpSecret = SharedSecret "up-udp-secret"
+              tcpSecret = SharedSecret "up-tcp-secret"
+              radsecSecret = SharedSecret "radsec"
+
+          bracket (startMockOtlpCollector otlpPaths) (\(_, s, a) -> cancel a >> Sock.close s) $ \(otlpPort, _, _) ->
+            bracket (startMockUdpUpstream dict udpSecret udpHits False 0 "from-udp") (\(_, s, a) -> cancel a >> Sock.close s) $ \(udpPort, _, _) ->
+              bracket (startMockTcpUpstream dict tcpSecret tcpHits "from-tcp") (\(_, s, a) -> cancel a >> Sock.close s) $ \(tcpPort, _, _) ->
+                bracket (startMockRadSecUpstream dict radsecSecret certFile keyFile radsecHits "from-radsec") (\(_, s, a) -> cancel a >> Sock.close s) $ \(radsecPort, _, _) -> do
+                  let cfg =
+                        AirdashConfig
+                          { cfgDictionaries = []
+                          , cfgListeners =
+                              [ ListenerConfig "udp-in" "127.0.0.1" 0 TransportUDP RoleAuth Nothing
+                              , ListenerConfig "coa-in" "127.0.0.1" 0 TransportUDP RoleCoA Nothing
+                              , ListenerConfig "tcp-in" "127.0.0.1" 0 TransportTCP RoleAuth Nothing
+                              , ListenerConfig
+                                  "radsec-in"
+                                  "127.0.0.1"
+                                  0
+                                  TransportRadSec
+                                  RoleRadSec
+                                  (Just (TlsConfig (Just certFile) (Just keyFile) Nothing False False Nothing))
+                              ]
+                          , cfgClients =
+                              [ ClientDef (ClientId "test-cli") "Test Client" "127.0.0.1" clientSecret
+                              ]
+                          , cfgUpstreams =
+                              [ UpstreamDef (TargetId "up-udp") "127.0.0.1" udpPort TransportUDP (Just udpSecret) 3000 0 1 4 Nothing defaultHealthCheckConfig
+                              , UpstreamDef (TargetId "up-tcp") "127.0.0.1" tcpPort TransportTCP (Just tcpSecret) 3000 0 1 4 Nothing defaultHealthCheckConfig
+                              , UpstreamDef
+                                  (TargetId "up-radsec")
+                                  "127.0.0.1"
+                                  radsecPort
+                                  TransportRadSec
+                                  Nothing -- defaults to "radsec" per RFC 6614 §3.4.3
+                                  3000
+                                  0
+                                  1
+                                  4
+                                  (Just (TlsConfig Nothing Nothing Nothing False True (Just "127.0.0.1")))
+                                  defaultHealthCheckConfig
+                              ]
+                          , cfgRoutes =
+                              [ RouteConfig
+                                  { rcName = "fanout-all-three"
+                                  , rcMatch = RouteMatchConfig (Just ["access-request"]) Nothing (Just "fanout.example") Nothing [] Map.empty
+                                  , rcTransforms = []
+                                  , rcAction =
+                                      ActionForward $
+                                        ForwardActionConfig
+                                          { facTargets = [TargetId "up-udp", TargetId "up-tcp", TargetId "up-radsec"]
+                                          , facResponsePolicy = RpcAllAccept
+                                          , facAttrMerge = AmcPreferOrder
+                                          , facPostDecision = PdcDrainInBackground 16
+                                          , facStripDecoration = False
+                                          , facUseStatePinning = True
+                                          , facAddProxyState = True
+                                          }
+                                  }
+                              , RouteConfig
+                                  { rcName = "coa-fanout"
+                                  , rcMatch = RouteMatchConfig (Just ["coa-request", "disconnect-request"]) Nothing Nothing Nothing [] Map.empty
+                                  , rcTransforms = []
+                                  , rcAction =
+                                      ActionForward $
+                                        ForwardActionConfig
+                                          { facTargets = [TargetId "up-udp", TargetId "up-tcp"]
+                                          , facResponsePolicy = RpcAllAck
+                                          , facAttrMerge = AmcFromPrimary
+                                          , facPostDecision = PdcCancelRemaining
+                                          , facStripDecoration = False
+                                          , facUseStatePinning = False
+                                          , facAddProxyState = False
+                                          }
+                                  }
+                              ]
+                          , cfgDedup = DedupConfig 16 30 1024
+                          , cfgStatePin = StatePinConfig 16 60
+                          , cfgTelemetry =
+                              TelemetryConfig
+                                { telServiceName = "airdash2-test"
+                                , telOtlpEndpoint = Just ("http://127.0.0.1:" <> T.pack (show otlpPort))
+                                , telOtlpHeaders = Map.singleton "X-Test-Header" "ok"
+                                , telSampleRatio = 1.0
+                                , telQueueCapacity = 1024
+                                , telBatchSize = 64
+                                , telFlushIntervalMs = 200
+                                , telEnableConsole = False
+                                , telEnableInMemory = True
+                                }
+                          }
+
+                  eSrv <- runServerFromConfig cfg
+                  srv <- either (assertFailure . T.unpack) pure eSrv
+                  let ports = serverBoundPorts srv
+                      inUdp = ports Map.! "udp-in"
+                      inCoa = ports Map.! "coa-in"
+                      inTcp = ports Map.! "tcp-in"
+                      inRadSec = ports Map.! "radsec-in"
+
+                  -- 1. UDP Access-Request fanned out across UDP + TCP + RadSec with User-Password re-keying & Proxy-State
+                  let reqAuth1 = Authenticator (BS.pack [1 .. 16])
+                      pkt1 =
+                        finalizeRequest dict clientSecret True $
+                          either (error . show) id $
+                            setEncryptedAttr dict (StandardAttr 2) clientSecret reqAuth1 (BS.pack [0x91, 0x22]) Nothing "secret-pw-123" $
+                              either (error . show) id $
+                                setAttrByName dict "User-Name" (ValText "alice@fanout.example") $
+                                  Packet AccessRequest 10 reqAuth1 []
+                  resp1 <- sendUdpOnce inUdp (encodePacket pkt1)
+                  pktCode resp1 @?= AccessAccept
+                  assertBool "UDP response authenticator valid" (verifyResponseAuth clientSecret reqAuth1 resp1)
+                  assertBool "UDP response Message-Authenticator valid" (verifyMessageAuthenticator dict clientSecret reqAuth1 resp1)
+                  Right msgs1 <- pure (getAttrsByName dict "Reply-Message" resp1)
+                  assertBool ("Expected 3 merged Reply-Messages, got: " <> show msgs1) (length msgs1 == 3)
+
+                  -- 2. RFC 5080 dedup replay (no additional upstream hits)
+                  uBefore <- readTVarIO udpHits
+                  resp1Dup <- sendUdpOnce inUdp (encodePacket pkt1)
+                  resp1Dup @?= resp1
+                  readTVarIO udpHits >>= (@?= uBefore)
+
+                  -- 3. RFC 6613 RADIUS-over-TCP request
+                  let reqAuth2 = Authenticator (BS.pack [21 .. 36])
+                      pkt2 =
+                        finalizeRequest dict clientSecret True $
+                          either (error . show) id $
+                            setAttrByName dict "User-Name" (ValText "bob@fanout.example") $
+                              Packet AccessRequest 11 reqAuth2 []
+                  resp2 <- sendTcpOnce inTcp (encodePacket pkt2)
+                  pktCode resp2 @?= AccessAccept
+                  assertBool "TCP response authenticator valid" (verifyResponseAuth clientSecret reqAuth2 resp2)
+
+                  -- 4. RFC 6614 RadSec TLS/TCP request
+                  let reqAuth3 = Authenticator (BS.pack [41 .. 56])
+                      pkt3 =
+                        finalizeRequest dict clientSecret True $
+                          either (error . show) id $
+                            setAttrByName dict "User-Name" (ValText "carol@fanout.example") $
+                              Packet AccessRequest 12 reqAuth3 []
+                  resp3 <- sendRadSecOnce inRadSec (encodePacket pkt3)
+                  pktCode resp3 @?= AccessAccept
+                  assertBool "RadSec response authenticator valid" (verifyResponseAuth clientSecret reqAuth3 resp3)
+
+                  -- 5. RFC 5176 CoA-Request fan-out over UDP -> UDP + TCP
+                  let coaPkt =
+                        finalizeRequest dict clientSecret True $
+                          Packet CoARequest 14 zeroAuthenticator [RawAvp 44 "sess-coa-1"]
+                  coaResp <- sendUdpOnce inCoa (encodePacket coaPkt)
+                  pktCode coaResp @?= CoAAck
+                  assertBool "CoA-ACK response authenticator valid" (verifyResponseAuth clientSecret (pktAuthenticator coaPkt) coaResp)
+
+                  -- 6. Inbound RFC 5997 Status-Server
+                  let ssAuth = Authenticator (BS.pack [61 .. 76])
+                      ssPkt = buildStatusServerProbe dict clientSecret 13 ssAuth
+                  ssResp <- sendUdpOnce inUdp (encodePacket ssPkt)
+                  pktCode ssResp @?= AccessAccept
+                  assertBool "Status-Server reply MA valid" (verifyMessageAuthenticator dict clientSecret ssAuth ssResp)
+
+                  -- 7. Verify OpenTelemetry InMemory + live Mock OTLP/HTTP collector (/v1/traces, /v1/metrics, /v1/logs)
+                  emitLog (serverTelemetry srv) (Just (SpanContext (TraceId "0123456789abcdef0123456789abcdef") (SpanId "0123456789abcdef") True)) LogInfo "integration-log" [("test", "yes")]
+                  flushTelemetry (serverTelemetry srv)
+                  threadDelay 100_000
+
+                  Just im <- pure (getInMemoryTelemetry (serverTelemetry srv))
+                  spans <- readTVarIO (imSpans im)
+                  metrics <- readTVarIO (imMetrics im)
+                  logs <- readTVarIO (imLogs im)
+                  assertBool "InMemory captured spans" (not (null spans))
+                  assertBool "InMemory captured metrics" (not (null metrics))
+                  assertBool "InMemory captured trace-correlated logs" (any (isJust . lrTraceId) logs)
+
+                  otlpRecs <- readTVarIO otlpPaths
+                  let paths = map fst otlpRecs
+                  assertBool ("Expected /v1/traces posted, got " <> show paths) ("/v1/traces" `elem` paths)
+                  assertBool ("Expected /v1/metrics posted, got " <> show paths) ("/v1/metrics" `elem` paths)
+                  assertBool ("Expected /v1/logs posted, got " <> show paths) ("/v1/logs" `elem` paths)
+                  mapM_ (\(_, body) -> assertBool "OTLP body must be valid JSON" (isJust (Aeson.decode (BL.fromStrict body) :: Maybe Aeson.Value))) otlpRecs
+
+                  stopServer srv
+    , testCase "Auto-scaling multi-socket UDP pool handles >256 (300) concurrent in-flight IDs" $ do
+        hits <- newTVarIO (0 :: Int)
+        bracket (startMockUdpUpstream dict (SharedSecret "pool-sec") hits False 150_000 "ok") (\(_, s, a) -> cancel a >> Sock.close s) $ \(upPort, _, _) -> do
+          let ud = UpstreamDef (TargetId "scale-up") "127.0.0.1" upPort TransportUDP (Just (SharedSecret "pool-sec")) 5000 0 1 4 Nothing defaultHealthCheckConfig
+          mgr <- newUpstreamPoolManager [ud]
+          results <-
+            mapConcurrently
+              ( \i -> do
+                  let reqAuth = Authenticator (putWord32BE (fromIntegral i :: Word32) <> BS.replicate 12 0x33)
+                  sendToUpstream mgr (TargetId "scale-up") 5000 $ \pid ->
+                    pure (finalizeRequest dict (SharedSecret "pool-sec") True (Packet AccessRequest pid reqAuth []))
+              )
+              ([1 .. 300] :: [Int])
+          let okCount = length [() | Right p <- results, pktCode p == AccessAccept]
+          okCount @?= 300
+          slotCnt <- upstreamPoolSlotCount mgr (TargetId "scale-up")
+          assertBool ("Expected pool to auto-scale to >= 2 sockets for 300 IDs, got " <> show slotCnt) (slotCnt >= 2)
+          closeUpstreamPoolManager mgr
+    , testCase "Outbound RFC 5997 Status-Server health prober detects Healthy -> Zombie -> Dead -> Healthy revival" $ do
+        respondRef <- newTVarIO False
+        bracket (startToggleStatusUpstream dict (SharedSecret "hc-sec") respondRef) (\(_, s, a) -> cancel a >> Sock.close s) $ \(hcPort, _, _) -> do
+          let ud =
+                UpstreamDef
+                  (TargetId "hc-target")
+                  "127.0.0.1"
+                  hcPort
+                  TransportUDP
+                  (Just (SharedSecret "hc-sec"))
+                  1000
+                  0
+                  1
+                  2
+                  Nothing
+                  (HealthCheckConfig True 60 80 2 2)
+          tel <- newNoopTelemetry
+          mgr <- newUpstreamPoolManager [ud]
+          ht <- startHealthTracker dict mgr tel [ud]
+          waitUntil 2000 (fmap (== TargetDead) (getTargetHealth ht (TargetId "hc-target")))
+          getTargetHealth ht (TargetId "hc-target") >>= (@?= TargetDead)
+          atomically (writeTVar respondRef True)
+          waitUntil 2000 (fmap (== TargetHealthy) (getTargetHealth ht (TargetId "hc-target")))
+          getTargetHealth ht (TargetId "hc-target") >>= (@?= TargetHealthy)
+          stopHealthTracker ht
+          closeUpstreamPoolManager mgr
+          shutdownTelemetry tel
+    ]
+
+waitUntil :: Int -> IO Bool -> IO ()
+waitUntil maxMs cond = go 0
+  where
+    go elapsed
+      | elapsed >= maxMs = pure ()
+      | otherwise = do
+          ok <- cond
+          if ok then pure () else threadDelay 25_000 >> go (elapsed + 25)
+
+resolveAddrOne :: AddrInfo -> String -> String -> IO AddrInfo
+resolveAddrOne hints host port = do
+  addrs <- Sock.getAddrInfo (Just hints) (Just host) (Just port)
+  case addrs of
+    (a : _) -> pure a
+    [] -> fail ("Failed to resolve " <> host <> ":" <> port)
+
+sendUdpOnce :: Int -> ByteString -> IO Packet
+sendUdpOnce port wire = do
+  let hints = Sock.defaultHints {addrSocketType = Datagram}
+  ai <- resolveAddrOne hints "127.0.0.1" (show port)
+  bracket (Sock.openSocket ai) Sock.close $ \sock -> do
+    Sock.connect sock (addrAddress ai)
+    SB.sendAll sock wire
+    resp <- SB.recv sock 4096
+    either (fail . show) pure (decodePacket resp)
+
+sendTcpOnce :: Int -> ByteString -> IO Packet
+sendTcpOnce port wire = do
+  let hints = Sock.defaultHints {addrSocketType = Stream}
+  ai <- resolveAddrOne hints "127.0.0.1" (show port)
+  bracket (Sock.openSocket ai) Sock.close $ \sock -> do
+    Sock.connect sock (addrAddress ai)
+    bs <- socketToByteStream sock "127.0.0.1"
+    sendFramedRadius bs wire
+    eRaw <- recvFramedRadius bs
+    raw <- either (fail . T.unpack) pure eRaw
+    either (fail . show) pure (decodePacket raw)
+
+sendRadSecOnce :: Int -> ByteString -> IO Packet
+sendRadSecOnce port wire = do
+  Right tlsParams <- buildClientTlsParams "127.0.0.1" port (Just (TlsConfig Nothing Nothing Nothing False True (Just "127.0.0.1")))
+  let hints = Sock.defaultHints {addrSocketType = Stream}
+  ai <- resolveAddrOne hints "127.0.0.1" (show port)
+  sock <- Sock.openSocket ai
+  Sock.connect sock (addrAddress ai)
+  bs <- connectRadSec tlsParams sock "127.0.0.1"
+  sendFramedRadius bs wire
+  eRaw <- recvFramedRadius bs
+  bsClose bs
+  raw <- either (fail . T.unpack) pure eRaw
+  either (fail . show) pure (decodePacket raw)
+
+mockReplyFor :: Dictionary -> SharedSecret -> Bool -> Text -> Packet -> Packet
+mockReplyFor dict secret sendChallenge msg req =
+  let code =
+        case pktCode req of
+          CoARequest -> CoAAck
+          DisconnectRequest -> DisconnectAck
+          AccountingRequest -> AccountingResponse
+          _ -> if sendChallenge then AccessChallenge else AccessAccept
+      psEcho = [a | a <- pktAvps req, avpType a == 33]
+      avps = [RawAvp 18 (TE.encodeUtf8 msg)] <> ([RawAvp 24 "pin-state-xyz" | sendChallenge]) <> psEcho
+   in finalizeResponse dict secret (pktAuthenticator req) True (Packet code (pktId req) (pktAuthenticator req) avps)
+
+startMockUdpUpstream :: Dictionary -> SharedSecret -> TVar Int -> Bool -> Int -> Text -> IO (Int, Socket, Async ())
+startMockUdpUpstream dict secret hitsVar sendChallenge delayUs msg = do
+  let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Datagram}
+  ai <- resolveAddrOne hints "127.0.0.1" "0"
+  sock <- Sock.openSocket ai
+  Sock.bind sock (addrAddress ai)
+  port <- fromIntegral <$> Sock.socketPort sock
+  worker <- async (loop sock)
+  pure (port, sock, worker)
+  where
+    loop sock = do
+      (raw, peer) <- SB.recvFrom sock 4096
+      _ <- async $ do
+        when (delayUs > 0) (threadDelay delayUs)
+        atomically (modifyTVar' hitsVar (+ 1))
+        case decodePacket raw of
+          Right req ->
+            SB.sendAllTo sock (encodePacket (mockReplyFor dict secret sendChallenge msg req)) peer
+              `catch` (\(_ :: SomeException) -> pure ())
+          Left _ -> pure ()
+      loop sock
+
+startMockTcpUpstream :: Dictionary -> SharedSecret -> TVar Int -> Text -> IO (Int, Socket, Async ())
+startMockTcpUpstream dict secret hitsVar msg = do
+  let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Stream}
+  ai <- resolveAddrOne hints "127.0.0.1" "0"
+  sock <- Sock.openSocket ai
+  Sock.setSocketOption sock Sock.ReuseAddr 1
+  Sock.bind sock (addrAddress ai)
+  Sock.listen sock 64
+  port <- fromIntegral <$> Sock.socketPort sock
+  worker <- async (acceptLoop sock)
+  pure (port, sock, worker)
+  where
+    acceptLoop sock = do
+      (cSock, _) <- Sock.accept sock
+      _ <- async $ do
+        bs <- socketToByteStream cSock "test"
+        runStreamServerLoop bs $ \raw -> do
+          atomically (modifyTVar' hitsVar (+ 1))
+          case decodePacket raw of
+            Left _ -> pure Nothing
+            Right req -> pure (Just (encodePacket (mockReplyFor dict secret False msg req)))
+      acceptLoop sock
+
+startMockRadSecUpstream :: Dictionary -> SharedSecret -> FilePath -> FilePath -> TVar Int -> Text -> IO (Int, Socket, Async ())
+startMockRadSecUpstream dict secret certFile keyFile hitsVar msg = do
+  Right tlsParams <- buildServerTlsParams (TlsConfig (Just certFile) (Just keyFile) Nothing False False Nothing)
+  let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Stream}
+  ai <- resolveAddrOne hints "127.0.0.1" "0"
+  sock <- Sock.openSocket ai
+  Sock.setSocketOption sock Sock.ReuseAddr 1
+  Sock.bind sock (addrAddress ai)
+  Sock.listen sock 64
+  port <- fromIntegral <$> Sock.socketPort sock
+  worker <- async (acceptLoop sock tlsParams)
+  pure (port, sock, worker)
+  where
+    acceptLoop sock tlsParams = do
+      (cSock, _) <- Sock.accept sock
+      _ <- async $
+        ( do
+            bs <- acceptRadSec tlsParams cSock "radsec-test"
+            runStreamServerLoop bs $ \raw -> do
+              atomically (modifyTVar' hitsVar (+ 1))
+              case decodePacket raw of
+                Left _ -> pure Nothing
+                Right req -> pure (Just (encodePacket (mockReplyFor dict secret False msg req)))
+        )
+          `catch` (\(_ :: SomeException) -> Sock.close cSock `catch` (\(_ :: SomeException) -> pure ()))
+      acceptLoop sock tlsParams
+
+startToggleStatusUpstream :: Dictionary -> SharedSecret -> TVar Bool -> IO (Int, Socket, Async ())
+startToggleStatusUpstream dict secret respondVar = do
+  let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Datagram}
+  ai <- resolveAddrOne hints "127.0.0.1" "0"
+  sock <- Sock.openSocket ai
+  Sock.bind sock (addrAddress ai)
+  port <- fromIntegral <$> Sock.socketPort sock
+  worker <- async (loop sock)
+  pure (port, sock, worker)
+  where
+    loop sock = do
+      (raw, peer) <- SB.recvFrom sock 4096
+      alive <- readTVarIO respondVar
+      when alive $
+        case decodePacket raw of
+          Right req | pktCode req == StatusServer -> do
+            let reply = finalizeResponse dict secret (pktAuthenticator req) True (Packet AccessAccept (pktId req) (pktAuthenticator req) [])
+            SB.sendAllTo sock (encodePacket reply) peer `catch` (\(_ :: SomeException) -> pure ())
+          _ -> pure ()
+      loop sock
+
+startMockOtlpCollector :: TVar [(ByteString, ByteString)] -> IO (Int, Socket, Async ())
+startMockOtlpCollector logVar = do
+  let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Stream}
+  ai <- resolveAddrOne hints "127.0.0.1" "0"
+  sock <- Sock.openSocket ai
+  Sock.setSocketOption sock Sock.ReuseAddr 1
+  Sock.bind sock (addrAddress ai)
+  Sock.listen sock 64
+  port <- fromIntegral <$> Sock.socketPort sock
+  worker <- async (acceptLoop sock)
+  pure (port, sock, worker)
+  where
+    acceptLoop sock = do
+      (cSock, _) <- Sock.accept sock
+      _ <- async (handleHttp cSock `catch` (\(_ :: SomeException) -> pure ()) >> Sock.close cSock)
+      acceptLoop sock
+
+    handleHttp cSock = do
+      raw <- readHttpRequest cSock BS.empty
+      let (hdrBlock, bodyRest) = BS.breakSubstring "\r\n\r\n" raw
+          body = BS.drop 4 bodyRest
+          reqLine = BS.takeWhile (/= 13) hdrBlock
+          path =
+            case BS8.words reqLine of
+              (_ : p : _) -> p
+              _ -> "/"
+      atomically (modifyTVar' logVar ((path, body) :))
+      SB.sendAll cSock "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+
+    readHttpRequest cSock acc =
+      case BS.breakSubstring "\r\n\r\n" acc of
+        (hdrs, rest)
+          | not (BS.null rest) ->
+              let bodySoFar = BS.drop 4 rest
+                  cLen = parseContentLength hdrs
+               in if BS.length bodySoFar >= cLen
+                    then pure (hdrs <> "\r\n\r\n" <> BS.take cLen bodySoFar)
+                    else do
+                      chunk <- SB.recv cSock 4096
+                      if BS.null chunk then pure acc else readHttpRequest cSock (acc <> chunk)
+        _ -> do
+          chunk <- SB.recv cSock 4096
+          if BS.null chunk then pure acc else readHttpRequest cSock (acc <> chunk)
+
+    parseContentLength hdrs =
+      let ls = BS8.lines hdrs
+          matching =
+            [ BS8.drop 15 l
+            | l <- ls
+            , BS8.map toLowerAscii (BS8.take 15 l) == "content-length:"
+            ]
+       in case matching of
+            (v : _) -> maybe 0 fst (BS8.readInt (BS8.dropWhile (== ' ') v))
+            [] -> 0
+
+    toLowerAscii c
+      | c >= 'A' && c <= 'Z' = toEnum (fromEnum c + 32)
+      | otherwise = c

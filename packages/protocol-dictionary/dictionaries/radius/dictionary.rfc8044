@@ -1,0 +1,20 @@
+# RFC 8044 - Data Types in RADIUS
+# Defines canonical IANA RADIUS data type aliases and extended management attributes.
+
+DEFINE	RFC8044-Type-Integer		integer
+DEFINE	RFC8044-Type-Enum		enum
+DEFINE	RFC8044-Type-Time		date
+DEFINE	RFC8044-Type-Text		string
+DEFINE	RFC8044-Type-String		octets
+DEFINE	RFC8044-Type-Concat		octets
+DEFINE	RFC8044-Type-IFID		ifid
+DEFINE	RFC8044-Type-IPv4Addr		ipaddr
+DEFINE	RFC8044-Type-IPv6Addr		ipv6addr
+DEFINE	RFC8044-Type-IPv6Prefix		ipv6prefix
+DEFINE	RFC8044-Type-IPv4Prefix		ipv4prefix
+DEFINE	RFC8044-Type-Integer64		integer64
+DEFINE	RFC8044-Type-TLV		tlv
+DEFINE	RFC8044-Type-VSA		vsa
+DEFINE	RFC8044-Type-Extended		extended
+DEFINE	RFC8044-Type-LongExtended	long-extended
+DEFINE	RFC8044-Type-EVS		evs

@@ -1,1 +1,45 @@
-Airdash2
+# Airdash2
+
+A flexible, scalable (>= 1,000 pps), fully instrumented multiplexing RADIUS server and reusable library suite in Haskell.
+
+## Architecture & Packages
+
+Airdash2 is structured as a multi-package Cabal project (`cabal.project`) consisting of three cleanly separated packages:
+
+### 1. `protocol-dictionary` (`packages/protocol-dictionary/`, `Network.ProtoDict.*`)
+- Protocol-agnostic FreeRADIUS-style dictionary parser (`megaparsec`) supporting `VENDOR` (including `format=t,l[,c]`), `BEGIN-VENDOR` / `END-VENDOR` (including `parent=`), `BEGIN-TLV` / `END-TLV`, `ATTRIBUTE` (dotted OIDs, fixed length `[N]`, `has_tag`, `concat`, `encrypt=1..3`), `VALUE`, `DEFINE`, `$INCLUDE`, and optional `$INCLUDE-`.
+- Recursive `$INCLUDE` loader (`Network.ProtoDict.Loader`) with canonical-path cycle detection and source-file tracking (`LoadedDictionary`).
+- Pure compiler (`Network.ProtoDict.Compile`) producing an immutable `Dictionary` with O(log n) lookups by OID, name, vendor, and `VALUE`, plus precomputed `dictEncryptedOids` and `dictConcatOids`.
+- Full Template Haskell `Lift` instances.
+- Bundled RADIUS dictionaries under `dictionaries/radius/` covering RFCs 2865, 2866, 2867, 2868, 2869, 3162, 4372, 4675, 4818, 5176, 5580, 5997, 6911, 6929, 7268, 8044, and Microsoft (RFC 2548).
+
+### 2. `radius-prime` (`packages/radius-prime/`, `Network.Radius'.*`)
+- Pure strict `ByteString` wire framing & codecs (`Network.Radius'.Wire`, `Network.Radius'.Extended`) covering RFCs 2865, 2866, 2868, 2869, 3579, 5176, 5997, 6929 (Short/Long Extended fragmentation, EVS, recursive TLV), and 8044 with lossless raw AVP pass-through.
+- Pure RFC 7542 NAI parser and normalizer (`Network.Radius'.NAI`), including bare usernames, privacy `@realm`, and multi-hop decorated NAIs (`homerealm!user@visitedrealm`).
+- Dictionary-driven generic attribute & pure crypto APIs (`Network.Radius'.Attribute`, `Network.Radius'.Crypto`): resolves types, `VALUE`s, `has_tag`, `concat`, and `encrypt=1/2/3` from `Dictionary`, enforces RFC 3579 `EAP-Message` + `Message-Authenticator`, and provides O(1)-fast-path cross-secret `rekeyRequest` / `rekeyResponse`.
+- Template Haskell codegen (`Network.Radius'.TH`, `generateDictionaryBindings`) that reads dictionary files at compile time with `addDependentFile` and generates typed `attr*`, `get*`, `get*s`, `set*`, `add*`, `delete*`, `val*`, and `*Name` bindings.
+
+### 3. `airdash2` (`packages/airdash2/`, `Airdash.*`, `airdash2` CLI, `airdash2-bench`)
+- **Pure Functional Core** (`Airdash.Policy`, `Airdash.Pipeline`): Packet handling via the pure `RadiusM` operational monad (`type Policy = Packet -> RadiusM PacketDecision`, zero `IO`) with pure deterministic interpreter `runPolicyPure`, plus declarative routing combinators & YAML config compiler (`Airdash.Config`) with atomic `TVar` hot-reload (`SIGHUP`).
+- **Concurrent Fan-Out Multiplexing** (`Airdash.Mux`): Simultaneously fans out across multiple next-hop servers mixing UDP (`Airdash.Transport.UDP`), RADIUS-over-TCP RFC 6613 (`Airdash.Transport.TCP`), and RadSec TLS/TCP RFC 6614 (`Airdash.Transport.RadSec`) via a shared `Airdash.Transport.Stream` core, with streaming `ResponsePolicy` (`PrimaryOnly`, `AllAck`, `Quorum`, `FirstResponse`, `FirstAccept`, `AllAccept`, `CustomPolicy`), `AttrMergePolicy`, `PostDecisionMode` (`CancelRemaining` vs bounded `DrainInBackground`), and `Proxy-State` tagging/stripping.
+- **RFC 5997 `Status-Server`** (`Airdash.StatusServer`): Hop-by-hop inbound handler enforcing mandatory `Message-Authenticator`, plus outbound periodic health & revival probing (`Healthy | Zombie | Dead`) across UDP, TCP, and RadSec.
+- **Scale & Resilience** (`Airdash.Mux.Dedup`, `Airdash.Mux.ChallengePin`, `Airdash.Transport`): RFC 5080 sharded dedup cache, sharded `Access-Challenge` State pinning, and auto-scaling multi-socket/multi-connection upstream pools for >256 concurrent in-flight Packet IDs.
+- **Full OpenTelemetry Instrumentation** (`Airdash.Telemetry.*`): Native OTLP/HTTP JSON exporter for `/v1/traces`, `/v1/metrics` (including counters, up-down counters, gauges, and explicit-bucket histograms), and trace-correlated `/v1/logs`, bounded non-blocking queues, configurable sampling with always-sample-on-error, plus Noop, Console, and In-Memory backends.
+
+## Building, Testing & Benchmarking
+
+```bash
+# Build all packages, CLI, and benchmark
+cabal build all
+
+# Run all unit, RFC vector, Hedgehog property, TH, and live integration tests with HPC coverage
+cabal test all --enable-coverage --test-show-details=direct
+
+# Run sustained throughput & latency benchmark (>= 1,000 pps target)
+cabal run airdash2-bench -- --packets 5000 --concurrency 128 --fanout 2
+
+# Validate a configuration, dump compiled dictionary, or run the server
+cabal run airdash2 -- --check-config examples/airdash2.yaml
+cabal run airdash2 -- --dump-dictionary examples/airdash2.yaml | head -n 40
+cabal run airdash2 -- --config examples/airdash2.yaml
+```

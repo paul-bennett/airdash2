@@ -1,0 +1,382 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+module Airdash.Transport.Stream
+  ( -- * Abstract ByteStream
+    ByteStream (..)
+  , mkBufferedByteStream
+  , socketToByteStream
+
+    -- * Exact 2-Byte RADIUS Stream Framing
+  , recvFramedRadius
+  , sendFramedRadius
+
+    -- * Full-Duplex Server Loop (shared by RFC 6613 TCP & RFC 6614 RadSec)
+  , runStreamServerLoop
+
+    -- * Auto-Scaling Multiplexed Stream Client Pool
+  , IdMask256 (..)
+  , fullIdMask
+  , allocIdFromMask
+  , freeIdInMask
+  , StreamClientPool
+  , newStreamClientPool
+  , closeStreamClientPool
+  , sendViaStreamPool
+  , streamPoolSlotCount
+  ) where
+
+import Control.Concurrent.Async (Async, async, cancel, withAsync)
+import Control.Concurrent.STM
+import Control.Exception (SomeException, bracket, catch, finally, try)
+import Data.Bits (clearBit, countTrailingZeros, setBit)
+import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
+import Data.IORef
+import Data.IntMap.Strict (IntMap)
+import Data.IntMap.Strict qualified as IntMap
+import Data.Text (Text)
+import Data.Text qualified as T
+import Data.Word (Word64, Word8)
+import Network.Radius'.Types (Packet (..), PacketId)
+import Network.Radius'.Wire (decodePacket, encodePacket, maxPacketLength, minPacketLength, peekPacketLength)
+import Network.Socket (Socket)
+import Network.Socket qualified as Sock
+import Network.Socket.ByteString qualified as SB
+import System.Timeout (timeout)
+
+-- | Abstract stream transport for RFC 6613 (TCP) and RFC 6614 (RadSec TLS).
+data ByteStream = ByteStream
+  { bsReadExact :: Int -> IO (Either Text ByteString)
+  , bsWriteAll :: ByteString -> IO ()
+  , bsClose :: IO ()
+  , bsPeer :: !Text
+  }
+
+-- | Build a 'ByteStream' with an internal leftover buffer so arbitrary-sized
+-- TCP/TLS record reads return exact byte slices.
+mkBufferedByteStream ::
+  IO ByteString ->
+  (ByteString -> IO ()) ->
+  IO () ->
+  Text ->
+  IO ByteStream
+mkBufferedByteStream recvChunk sendBytes closeAct peer = do
+  bufRef <- newIORef BS.empty
+  let readExact needed
+        | needed <= 0 = pure (Right BS.empty)
+        | otherwise = go BS.empty needed
+      go acc remBytes = do
+        leftover <- readIORef bufRef
+        if BS.length leftover >= remBytes
+          then do
+            let (takePart, restPart) = BS.splitAt remBytes leftover
+            writeIORef bufRef restPart
+            pure (Right (acc <> takePart))
+          else do
+            writeIORef bufRef BS.empty
+            let acc' = acc <> leftover
+                rem' = remBytes - BS.length leftover
+            chunk <- recvChunk
+            if BS.null chunk
+              then pure (Left "EOF")
+              else
+                if BS.length chunk >= rem'
+                  then do
+                    let (takePart, restPart) = BS.splitAt rem' chunk
+                    writeIORef bufRef restPart
+                    pure (Right (acc' <> takePart))
+                  else go (acc' <> chunk) (rem' - BS.length chunk)
+  pure
+    ByteStream
+      { bsReadExact = readExact
+      , bsWriteAll = sendBytes
+      , bsClose = closeAct
+      , bsPeer = peer
+      }
+
+socketToByteStream :: Socket -> Text -> IO ByteStream
+socketToByteStream sock peer =
+  mkBufferedByteStream
+    (SB.recv sock 4096)
+    (SB.sendAll sock)
+    (Sock.close sock `catch` (\(_ :: SomeException) -> pure ()))
+    peer
+
+-- | Read one exact length-framed RADIUS packet per RFC 6613 §2.5 / RFC 6614 §3.4.
+recvFramedRadius :: ByteStream -> IO (Either Text ByteString)
+recvFramedRadius bs = do
+  eHdr <- bsReadExact bs 4
+  case eHdr of
+    Left err -> pure (Left err)
+    Right hdr ->
+      case peekPacketLength hdr of
+        Nothing -> pure (Left "Incomplete RADIUS header")
+        Just totalLen
+          | totalLen < minPacketLength || totalLen > maxPacketLength ->
+              pure (Left ("Invalid RADIUS stream packet length: " <> T.pack (show totalLen)))
+          | otherwise -> do
+              eBody <- bsReadExact bs (totalLen - 4)
+              case eBody of
+                Left err -> pure (Left err)
+                Right body -> pure (Right (hdr <> body))
+
+sendFramedRadius :: ByteStream -> ByteString -> IO ()
+sendFramedRadius = bsWriteAll
+
+-- | Full-duplex server loop shared by TCP (RFC 6613) and RadSec (RFC 6614) listeners.
+runStreamServerLoop :: ByteStream -> (ByteString -> IO (Maybe ByteString)) -> IO ()
+runStreamServerLoop stream handlePacket = do
+  writeQ <- newTBQueueIO 1024
+  withAsync (writerLoop writeQ) $ \writerAsync ->
+    readerLoop writeQ `finally` do
+      cancel writerAsync
+      bsClose stream
+  where
+    writerLoop writeQ = do
+      bytes <- atomically (readTBQueue writeQ)
+      sendFramedRadius stream bytes
+      writerLoop writeQ
+
+    readerLoop writeQ = do
+      ePkt <- recvFramedRadius stream `catch` (\(ex :: SomeException) -> pure (Left (T.pack (show ex))))
+      case ePkt of
+        Left _ -> pure ()
+        Right raw -> do
+          _ <- async $ do
+            mReply <- handlePacket raw `catch` (\(_ :: SomeException) -> pure Nothing)
+            case mReply of
+              Nothing -> pure ()
+              Just replyBytes -> atomically (writeTBQueue writeQ replyBytes)
+          readerLoop writeQ
+
+-- O(1) 256-slot Packet ID bitmask allocator (bit=1 free, bit=0 in-use)
+
+data IdMask256 = IdMask256 !Word64 !Word64 !Word64 !Word64
+  deriving stock (Eq, Show)
+
+fullIdMask :: IdMask256
+fullIdMask = IdMask256 maxBound maxBound maxBound maxBound
+
+allocIdFromMask :: IdMask256 -> Maybe (Word8, IdMask256)
+allocIdFromMask (IdMask256 w0 w1 w2 w3)
+  | w0 /= 0 =
+      let i = countTrailingZeros w0
+       in Just (fromIntegral i, IdMask256 (clearBit w0 i) w1 w2 w3)
+  | w1 /= 0 =
+      let i = countTrailingZeros w1
+       in Just (fromIntegral (64 + i), IdMask256 w0 (clearBit w1 i) w2 w3)
+  | w2 /= 0 =
+      let i = countTrailingZeros w2
+       in Just (fromIntegral (128 + i), IdMask256 w0 w1 (clearBit w2 i) w3)
+  | w3 /= 0 =
+      let i = countTrailingZeros w3
+       in Just (fromIntegral (192 + i), IdMask256 w0 w1 w2 (clearBit w3 i))
+  | otherwise = Nothing
+
+freeIdInMask :: Word8 -> IdMask256 -> IdMask256
+freeIdInMask pid (IdMask256 w0 w1 w2 w3)
+  | i < 64 = IdMask256 (setBit w0 i) w1 w2 w3
+  | i < 128 = IdMask256 w0 (setBit w1 (i - 64)) w2 w3
+  | i < 192 = IdMask256 w0 w1 (setBit w2 (i - 128)) w3
+  | otherwise = IdMask256 w0 w1 w2 (setBit w3 (i - 192))
+  where
+    i = fromIntegral pid :: Int
+
+-- Auto-scaling multiplexed stream client pool (>256 concurrent in-flight IDs)
+
+data StreamSlot = StreamSlot
+  { ssFreeIds :: !(TVar IdMask256)
+  , ssPending :: !(TVar (IntMap (TMVar (Either Text Packet))))
+  , ssAlive :: !(TVar Bool)
+  , ssWriteQ :: !(TBQueue ByteString)
+  , ssClose :: IO ()
+  , ssWorkers :: ![Async ()]
+  }
+
+data StreamClientPool = StreamClientPool
+  { scpOpenStream :: IO (Either Text ByteStream)
+  , scpMaxSlots :: !Int
+  , scpSlots :: !(TVar [StreamSlot])
+  }
+
+newStreamClientPool :: Int -> IO (Either Text ByteStream) -> IO StreamClientPool
+newStreamClientPool maxSlots openAct = do
+  slotsVar <- newTVarIO []
+  pure StreamClientPool {scpOpenStream = openAct, scpMaxSlots = max 1 maxSlots, scpSlots = slotsVar}
+
+closeStreamClientPool :: StreamClientPool -> IO ()
+closeStreamClientPool pool = do
+  slots <- atomically $ do
+    ss <- readTVar (scpSlots pool)
+    writeTVar (scpSlots pool) []
+    pure ss
+  mapM_ closeStreamSlot slots
+
+streamPoolSlotCount :: StreamClientPool -> IO Int
+streamPoolSlotCount pool = length <$> readTVarIO (scpSlots pool)
+
+closeStreamSlot :: StreamSlot -> IO ()
+closeStreamSlot slot = do
+  atomically $ writeTVar (ssAlive slot) False
+  failAllPending slot "stream slot closed"
+  mapM_ cancel (ssWorkers slot)
+  ssClose slot `catch` (\(_ :: SomeException) -> pure ())
+
+failAllPending :: StreamSlot -> Text -> IO ()
+failAllPending slot reason = do
+  waiters <- atomically $ do
+    m <- readTVar (ssPending slot)
+    writeTVar (ssPending slot) IntMap.empty
+    pure (IntMap.elems m)
+  mapM_ (\mv -> atomically (voidTryPut mv (Left reason))) waiters
+
+voidTryPut :: TMVar a -> a -> STM ()
+voidTryPut mv x = do
+  _ <- tryPutTMVar mv x
+  pure ()
+
+sendViaStreamPool ::
+  StreamClientPool ->
+  Int ->
+  (PacketId -> IO Packet) ->
+  IO (Either Text Packet)
+sendViaStreamPool pool timeoutMs buildPkt = do
+  eLease <- acquireSlotAndId pool
+  case eLease of
+    Left err -> pure (Left err)
+    Right (slot, pid, respVar) ->
+      bracket (pure ()) (\_ -> releaseSlotId slot pid) $ \_ -> do
+        pkt <- buildPkt pid
+        let wire = encodePacket pkt
+        eSend <- try $ do
+          ok <- readTVarIO (ssAlive slot)
+          if ok
+            then atomically (writeTBQueue (ssWriteQ slot) wire)
+            else ioError (userError "stream slot disconnected")
+        case eSend of
+          Left (ex :: SomeException) -> do
+            markSlotDead pool slot ("Stream send failed: " <> T.pack (show ex))
+            pure (Left ("Stream send failed: " <> T.pack (show ex)))
+          Right () -> do
+            mResp <- timeout (max 50 timeoutMs * 1000) (atomically (takeTMVar respVar))
+            case mResp of
+              Nothing -> pure (Left "Stream upstream timed out")
+              Just res -> pure res
+
+acquireSlotAndId ::
+  StreamClientPool ->
+  IO (Either Text (StreamSlot, PacketId, TMVar (Either Text Packet)))
+acquireSlotAndId pool = do
+  mExisting <- atomically $ readTVar (scpSlots pool) >>= tryAllocExisting
+  case mExisting of
+    Just lease -> pure (Right lease)
+    Nothing -> do
+      aliveCount <- atomically $ do
+        ss <- readTVar (scpSlots pool)
+        alive <- filterMAlive ss
+        writeTVar (scpSlots pool) alive
+        pure (length alive)
+      if aliveCount >= scpMaxSlots pool
+        then pure (Left ("Stream pool exhausted (max=" <> T.pack (show (scpMaxSlots pool)) <> ")"))
+        else do
+          eStream <- scpOpenStream pool
+          case eStream of
+            Left err -> pure (Left err)
+            Right bs -> do
+              slot <- buildStreamSlot bs
+              mLease <- atomically $ do
+                modifyTVar' (scpSlots pool) (<> [slot])
+                tryAllocOne slot
+              case mLease of
+                Just lease -> pure (Right lease)
+                Nothing -> pure (Left "Failed to allocate ID on new stream slot")
+
+buildStreamSlot :: ByteStream -> IO StreamSlot
+buildStreamSlot bs = do
+  freeVar <- newTVarIO fullIdMask
+  pendVar <- newTVarIO IntMap.empty
+  aliveVar <- newTVarIO True
+  writeQ <- newTBQueueIO 1024
+  writer <- async (writerLoop bs writeQ aliveVar)
+  reader <- async (readerLoop bs pendVar aliveVar)
+  pure
+    StreamSlot
+      { ssFreeIds = freeVar
+      , ssPending = pendVar
+      , ssAlive = aliveVar
+      , ssWriteQ = writeQ
+      , ssClose = bsClose bs
+      , ssWorkers = [writer, reader]
+      }
+  where
+    writerLoop s q alive =
+      go `catch` (\(_ :: SomeException) -> atomically (writeTVar alive False))
+      where
+        go = do
+          chunk <- atomically (readTBQueue q)
+          sendFramedRadius s chunk
+          go
+
+    readerLoop s pend alive = go
+      where
+        go = do
+          eRaw <- recvFramedRadius s `catch` (\(ex :: SomeException) -> pure (Left (T.pack (show ex))))
+          case eRaw of
+            Left err -> do
+              atomically $ writeTVar alive False
+              ws <- atomically $ do
+                m <- readTVar pend
+                writeTVar pend IntMap.empty
+                pure (IntMap.elems m)
+              mapM_ (\mv -> atomically (voidTryPut mv (Left ("Stream closed: " <> err)))) ws
+            Right raw -> do
+              case decodePacket raw of
+                Right pkt -> do
+                  mMv <- atomically $ IntMap.lookup (fromIntegral (pktId pkt)) <$> readTVar pend
+                  maybe (pure ()) (\mv -> atomically (voidTryPut mv (Right pkt))) mMv
+                Left _ -> pure ()
+              go
+
+filterMAlive :: [StreamSlot] -> STM [StreamSlot]
+filterMAlive [] = pure []
+filterMAlive (s : ss) = do
+  ok <- readTVar (ssAlive s)
+  rest <- filterMAlive ss
+  pure (if ok then s : rest else rest)
+
+tryAllocExisting :: [StreamSlot] -> STM (Maybe (StreamSlot, PacketId, TMVar (Either Text Packet)))
+tryAllocExisting [] = pure Nothing
+tryAllocExisting (s : ss) = do
+  ok <- readTVar (ssAlive s)
+  if not ok
+    then tryAllocExisting ss
+    else do
+      mLease <- tryAllocOne s
+      maybe (tryAllocExisting ss) (pure . Just) mLease
+
+tryAllocOne :: StreamSlot -> STM (Maybe (StreamSlot, PacketId, TMVar (Either Text Packet)))
+tryAllocOne slot = do
+  mask <- readTVar (ssFreeIds slot)
+  case allocIdFromMask mask of
+    Nothing -> pure Nothing
+    Just (pid, mask') -> do
+      mv <- newEmptyTMVar
+      writeTVar (ssFreeIds slot) mask'
+      modifyTVar' (ssPending slot) (IntMap.insert (fromIntegral pid) mv)
+      pure (Just (slot, pid, mv))
+
+releaseSlotId :: StreamSlot -> PacketId -> IO ()
+releaseSlotId slot pid =
+  atomically $ do
+    modifyTVar' (ssPending slot) (IntMap.delete (fromIntegral pid))
+    modifyTVar' (ssFreeIds slot) (freeIdInMask pid)
+
+markSlotDead :: StreamClientPool -> StreamSlot -> Text -> IO ()
+markSlotDead pool slot reason = do
+  atomically $ writeTVar (ssAlive slot) False
+  failAllPending slot reason
+  closeStreamSlot slot
+  atomically $ do
+    ss <- readTVar (scpSlots pool)
+    alive <- filterMAlive ss
+    writeTVar (scpSlots pool) alive

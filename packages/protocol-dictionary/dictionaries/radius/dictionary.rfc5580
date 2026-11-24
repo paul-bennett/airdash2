@@ -1,0 +1,21 @@
+# RFC 5580 - Carrying Location Objects in RADIUS and Diameter
+
+ATTRIBUTE	Operator-Name			126	string
+ATTRIBUTE	Location-Information		127	octets
+ATTRIBUTE	Location-Data			128	octets
+ATTRIBUTE	Basic-Location-Policy-Rules	129	octets
+ATTRIBUTE	Extended-Location-Policy-Rules	130	string
+ATTRIBUTE	Location-Capable		131	integer
+ATTRIBUTE	Requested-Location-Info		132	integer
+
+VALUE	Location-Capable	Civ-Location		1
+VALUE	Location-Capable	Geo-Location		2
+VALUE	Location-Capable	Users-Filters		4
+VALUE	Location-Capable	NAS-Filters		8
+
+VALUE	Requested-Location-Info	Civ-Location		1
+VALUE	Requested-Location-Info	Geo-Location		2
+VALUE	Requested-Location-Info	Users-Filters		4
+VALUE	Requested-Location-Info	NAS-Filters		8
+VALUE	Requested-Location-Info	Future-Requests		16
+VALUE	Requested-Location-Info	None			32

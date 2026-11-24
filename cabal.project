@@ -1,0 +1,16 @@
+packages:
+  packages/protocol-dictionary/protocol-dictionary.cabal
+  packages/radius-prime/radius-prime.cabal
+  packages/airdash2/airdash2.cabal
+
+tests: True
+benchmarks: True
+
+package protocol-dictionary
+  ghc-options: -Wall -Wcompat -Widentities -Wincomplete-record-updates -Wincomplete-uni-patterns -Wpartial-fields -Wredundant-constraints -O2
+
+package radius-prime
+  ghc-options: -Wall -Wcompat -Widentities -Wincomplete-record-updates -Wincomplete-uni-patterns -Wpartial-fields -Wredundant-constraints -O2
+
+package airdash2
+  ghc-options: -Wall -Wcompat -Widentities -Wincomplete-record-updates -Wincomplete-uni-patterns -Wpartial-fields -Wredundant-constraints -O2

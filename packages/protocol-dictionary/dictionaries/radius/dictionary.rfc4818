@@ -1,0 +1,3 @@
+# RFC 4818 - RADIUS Delegated-IPv6-Prefix Attribute
+
+ATTRIBUTE	Delegated-IPv6-Prefix		123	ipv6prefix
