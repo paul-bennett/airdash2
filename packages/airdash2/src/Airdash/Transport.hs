@@ -31,9 +31,7 @@ poolDef (PoolUDP d _) = d
 poolDef (PoolTCP d _) = d
 poolDef (PoolRadSec d _) = d
 
-newtype UpstreamPoolManager = UpstreamPoolManager
-  { upmPools :: TVar (Map TargetId UpstreamPool)
-  }
+newtype UpstreamPoolManager = UpstreamPoolManager (TVar (Map TargetId UpstreamPool))
 
 newUpstreamPoolManager :: [UpstreamDef] -> IO UpstreamPoolManager
 newUpstreamPoolManager defs = do

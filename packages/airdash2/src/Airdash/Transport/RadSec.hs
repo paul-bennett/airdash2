@@ -94,8 +94,7 @@ buildClientTlsParams host _port mCfg = do
       pure $
         Right
           baseParams
-            { TLS.clientUseMaxFragmentLength = Nothing
-            , TLS.clientShared = shared
+            { TLS.clientShared = shared
             , TLS.clientSupported = supported
             , TLS.clientHooks = hooks
             }
