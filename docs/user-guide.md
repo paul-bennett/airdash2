@@ -1,0 +1,391 @@
+# Airdash2 — User Guide
+
+This guide covers installing, configuring, operating, benchmarking, and programming with **Airdash2** and its Haskell libraries (`protocol-dictionary`, `radius-prime`, and `airdash2`).
+
+---
+
+## 1. Prerequisites & Building
+
+### Toolchain
+Airdash2 uses a multi-package Cabal project (`cabal.project`) targeting GHC 9.6–9.10 and Cabal 3.10+.
+
+```bash
+# Build all libraries, the airdash2 server CLI, the benchmark, and all test suites
+cabal build all
+
+# Run the full test suite (unit, RFC vectors, Hedgehog properties, TH, and live UDP/TCP/RadSec/OTLP tests)
+cabal test all --test-show-details=direct
+
+# Run tests with GHC HPC coverage reports
+cabal test all --enable-coverage --test-show-details=direct
+```
+
+---
+
+## 2. Running the `airdash2` Server CLI
+
+Because the `airdash2` package defines both the server (`exe:airdash2`) and benchmark (`exe:airdash2-bench`) executables, invoke the CLI via `cabal run exe:airdash2 -- ...` (or run the installed `airdash2` binary directly).
+
+### CLI Commands
+
+| Flag | Description |
+|---|---|
+| `--config FILE` / `-c FILE` | Start Airdash2 using the specified YAML configuration file. |
+| `--check-config FILE` | Validate YAML syntax, route/upstream references, and configured dictionaries, then print a summary and exit. |
+| `--dump-dictionary FILE` | Load the bundled + configured dictionaries for `FILE` and print all compiled attributes, OIDs, data types, and encryption methods. |
+| `--version` / `-v` | Print version information. |
+| `--help` / `-h` | Show usage help. |
+
+### Quick Start
+
+```bash
+# 1. Validate the example configuration
+cabal run exe:airdash2 -- --check-config examples/airdash2.yaml
+
+# 2. Inspect compiled dictionary attributes
+cabal run exe:airdash2 -- --dump-dictionary examples/airdash2.yaml | head -n 40
+
+# 3. Start the server
+cabal run exe:airdash2 -- --config examples/airdash2.yaml
+```
+
+### Hot-Reloading & Graceful Shutdown
+- **`SIGHUP`**: Atomically re-reads, validates, and compiles the YAML config file, swaps the active `Policy`, client table, and upstream map via STM (`TVar`), and synchronizes upstream transport pools without dropping in-flight packets. If the modified YAML is invalid, the error is logged to `stderr` and the previous valid configuration remains active.
+- **`SIGINT` / `SIGTERM`**: Stops listeners, cancels health probers, closes upstream pools, and flushes pending OpenTelemetry spans, metrics, and logs before exiting.
+
+```bash
+kill -HUP <airdash2-pid>
+```
+
+---
+
+## 3. Configuration Reference (YAML)
+
+See [examples/airdash2.yaml](../examples/airdash2.yaml) for a complete working example. Below is each top-level section.
+
+### 3.1 `dictionaries` (Optional)
+Airdash2 automatically loads its bundled RADIUS dictionary covering RFCs 2865–8044 and Microsoft (RFC 2548). You can layer additional FreeRADIUS-format vendor dictionaries on top (later files override earlier definitions on conflict):
+
+```yaml
+dictionaries:
+  - /etc/airdash2/dictionaries/dictionary.acme
+  - /etc/airdash2/dictionaries/dictionary.cisco
+```
+
+### 3.2 `listeners`
+Configure any combination of UDP, RADIUS-over-TCP (RFC 6613), and RadSec TLS/TCP (RFC 6614) listeners:
+
+```yaml
+listeners:
+  - name: auth-udp
+    host: 0.0.0.0
+    port: 1812
+    transport: udp          # udp | tcp | radsec
+    role: auth              # auth | acct | coa | radsec
+
+  - name: acct-udp
+    host: 0.0.0.0
+    port: 1813
+    transport: udp
+    role: acct
+
+  - name: coa-udp
+    host: 0.0.0.0
+    port: 3799
+    transport: udp
+    role: coa
+
+  - name: auth-tcp
+    host: 0.0.0.0
+    port: 2082
+    transport: tcp
+    role: auth
+
+  - name: radsec-tls
+    host: 0.0.0.0
+    port: 2083
+    transport: radsec
+    role: radsec
+    tls:
+      cert_file: /etc/airdash2/server.crt
+      key_file: /etc/airdash2/server.key
+      ca_file: /etc/airdash2/ca.crt
+      require_client_cert: true
+```
+
+> **Note on RFC 5997 `Status-Server`**: Inbound `Status-Server` (Code 12) packets are handled strictly hop-by-hop (never proxied) and require a valid `Message-Authenticator`. Auth/RadSec listeners reply `Access-Accept`, `acct` listeners reply `Accounting-Response`, and `coa` listeners silently discard `Status-Server` by default.
+
+### 3.3 `clients`
+Define authorized RADIUS clients / NAS devices using exact IPv4 addresses, CIDR blocks, or `*` wildcards:
+
+```yaml
+clients:
+  - id: campus-edge
+    name: Campus Edge NAS
+    address: 10.0.0.0/8
+    secret: shared-edge-secret
+
+  - id: localhost
+    name: Local Dev Client
+    address: 127.0.0.1
+    secret: testing123
+```
+
+### 3.4 `upstreams`
+Define next-hop RADIUS servers. Each upstream can independently use UDP, TCP, or RadSec—even when combined inside a single fan-out route:
+
+```yaml
+upstreams:
+  - id: billing-udp
+    host: 10.10.1.10
+    port: 1812
+    transport: udp
+    secret: billing-udp-secret
+    timeout_ms: 3000
+    retries: 1
+    min_pool_size: 2
+    max_pool_size: 16       # Auto-scales up to 16 * 256 = 4,096 concurrent in-flight IDs
+    status_server_probe:
+      enabled: true
+      interval_ms: 5000
+      timeout_ms: 2000
+      unhealthy_threshold: 3
+      revival_count: 2
+
+  - id: partner-radsec
+    host: idp.partner.example
+    port: 2083
+    transport: radsec
+    # secret omitted -> defaults to "radsec" per RFC 6614 §3.4.3
+    timeout_ms: 3000
+    retries: 1
+    max_pool_size: 8
+    tls:
+      ca_file: /etc/airdash2/ca.crt
+      cert_file: /etc/airdash2/client.crt
+      key_file: /etc/airdash2/client.key
+      server_name: idp.partner.example
+      insecure_skip_verify: false
+    status_server_probe:
+      enabled: true
+      interval_ms: 5000
+      timeout_ms: 2000
+      unhealthy_threshold: 3
+      revival_count: 2
+```
+
+### 3.5 `routes`
+Routes are evaluated in order; the first matching route executes its `transforms` and `action`.
+
+#### Match Criteria (`match`)
+All specified criteria are AND-combined (omitted fields match anything):
+- `packet_codes`: List of packet codes (e.g., `[access-request]`, `[accounting-request]`, `[coa-request, disconnect-request]`).
+- `client_ids`: List of configured client IDs.
+- `realm_exact`: Exact match on the normalized RFC 7542 routing realm extracted from `User-Name` (for decorated NAIs like `home.org!alice@visited.net`, the routing realm is `visited.net`).
+- `realm_suffix`: Suffix match on the normalized RFC 7542 routing realm (e.g., `corp.example`).
+- `attr_present`: List of dictionary attribute names that must be present.
+- `attr_equals`: Map of `Attr-Name: expected-value` (supports dictionary `VALUE` names like `Service-Type: Framed-User`).
+
+#### Attribute Transforms (`transforms`)
+Applied to the outgoing request before dispatching:
+- `op: set` — Replace all occurrences of `attr` with `value`.
+- `op: add` — Append a new occurrence of `attr` with `value`.
+- `op: delete` — Remove all occurrences of `attr`.
+- `op: strip_decoration` — Strip one outer `!` routing decoration layer from `User-Name` (e.g., `home.org!alice@visited.net` → `alice@home.org`).
+
+#### Actions (`action`)
+- **`type: accept`** / **`type: reject`**: Terminate locally with optional `reply_attrs`.
+- **`type: drop`**: Silently discard the packet with an optional `reason` for telemetry logs.
+- **`type: mux`** (or `type: forward`): Concurrently multiplex the request across `targets`:
+
+```yaml
+routes:
+  - name: corp-auth-fanout
+    match:
+      packet_codes: [access-request]
+      realm_suffix: corp.example
+    transforms:
+      - op: add
+        attr: Operator-Name
+        value: 1airdash2.example
+    action:
+      type: mux
+      targets: [billing-udp, partner-radsec]
+      response_policy: first_accept     # See table below
+      attr_merge: prefer_order          # from_primary | prefer_order | concat_all
+      post_decision:
+        mode: drain_in_background       # cancel_remaining | drain_in_background
+        max_concurrent: 64
+      strip_decoration: true
+      state_pinning: true
+      proxy_state: true
+```
+
+#### Response Policies (`response_policy`)
+
+| Policy | YAML Syntax | Behavior |
+|---|---|---|
+| **Primary Only** | `primary_only` or `{ type: primary_only, primary: id }` | Reply as soon as the primary target responds; other targets run as shadow legs. |
+| **First Response** | `first_response` | Reply immediately with whichever upstream responds first. |
+| **First Accept** | `first_accept` | Reply immediately on the first positive response (`Access-Accept` / `Accounting-Response` / `CoA-ACK` / `Disconnect-ACK`); if all reject, return the fallback rejection. |
+| **All Accept** | `all_accept` | Require every target to accept (short-circuiting immediately on any reject) and merge reply AVPs using `attr_merge`. |
+| **All Ack** | `all_ack` | Wait until every target positively acknowledges (ideal for accounting / CoA fan-out). |
+| **Quorum** | `{ type: quorum, quorum: 2 }` | Reply as soon as `k` targets respond positively, merging AVPs using `attr_merge`. |
+
+#### Post-Decision Lifecycle (`post_decision`)
+- `cancel_remaining`: Immediately cancel remaining in-flight upstream legs once `response_policy` decides.
+- `{ mode: drain_in_background, max_concurrent: 64 }`: Reply to the NAS immediately while allowing up to `max_concurrent` shadow legs to finish in the background and emit latency histograms/spans.
+
+### 3.6 `dedup`, `state_pinning`, and `telemetry`
+
+```yaml
+dedup:
+  shards: 16                  # Sharded STM maps (RFC 5080)
+  ttl_seconds: 30
+  max_entries_per_shard: 4096
+
+state_pinning:
+  shards: 16                  # Pins Access-Challenge State (Attr 24) to its upstream
+  ttl_seconds: 60
+
+telemetry:
+  service_name: airdash2
+  otlp_endpoint: http://127.0.0.1:4318   # Exports /v1/traces, /v1/metrics, /v1/logs
+  otlp_headers:
+    Authorization: "Bearer my-token"
+  sampling_ratio: 0.25                   # 0.0..1.0 (errors are always sampled)
+  queue_capacity: 8192                   # Non-blocking bounded queues
+  batch_size: 256
+  flush_interval_ms: 1000
+  enable_console: false
+  enable_in_memory: false
+```
+
+---
+
+## 4. Using Airdash2 Libraries in Haskell
+
+### 4.1 `protocol-dictionary` (`Network.ProtoDict`)
+
+Load the bundled RADIUS dictionary or merge custom vendor dictionaries:
+
+```haskell
+import Network.ProtoDict
+
+loadDicts :: IO Dictionary
+loadDicts = do
+  Right base   <- loadBundledRadiusDictionary
+  Right custom <- loadDictionary "/etc/airdash2/dictionary.acme"
+  let dict = mergeDictionaries (ldDictionary base) (ldDictionary custom)
+  -- O(log n) lookups by name, OID, or VALUE:
+  print (lookupByName "User-Name" dict)
+  print (lookupValueName "Service-Type" 2 dict)  -- Just "Framed-User"
+  print (isEncryptedOid (StandardAttr 2) dict)   -- True (User-Password)
+  pure dict
+```
+
+### 4.2 `radius-prime` (`Network.Radius'` & `Network.Radius'.TH`)
+
+#### Generic Runtime API (Works with Hot-Reloaded Dictionaries)
+
+```haskell
+import Network.ProtoDict
+import Network.Radius'
+
+inspectPacket :: Dictionary -> SharedSecret -> ByteString -> IO ()
+inspectPacket dict secret wireBytes =
+  case decodePacket wireBytes of
+    Left err -> print err
+    Right pkt -> do
+      -- RFC 3579 / 5997 Message-Authenticator validation
+      print (validateEapSecurity dict secret (pktAuthenticator pkt) pkt)
+      -- Dictionary-driven typed lookup
+      case getAttrByName dict "User-Name" pkt of
+        Right (Just (ValText rawUser)) ->
+          case parseNai rawUser of
+            Right nai -> print (naiRoutingRealm (normalizeNai nai))
+            Left err  -> print err
+        _ -> pure ()
+```
+
+#### Compile-Time Template Haskell Codegen (`Network.Radius'.TH`)
+
+Generate zero-boilerplate, strongly typed accessors and `VALUE` constants from any FreeRADIUS-style dictionary file:
+
+```haskell
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE TemplateHaskell #-}
+
+module MyRadiusModule where
+
+import Network.Radius'
+import Network.Radius'.TH
+
+$(generateDictionaryBindings "dictionaries/radius/dictionary.rfc2865")
+
+tagFramedUser :: Packet -> Either CodecError Packet
+tagFramedUser pkt = do
+  mUser <- getUserName pkt                 -- Either CodecError (Maybe Text)
+  mIp   <- getNasIpAddress pkt             -- Either CodecError (Maybe IPv4)
+  setServiceType valServiceTypeFramedUser pkt
+```
+
+### 4.3 Pure Haskell Policies (`Airdash.Policy` & `runServerWithPolicy`)
+
+Write complex multi-step routing logic in pure Haskell with zero `IO` inside `RadiusM`, test it deterministically with `runPolicyPure`, and deploy it with `runServerWithPolicy` (see [examples/CustomMux.hs](../examples/CustomMux.hs)):
+
+```haskell
+import Airdash.Policy
+import Airdash.Server (runServerWithPolicy)
+import Airdash.Types
+
+myPolicy :: Policy
+myPolicy pkt = do
+  ctx <- getRequestContext
+  addSpanAttr "nas.name" (cdName (rcClient ctx))
+  res <- forwardTo (TargetId "primary-idp") pkt
+  case res of
+    Right resp | pktCode resp == AccessAccept -> do
+      incCounter "auth.accepted" 1 []
+      pure (DecisionRespond resp)
+    Right resp -> pure (DecisionRespond resp)
+    Left err   -> pure (DecisionDrop err)
+```
+
+Testing `myPolicy` purely without sockets or timers:
+
+```haskell
+let env = PureEnv dict testCtx timestamp Map.empty (\_ -> Right mockAccept)
+    (decision, trace) = runPolicyPure env myPolicy samplePacket
+```
+
+---
+
+## 5. Benchmarking Throughput & Latency
+
+Run the built-in sustained load benchmark (`airdash2-bench`) to verify end-to-end multiplexing throughput (with cross-secret `User-Password` re-keying, `Message-Authenticator` verification, and RFC 5080 dedup):
+
+```bash
+cabal run airdash2-bench -- --packets 5000 --concurrency 128 --fanout 2
+```
+
+Available flags:
+- `--packets N` / `-n N` (default `5000`): Total requests to issue.
+- `--concurrency C` / `-c C` (default `128`): Number of concurrent client worker threads.
+- `--fanout F` / `-f F` (default `2`): Simultaneous mock UDP upstreams per request (`AllAccept`).
+- `--min-pps P` (default `1000.0`): Pass/fail sustained throughput threshold in packets per second.
+
+---
+
+## 6. Operational Troubleshooting
+
+- **Packets silently dropped from a NAS**:
+  - Verify the NAS source IP matches a configured `clients` entry (`address` exact IP, CIDR, or `*`) and shared `secret`.
+  - Check whether the packet contains `EAP-Message` (79) or is `Status-Server` (12) without a valid `Message-Authenticator` (80) — Airdash2 strictly enforces RFC 3579 §3.2 and RFC 5997 §3.2.
+- **RadSec connection fails authentication**:
+  - Per RFC 6614 §3.4.3, RadSec defaults the RADIUS shared secret to `"radsec"` when `secret` is omitted. Ensure both peer and server agree on `"radsec"` (or configure an explicit matching `secret`).
+  - For self-signed test environments, set `tls.ca_file` to the signing CA certificate (or `tls.insecure_skip_verify: true` only in non-production tests).
+- **Upstream pool saturation under high RTT / high pps**:
+  - Increase `upstreams[].max_pool_size` (each slot holds up to 256 concurrent in-flight RADIUS Packet IDs; e.g., `max_pool_size: 16` supports 4,096 concurrent in-flight transactions per upstream).
+- **OTLP collector unreachable**:
+  - Airdash2 never blocks RADIUS packet handling if the OTLP collector slows down or drops offline; telemetry queues drop excess items safely and increment internal drop/export-error counters.

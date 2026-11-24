@@ -39,7 +39,13 @@ cabal test all --enable-coverage --test-show-details=direct
 cabal run airdash2-bench -- --packets 5000 --concurrency 128 --fanout 2
 
 # Validate a configuration, dump compiled dictionary, or run the server
-cabal run airdash2 -- --check-config examples/airdash2.yaml
-cabal run airdash2 -- --dump-dictionary examples/airdash2.yaml | head -n 40
-cabal run airdash2 -- --config examples/airdash2.yaml
+cabal run exe:airdash2 -- --check-config examples/airdash2.yaml
+cabal run exe:airdash2 -- --dump-dictionary examples/airdash2.yaml | head -n 40
+cabal run exe:airdash2 -- --config examples/airdash2.yaml
 ```
+
+## Documentation
+
+- [User Guide](docs/user-guide.md) — CLI usage, YAML configuration reference, library usage (`protocol-dictionary`, `radius-prime`, `airdash2`), benchmarking, and troubleshooting.
+- [Design Notes](docs/design-notes.md) — Detailed architecture, wire/crypto invariants, concurrency & auto-scaling pool model, and OpenTelemetry design.
+
