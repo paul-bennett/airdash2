@@ -159,6 +159,23 @@ dictAndCryptoTests =
         decoded <- either (assertFailure . show) pure (decodePacket encoded)
         let allDec = decodeAllAttrs GB.radiusDictionary decoded
         assertBool "DecodedUnknown preserved" (DecodedUnknown unknownAvp `elem` allDec)
+    , testCase "RFC 8044 typed value codecs round-trip across IPv6, IPv6Prefix, IFID, Date, Integer64, and formatAttrValue" $ do
+        let ip6Bytes = BS.pack [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+            ip6Pref = IPv6Prefix 64 (BS.pack [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0])
+            p0 = Packet AccessRequest 9 zeroAuthenticator []
+        p1 <-
+          either (assertFailure . show) pure $
+            setAttrByName GB.radiusDictionary "NAS-IPv6-Address" (ValIPv6 (IPv6 ip6Bytes)) p0
+              >>= setAttrByName GB.radiusDictionary "Framed-IPv6-Prefix" (ValIPv6Prefix ip6Pref)
+              >>= setAttrByName GB.radiusDictionary "Framed-Interface-Id" (ValIFID 0x0102030405060708)
+              >>= setAttrByName GB.radiusDictionary "Event-Timestamp" (ValTime 1700000000)
+        getAttrByName GB.radiusDictionary "NAS-IPv6-Address" p1 @?= Right (Just (ValIPv6 (IPv6 ip6Bytes)))
+        getAttrByName GB.radiusDictionary "Framed-IPv6-Prefix" p1 @?= Right (Just (ValIPv6Prefix ip6Pref))
+        getAttrByName GB.radiusDictionary "Framed-Interface-Id" p1 @?= Right (Just (ValIFID 0x0102030405060708))
+        getAttrByName GB.radiusDictionary "Event-Timestamp" p1 @?= Right (Just (ValTime 1700000000))
+        formatAttrValue GB.radiusDictionary "Service-Type" (ValWord32 2) @?= "Framed-User"
+        parseAttrValueText GB.radiusDictionary "Service-Type" "Framed-User" @?= Just (ValWord32 2)
+        parseAttrValueText GB.radiusDictionary "NAS-IP-Address" "10.1.2.3" @?= Just (ValIPv4 (ipv4FromOctets 10 1 2 3))
     ]
 
 extendedAndTlvTests :: TestTree

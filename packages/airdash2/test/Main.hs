@@ -37,6 +37,7 @@ import Airdash.Config
 import Airdash.Mux
 import Airdash.Mux.ChallengePin
 import Airdash.Mux.Dedup
+import Airdash.Pipeline
 import Airdash.Policy
 import Airdash.Server
 import Airdash.StatusServer
@@ -552,6 +553,74 @@ liveIntegrationTests dict =
           stopHealthTracker ht
           closeUpstreamPoolManager mgr
           shutdownTelemetry tel
+    , testCase "Live Access-Challenge State pinning routes follow-up Access-Request directly to pinned upstream + runServerWithPolicy" $ do
+        hits1 <- newTVarIO (0 :: Int)
+        hits2 <- newTVarIO (0 :: Int)
+        -- Upstream 1 issues Access-Challenge with State="pin-state-xyz"; Upstream 2 issues Access-Accept
+        bracket (startMockUdpUpstream dict (SharedSecret "up1-sec") hits1 True 0 "from-up1") (\(_, s, a) -> cancel a >> Sock.close s) $ \(p1, _, _) ->
+          bracket (startMockUdpUpstream dict (SharedSecret "up2-sec") hits2 False 0 "from-up2") (\(_, s, a) -> cancel a >> Sock.close s) $ \(p2, _, _) -> do
+            let cliSec = SharedSecret "pin-cli-sec"
+                cfg =
+                  AirdashConfig
+                    { cfgDictionaries = []
+                    , cfgListeners = [ListenerConfig "udp-pin" "127.0.0.1" 0 TransportUDP RoleAuth Nothing]
+                    , cfgClients = [ClientDef (ClientId "c1") "C1" "127.0.0.1" cliSec]
+                    , cfgUpstreams =
+                        [ UpstreamDef (TargetId "up-1") "127.0.0.1" p1 TransportUDP (Just (SharedSecret "up1-sec")) 3000 0 1 2 Nothing defaultHealthCheckConfig
+                        , UpstreamDef (TargetId "up-2") "127.0.0.1" p2 TransportUDP (Just (SharedSecret "up2-sec")) 3000 0 1 2 Nothing defaultHealthCheckConfig
+                        ]
+                    , cfgRoutes = []
+                    , cfgDedup = defaultDedupConfig
+                    , cfgStatePin = defaultStatePinConfig
+                    , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                    }
+                -- Custom pure Haskell Policy using Pipeline combinators
+                routes =
+                  [ Route
+                      { routeName = "eap-pin-route"
+                      , routePredicate = PredAnd (PredPacketCode [AccessRequest]) (PredOr (PredRealmSuffix "eap.example") (PredAttrPresent "State"))
+                      , routeTransforms = [TransformAdd "Operator-Name" "1test.example", TransformStripNaiDecoration]
+                      , routeAction = RouteMux [TargetId "up-1", TargetId "up-2"] (PrimaryOnly (TargetId "up-1")) CancelRemaining False True False
+                      }
+                  ]
+            eSrv <- runServerWithPolicy cfg (compileRoutes routes)
+            srv <- either (assertFailure . T.unpack) pure eSrv
+            let inPort = serverBoundPorts srv Map.! "udp-pin"
+
+            -- Round 1: initial request hits up-1 (primary), receives Access-Challenge with State="pin-state-xyz"
+            let auth1 = Authenticator (BS.pack [71 .. 86])
+                req1 =
+                  finalizeRequest dict cliSec True $
+                    either (error . show) id $
+                      setAttrByName dict "User-Name" (ValText "home.eap.example!u1@visited.eap.example") $
+                        Packet AccessRequest 1 auth1 []
+            resp1 <- sendUdpOnce inPort (encodePacket req1)
+            pktCode resp1 @?= AccessChallenge
+            Right (Just (ValOctets stBytes)) <- pure (getAttrByName dict "State" resp1)
+            stBytes @?= "pin-state-xyz"
+
+            -- Round 2: follow-up request carrying State="pin-state-xyz" MUST pin directly to up-1 (up-2 NOT hit!)
+            h2Before <- readTVarIO hits2
+            let auth2 = Authenticator (BS.pack [87 .. 102])
+                req2 =
+                  finalizeRequest dict cliSec True $
+                    Packet AccessRequest 2 auth2 [RawAvp 24 stBytes]
+            resp2 <- sendUdpOnce inPort (encodePacket req2)
+            pktCode resp2 @?= AccessChallenge
+            readTVarIO hits2 >>= (@?= h2Before)
+            stopServer srv
+    , testCase "Telemetry bounded non-blocking queues drop safely when full and Sampler respects ratio" $ do
+        let tCfg = defaultTelemetryConfig {telQueueCapacity = 16, telFlushIntervalMs = 60_000, telEnableInMemory = True}
+        th <- startTelemetry tCfg
+        -- Blast 40 metrics without flushing -> bounded queue (16) drops overflow without blocking!
+        mapM_ (\i -> recordCounter th "test.burst" (fromIntegral (i :: Int)) []) [1 .. 40]
+        stats <- getTelemetryStats th
+        assertBool ("Expected dropped metrics > 0, got " <> show stats) (tsDroppedMetrics stats > 0)
+        assertBool "SampleAlwaysOn returns True" (shouldSample SampleAlwaysOn (BS.replicate 16 0xff))
+        assertBool "SampleAlwaysOff returns False" (not (shouldSample SampleAlwaysOff (BS.replicate 16 0x00)))
+        assertBool "SampleTraceIdRatio 0.5 samples 0x00.." (shouldSample (SampleTraceIdRatio 0.5) (BS.replicate 16 0x00))
+        assertBool "SampleTraceIdRatio 0.5 skips 0xff.." (not (shouldSample (SampleTraceIdRatio 0.5) (BS.replicate 16 0xff)))
+        shutdownTelemetry th
     ]
 
 waitUntil :: Int -> IO Bool -> IO ()
