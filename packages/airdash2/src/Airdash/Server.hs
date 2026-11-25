@@ -362,7 +362,7 @@ handleRawPacketBody rcfg dedup muxRt reg tel runner transport role peer raw = do
       clients = cfgClients (rcfgRaw rcfg)
   case matchClient clients peer transport role of
     Nothing -> do
-      recordCounter tel "airdash.packets.unknown_client" 1 [("peer", paHost peer)]
+      recordCounter tel "airdash.packets.unknown_client" 1 [("transport", T.pack (show transport)), ("role", T.pack (show role))]
       pure Nothing
     Just ctx ->
       case decodePacket raw of

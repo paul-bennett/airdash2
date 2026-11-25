@@ -1433,6 +1433,37 @@ liveIntegrationTests dict =
         assertBool ("Expected ::1 peer to match ::1 client rule, got host=" <> T.unpack (paHost peerLoopback)) (addressMatches "::1" (paHost peerLoopback))
         assertBool ("Expected 2001:db8::42 peer to match 2001:db8::/32 CIDR, got host=" <> T.unpack (paHost peerDoc)) (addressMatches "2001:db8::/32" (paHost peerDoc))
         assertBool ("Expected ::ffff:127.0.0.1 peer to match 127.0.0.1/32, got host=" <> T.unpack (paHost peerMapped)) (addressMatches "127.0.0.1/32" (paHost peerMapped))
+    , testCase "Security Issue 6: airdash.packets.unknown_client metric omits unbounded spoofable peer IP label" $ do
+        let cfg =
+              AirdashConfig
+                { cfgDictionaries = []
+                , cfgListeners = [ListenerConfig "udp-unk" "127.0.0.1" 0 TransportUDP RoleAuth Nothing]
+                , cfgClients = [ClientDef (ClientId "other") "Other" "198.51.100.1/32" (SharedSecret "sec")]
+                , cfgUpstreams = []
+                , cfgBackends = []
+                , cfgRoutes = []
+                , cfgDedup = defaultDedupConfig
+                , cfgStatePin = defaultStatePinConfig
+                , cfgSecurity = defaultSecurityConfig
+                , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True, telSampleRatio = 1.0}
+                }
+        Right srv <- runServerFromConfig cfg
+        bracket (pure srv) stopServer $ \s -> do
+          let port = serverBoundPorts s Map.! "udp-unk"
+              hints = Sock.defaultHints {addrSocketType = Datagram}
+          ai <- resolveAddrOne hints "127.0.0.1" (show port)
+          bracket (Sock.openSocket ai) Sock.close $ \sock -> do
+            Sock.connect sock (addrAddress ai)
+            SB.sendAll sock (encodePacket (Packet AccessRequest 1 zeroAuthenticator []))
+          threadDelay 60_000
+          flushTelemetry (serverTelemetry s)
+          Just im <- pure (getInMemoryTelemetry (serverTelemetry s))
+          metrics <- readTVarIO (imMetrics im)
+          let unkMetrics = filter (\m -> mpName m == "airdash.packets.unknown_client") metrics
+          assertBool "Expected airdash.packets.unknown_client metric to be recorded" (not (null unkMetrics))
+          assertBool
+            ("Expected unknown_client metric NOT to contain unbounded 'peer' label, got: " <> show (map mpAttributes unkMetrics))
+            (all (\m -> all (\(k, _) -> k /= "peer") (mpAttributes m)) unkMetrics)
     ]
 
 waitUntil :: Int -> IO Bool -> IO ()
