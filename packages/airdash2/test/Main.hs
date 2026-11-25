@@ -1523,6 +1523,57 @@ liveIntegrationTests dict =
         -- Oldest 192.168.1.1 entry SHOULD have been evicted instead
         cnt <- dedupEntryCount cache
         assertBool ("Expected dedup cache count <= 16, got " <> show cnt) (cnt <= 16)
+    , testCase "Security Issue 9: per-client token-bucket rate limiter throttles bursts including Status-Server" $ do
+        let sec = SharedSecret "rl-secret"
+            yamlRl =
+              BS8.unlines
+                [ "dictionaries: []"
+                , "security:"
+                , "  max_client_pps: 1"
+                , "  client_burst: 3"
+                , "telemetry:"
+                , "  enable_in_memory: true"
+                , "  sample_ratio: 1.0"
+                , "listeners:"
+                , "  - name: udp-rl"
+                , "    transport: udp"
+                , "    host: 127.0.0.1"
+                , "    port: 0"
+                , "    role: auth"
+                , "clients:"
+                , "  - id: rl-nas"
+                , "    address: 127.0.0.1/32"
+                , "    secret: rl-secret"
+                , "upstreams: []"
+                , "routes: []"
+                ]
+        Right cfgRl <- pure (parseConfigYaml yamlRl)
+        Right srvRl <- runServerFromConfig cfgRl
+        bracket (pure srvRl) stopServer $ \srv -> do
+          let port = serverBoundPorts srv Map.! "udp-rl"
+              hints = Sock.defaultHints {addrSocketType = Datagram}
+          ai <- resolveAddrOne hints "127.0.0.1" (show port)
+          bracket (Sock.openSocket ai) Sock.close $ \sock -> do
+            Sock.connect sock (addrAddress ai)
+            -- Blast 10 valid signed Status-Server packets immediately (burst=3, rate=1 pps)
+            mapM_
+              ( \i ->
+                  let pkt = finalizeRequest dict sec True (Packet StatusServer i (Authenticator (BS.replicate 16 i)) [])
+                   in SB.sendAll sock (encodePacket pkt)
+              )
+              [1 .. 10]
+            -- Drain all replies arriving within 150ms
+            let drain acc = do
+                  mP <- timeout 120_000 (SB.recv sock 4096)
+                  case mP of
+                    Nothing -> pure acc
+                    Just _ -> drain (acc + 1)
+            replies <- drain (0 :: Int)
+            assertBool ("Expected rate-limited replies <= 4 (burst=3), got " <> show replies) (replies <= 4 && replies >= 1)
+          flushTelemetry (serverTelemetry srv)
+          Just im <- pure (getInMemoryTelemetry (serverTelemetry srv))
+          metrics <- readTVarIO (imMetrics im)
+          assertBool "Expected airdash.packets.rate_limited counter" (any (\m -> mpName m == "airdash.packets.rate_limited") metrics)
     ]
 
 waitUntil :: Int -> IO Bool -> IO ()

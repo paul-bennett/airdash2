@@ -36,6 +36,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (UTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
+import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
 import Network.ProtoDict.Compile (lookupByName)
 import Network.ProtoDict.Types (AttrDef (..), AttrOid (..), Dictionary)
@@ -62,6 +63,13 @@ import Airdash.Transport.TCP (startTcpListenerWithLimits)
 import Airdash.Transport.UDP (startUdpListener)
 import Airdash.Types
 
+data ClientTokenBucket = ClientTokenBucket
+  { ctbTokens :: !Double
+  , ctbLastNs :: !Word64
+  }
+
+type RateLimiter = TVar (Map ClientId ClientTokenBucket)
+
 type PolicyRunner =
   RuntimeConfig ->
   MuxRuntime ->
@@ -81,6 +89,7 @@ data AirdashServer = AirdashServer
   , srvHealth :: !HealthTracker
   , srvMux :: !MuxRuntime
   , srvTelemetry :: !TelemetryHandle
+  , srvRateLimiter :: !RateLimiter
   , srvBoundPorts :: !(Map Text Int)
   , srvSockets :: ![Socket]
   , srvWorkers :: ![Async ()]
@@ -185,9 +194,10 @@ startServerWithDict dict cfg mCustomPolicy runner = do
       setMuxSecurity muxRt (cfgSecurity cfg)
 
       inFlightVar <- newTVarIO (0 :: Int)
+      rateLimiter <- newTVarIO Map.empty
       sweeper <- async (cacheSweeperLoop dedup pinCache)
 
-      eListeners <- startAllListeners store dedup muxRt backendReg tel inFlightVar runner (cfgListeners cfg)
+      eListeners <- startAllListeners store dedup muxRt backendReg tel inFlightVar rateLimiter runner (cfgListeners cfg)
       case eListeners of
         Left err -> do
           cancel sweeper
@@ -208,6 +218,7 @@ startServerWithDict dict cfg mCustomPolicy runner = do
                 , srvHealth = health
                 , srvMux = muxRt
                 , srvTelemetry = tel
+                , srvRateLimiter = rateLimiter
                 , srvBoundPorts = portsMap
                 , srvSockets = socks
                 , srvWorkers = sweeper : listenerAsyncs
@@ -234,6 +245,8 @@ reloadServer srv newCfg = do
         Right gen -> do
           setMuxSecurity (srvMux srv) (cfgSecurity newCfg)
           syncUpstreamPools (srvPoolMgr srv) (cfgUpstreams newCfg)
+          let activeClientIds = Map.fromList [(cdId c, ()) | c <- cfgClients newCfg]
+          atomically $ modifyTVar' (srvRateLimiter srv) (`Map.intersection` activeClientIds)
           pure (Right gen)
 
 reloadServerFromFile :: AirdashServer -> FilePath -> IO (Either Text Int)
@@ -259,14 +272,15 @@ startAllListeners ::
   BackendRegistry ->
   TelemetryHandle ->
   TVar Int ->
+  RateLimiter ->
   PolicyRunner ->
   [ListenerConfig] ->
   IO (Either Text (Map Text Int, [Socket], [Async ()]))
-startAllListeners store dedup muxRt reg tel inFlightVar runner = go Map.empty [] []
+startAllListeners store dedup muxRt reg tel inFlightVar rateLimiter runner = go Map.empty [] []
   where
     go ports socks workers [] = pure (Right (ports, socks, workers))
     go ports socks workers (lc : rest) = do
-      eOne <- startOneListener store dedup muxRt reg tel inFlightVar runner lc
+      eOne <- startOneListener store dedup muxRt reg tel inFlightVar rateLimiter runner lc
       case eOne of
         Left err -> do
           mapM_ cancel workers
@@ -282,11 +296,12 @@ startOneListener ::
   BackendRegistry ->
   TelemetryHandle ->
   TVar Int ->
+  RateLimiter ->
   PolicyRunner ->
   ListenerConfig ->
   IO (Either Text (Int, Socket, Async ()))
-startOneListener store dedup muxRt reg tel inFlightVar runner lc =
-  let handler peer raw = handleRawPacket store dedup muxRt reg tel inFlightVar runner (lcTransport lc) (lcRole lc) peer raw
+startOneListener store dedup muxRt reg tel inFlightVar rateLimiter runner lc =
+  let handler peer raw = handleRawPacket store dedup muxRt reg tel inFlightVar rateLimiter runner (lcTransport lc) (lcRole lc) peer raw
       getLimits = do
         rcfg <- readConfigStore store
         let sec = cfgSecurity (rcfgRaw rcfg)
@@ -309,6 +324,40 @@ startOneListener store dedup muxRt reg tel inFlightVar runner lc =
             Nothing -> pure (Left ("RadSec listener " <> lcName lc <> " missing tls configuration"))
             Just tlsCfg -> startRadSecListenerWithLimits (lcHost lc) (lcPort lc) tlsCfg getLimits handler
 
+allowClientPacket :: RateLimiter -> SecurityConfig -> ClientId -> Word64 -> IO Bool
+allowClientPacket rl secCfg cid nowNs
+  | secMaxClientPps secCfg <= 0 = pure True
+  | otherwise =
+      let rate :: Double
+          rate = fromIntegral (secMaxClientPps secCfg)
+          burst :: Double
+          burst =
+            fromIntegral $
+              if secClientBurst secCfg > 0
+                then secClientBurst secCfg
+                else secMaxClientPps secCfg
+       in atomically $ do
+            buckets <- readTVar rl
+            case Map.lookup cid buckets of
+              Nothing -> do
+                let remTokens = max 0.0 (burst - 1.0)
+                writeTVar rl (Map.insert cid (ClientTokenBucket remTokens nowNs) buckets)
+                pure True
+              Just b -> do
+                let elapsedSec :: Double
+                    elapsedSec =
+                      if nowNs >= ctbLastNs b
+                        then fromIntegral (nowNs - ctbLastNs b) / 1.0e9
+                        else 0.0
+                    refilled = min burst (ctbTokens b + elapsedSec * rate)
+                if refilled >= 1.0
+                  then do
+                    writeTVar rl (Map.insert cid (ClientTokenBucket (refilled - 1.0) nowNs) buckets)
+                    pure True
+                  else do
+                    writeTVar rl (Map.insert cid (ClientTokenBucket refilled nowNs) buckets)
+                    pure False
+
 -- | Shared hot-path packet pipeline for UDP, TCP (RFC 6613), and RadSec (RFC 6614).
 handleRawPacket ::
   ConfigStore ->
@@ -317,13 +366,14 @@ handleRawPacket ::
   BackendRegistry ->
   TelemetryHandle ->
   TVar Int ->
+  RateLimiter ->
   PolicyRunner ->
   TransportKind ->
   ListenerRole ->
   PeerAddr ->
   ByteString ->
   IO (Maybe ByteString)
-handleRawPacket store dedup muxRt reg tel inFlightVar runner transport role peer raw = do
+handleRawPacket store dedup muxRt reg tel inFlightVar rateLimiter runner transport role peer raw = do
   rcfg <- readConfigStore store
   let maxInFlight = secMaxInFlightRequests (cfgSecurity (rcfgRaw rcfg))
   (allowed, didAcquire) <-
@@ -341,7 +391,7 @@ handleRawPacket store dedup muxRt reg tel inFlightVar runner transport role peer
       recordCounter tel "airdash.packets.overloaded" 1 []
       pure Nothing
     else
-      handleRawPacketBody rcfg dedup muxRt reg tel runner transport role peer raw
+      handleRawPacketBody rcfg dedup muxRt reg tel rateLimiter runner transport role peer raw
         `finally` when didAcquire (atomically (modifyTVar' inFlightVar (\n -> max 0 (n - 1))))
 
 handleRawPacketBody ::
@@ -350,13 +400,14 @@ handleRawPacketBody ::
   MuxRuntime ->
   BackendRegistry ->
   TelemetryHandle ->
+  RateLimiter ->
   PolicyRunner ->
   TransportKind ->
   ListenerRole ->
   PeerAddr ->
   ByteString ->
   IO (Maybe ByteString)
-handleRawPacketBody rcfg dedup muxRt reg tel runner transport role peer raw = do
+handleRawPacketBody rcfg dedup muxRt reg tel rateLimiter runner transport role peer raw = do
   tStart <- getMonotonicTimeNSec
   let dict = rcfgDictionary rcfg
       clients = cfgClients (rcfgRaw rcfg)
@@ -364,27 +415,33 @@ handleRawPacketBody rcfg dedup muxRt reg tel runner transport role peer raw = do
     Nothing -> do
       recordCounter tel "airdash.packets.unknown_client" 1 [("transport", T.pack (show transport)), ("role", T.pack (show role))]
       pure Nothing
-    Just ctx ->
-      case decodePacket raw of
-        Left _ -> do
-          recordCounter tel "airdash.packets.malformed" 1 [("client", unClientId (cdId (rcClient ctx)))]
+    Just ctx -> do
+      let cid = cdId (rcClient ctx)
+      withinRate <- allowClientPacket rateLimiter (cfgSecurity (rcfgRaw rcfg)) cid tStart
+      if not withinRate
+        then do
+          recordCounter tel "airdash.packets.rate_limited" 1 [("client", unClientId cid)]
           pure Nothing
-        Right pkt ->
-          let maxAvps = secMaxAvpsPerPacket (cfgSecurity (rcfgRaw rcfg))
-           in if maxAvps > 0 && length (pktAvps pkt) > maxAvps
-                then do
-                  recordCounter tel "airdash.packets.too_many_avps" 1 [("client", unClientId (cdId (rcClient ctx)))]
-                  pure Nothing
-                else
-                  withSpan
-                    tel
-                    Nothing
-                    "radius.handle_packet"
-                    SpanKindServer
-                    [ ("radius.code", T.pack (show (pktCode pkt)))
-                    , ("radius.client", unClientId (cdId (rcClient ctx)))
-                    , ("radius.transport", T.pack (show transport))
-                    ]
+        else case decodePacket raw of
+          Left _ -> do
+            recordCounter tel "airdash.packets.malformed" 1 [("client", unClientId cid)]
+            pure Nothing
+          Right pkt ->
+            let maxAvps = secMaxAvpsPerPacket (cfgSecurity (rcfgRaw rcfg))
+             in if maxAvps > 0 && length (pktAvps pkt) > maxAvps
+                  then do
+                    recordCounter tel "airdash.packets.too_many_avps" 1 [("client", unClientId cid)]
+                    pure Nothing
+                  else
+                    withSpan
+                      tel
+                      Nothing
+                      "radius.handle_packet"
+                      SpanKindServer
+                      [ ("radius.code", T.pack (show (pktCode pkt)))
+                      , ("radius.client", unClientId cid)
+                      , ("radius.transport", T.pack (show transport))
+                      ]
             $ \spanCtx attrsVar -> do
               recordCounter tel "airdash.packets.received" 1 [("code", T.pack (show (pktCode pkt)))]
               if not (isPacketAllowedForRole role (pktCode pkt))
