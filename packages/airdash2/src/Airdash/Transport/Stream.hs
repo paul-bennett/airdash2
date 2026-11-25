@@ -126,31 +126,73 @@ recvFramedRadius bs = do
 sendFramedRadius :: ByteStream -> ByteString -> IO ()
 sendFramedRadius = bsWriteAll
 
+-- | Maximum concurrent in-flight RADIUS requests per TCP / RadSec connection
+-- (matches the 256-slot RADIUS PacketId space per RFC 6613/6614).
+maxStreamInFlightPerConn :: Int
+maxStreamInFlightPerConn = 256
+
 -- | Full-duplex server loop shared by TCP (RFC 6613) and RadSec (RFC 6614) listeners.
+-- Bounds per-connection in-flight handlers (applying TCP back-pressure above 256)
+-- and disconnects slow-reading peers if the outbound queue saturates instead of
+-- blocking handler threads indefinitely.
 runStreamServerLoop :: ByteStream -> (ByteString -> IO (Maybe ByteString)) -> IO ()
 runStreamServerLoop stream handlePacket = do
   writeQ <- newTBQueueIO 1024
-  withAsync (writerLoop writeQ) $ \writerAsync ->
-    readerLoop writeQ `finally` do
+  inFlightVar <- newTVarIO (0 :: Int)
+  stalledVar <- newTVarIO False
+  withAsync (writerLoop writeQ stalledVar) $ \writerAsync ->
+    readerLoop writeQ inFlightVar stalledVar `finally` do
       cancel writerAsync
       bsClose stream
   where
-    writerLoop writeQ = do
+    writerLoop writeQ stalledVar = do
       bytes <- atomically (readTBQueue writeQ)
-      sendFramedRadius stream bytes
-      writerLoop writeQ
+      sendFramedRadius stream bytes `catch` (\(_ :: SomeException) -> atomically (writeTVar stalledVar True) >> bsClose stream)
+      stalled <- readTVarIO stalledVar
+      if stalled then pure () else writerLoop writeQ stalledVar
 
-    readerLoop writeQ = do
-      ePkt <- recvFramedRadius stream `catch` (\(ex :: SomeException) -> pure (Left (T.pack (show ex))))
-      case ePkt of
-        Left _ -> pure ()
-        Right raw -> do
-          _ <- async $ do
-            mReply <- handlePacket raw `catch` (\(_ :: SomeException) -> pure Nothing)
-            case mReply of
-              Nothing -> pure ()
-              Just replyBytes -> atomically (writeTBQueue writeQ replyBytes)
-          readerLoop writeQ
+    readerLoop writeQ inFlightVar stalledVar = do
+      stalled <- readTVarIO stalledVar
+      if stalled
+        then pure ()
+        else do
+          ePkt <- recvFramedRadius stream `catch` (\(ex :: SomeException) -> pure (Left (T.pack (show ex))))
+          case ePkt of
+            Left _ -> pure ()
+            Right raw -> do
+              admitted <- atomically $ do
+                isStalled <- readTVar stalledVar
+                if isStalled
+                  then pure False
+                  else do
+                    cur <- readTVar inFlightVar
+                    if cur >= maxStreamInFlightPerConn
+                      then retry
+                      else do
+                        writeTVar inFlightVar (cur + 1)
+                        pure True
+              if not admitted
+                then pure ()
+                else do
+                  _ <- async $
+                    ( do
+                        mReply <- handlePacket raw `catch` (\(_ :: SomeException) -> pure Nothing)
+                        case mReply of
+                          Nothing -> pure ()
+                          Just replyBytes -> do
+                            enqueued <- atomically $ do
+                              full <- isFullTBQueue writeQ
+                              if full
+                                then do
+                                  writeTVar stalledVar True
+                                  pure False
+                                else do
+                                  writeTBQueue writeQ replyBytes
+                                  pure True
+                            if enqueued then pure () else bsClose stream
+                    )
+                      `finally` atomically (modifyTVar' inFlightVar (\c -> max 0 (c - 1)))
+                  readerLoop writeQ inFlightVar stalledVar
 
 -- O(1) 256-slot Packet ID bitmask allocator (bit=1 free, bit=0 in-use)
 

@@ -32,6 +32,7 @@ import Network.Socket.ByteString qualified as SB
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess)
+import System.Timeout (timeout)
 import Test.Tasty
 import Test.Tasty.Hedgehog (testProperty)
 import Test.Tasty.HUnit
@@ -1305,6 +1306,46 @@ liveIntegrationTests dict =
           -- Oversized 150 KiB response MUST be rejected instead of buffered into memory
           resHuge <- abdLookupUser drv "huge-body"
           assertBool ("Expected oversized REST body to return Left, got: " <> show resHuge) (either (const True) (const False) resHuge)
+    , testCase "Security Issue 2: runStreamServerLoop bounds in-flight handlers and disconnects slow-reading peers" $ do
+        -- Mock a peer that blasts 1,500 frames while its TCP receive window is stalled (bsWriteAll blocks)
+        readsLeft <- newTVarIO (3000 :: Int)
+        closedVar <- newTVarIO False
+        curInFlight <- newTVarIO (0 :: Int)
+        peakInFlight <- newTVarIO (0 :: Int)
+        let frame20 = encodePacket (Packet AccessRequest 1 zeroAuthenticator [])
+            mockBs =
+              ByteStream
+                { bsReadExact = \n -> do
+                    closed <- readTVarIO closedVar
+                    if closed
+                      then pure (Left "closed")
+                      else do
+                        remR <- atomically $ do
+                          c <- readTVar readsLeft
+                          if c > 0
+                            then writeTVar readsLeft (c - 1) >> pure c
+                            else pure 0
+                        if remR <= 0
+                          then threadDelay 2_000_000 >> pure (Left "EOF")
+                          else pure (Right (if n == 4 then BS.take 4 frame20 else BS.drop 4 frame20))
+                , bsWriteAll = \_ -> threadDelay 5_000_000 -- stalled TCP peer (zero window)
+                , bsClose = atomically (writeTVar closedVar True)
+                , bsPeer = "slow-reader"
+                }
+            handler raw = do
+              atomically $ do
+                c <- (+ 1) <$> readTVar curInFlight
+                writeTVar curInFlight c
+                modifyTVar' peakInFlight (max c)
+              threadDelay 5_000
+              atomically $ modifyTVar' curInFlight (\c -> c - 1)
+              pure (Just raw)
+        -- The server loop MUST bound concurrent handlers AND disconnect the stalled slow-reader within 400ms!
+        mDone <- timeout 400_000 (runStreamServerLoop mockBs handler)
+        peak <- readTVarIO peakInFlight
+        assertBool ("Expected runStreamServerLoop to disconnect stalled slow-reader within 400ms, got mDone=" <> show mDone) (isJust mDone)
+        assertBool ("Expected per-connection in-flight handlers <= 256, got peak=" <> show peak) (peak <= 256)
+        readTVarIO closedVar >>= (@?= True)
     ]
 
 waitUntil :: Int -> IO Bool -> IO ()

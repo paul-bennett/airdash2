@@ -59,19 +59,34 @@ startUdpListener host port onDatagram = do
       tuneUdpSocket sock
       Sock.bind sock (addrAddress ai)
       boundPort <- fromIntegral <$> Sock.socketPort sock
-      worker <- async (loop sock)
+      inFlightVar <- newTVarIO (0 :: Int)
+      worker <- async (loop sock inFlightVar)
       pure (boundPort, sock, worker)
   where
-    loop sock = do
+    maxUdpInFlight :: Int
+    maxUdpInFlight = 4096
+
+    loop sock inFlightVar = do
       (raw, peerSa) <- SB.recvFrom sock 4096
-      _ <- async $ do
-        let peer = sockAddrToPeer peerSa
-        mReply <- onDatagram peer raw `catch` (\(_ :: SomeException) -> pure Nothing)
-        case mReply of
-          Nothing -> pure ()
-          Just replyBytes ->
-            SB.sendAllTo sock replyBytes peerSa `catch` (\(_ :: SomeException) -> pure ())
-      loop sock
+      admitted <- atomically $ do
+        cur <- readTVar inFlightVar
+        if cur >= maxUdpInFlight
+          then pure False
+          else do
+            writeTVar inFlightVar (cur + 1)
+            pure True
+      if not admitted
+        then loop sock inFlightVar
+        else do
+          _ <- async $
+            bracket (pure ()) (\_ -> atomically (modifyTVar' inFlightVar (\c -> max 0 (c - 1)))) $ \_ -> do
+              let peer = sockAddrToPeer peerSa
+              mReply <- onDatagram peer raw `catch` (\(_ :: SomeException) -> pure Nothing)
+              case mReply of
+                Nothing -> pure ()
+                Just replyBytes ->
+                  SB.sendAllTo sock replyBytes peerSa `catch` (\(_ :: SomeException) -> pure ())
+          loop sock inFlightVar
 
 sockAddrToPeer :: SockAddr -> PeerAddr
 sockAddrToPeer (SockAddrInet p hostAddr) =

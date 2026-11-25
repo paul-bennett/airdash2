@@ -25,8 +25,9 @@ module Airdash.Server
 
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, async, cancel)
-import Control.Concurrent.STM (TVar)
-import Control.Exception (SomeException, catch, onException)
+import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, writeTVar)
+import Control.Exception (SomeException, catch, finally, onException)
+import Control.Monad (when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Map.Strict (Map)
@@ -181,9 +182,10 @@ startServerWithDict dict cfg mCustomPolicy runner = do
       muxRt <- newMuxRuntime poolMgr health pinCache tel
       setMuxSecurity muxRt (cfgSecurity cfg)
 
+      inFlightVar <- newTVarIO (0 :: Int)
       sweeper <- async (cacheSweeperLoop dedup pinCache)
 
-      eListeners <- startAllListeners store dedup muxRt backendReg tel runner (cfgListeners cfg)
+      eListeners <- startAllListeners store dedup muxRt backendReg tel inFlightVar runner (cfgListeners cfg)
       case eListeners of
         Left err -> do
           cancel sweeper
@@ -254,14 +256,15 @@ startAllListeners ::
   MuxRuntime ->
   BackendRegistry ->
   TelemetryHandle ->
+  TVar Int ->
   PolicyRunner ->
   [ListenerConfig] ->
   IO (Either Text (Map Text Int, [Socket], [Async ()]))
-startAllListeners store dedup muxRt reg tel runner = go Map.empty [] []
+startAllListeners store dedup muxRt reg tel inFlightVar runner = go Map.empty [] []
   where
     go ports socks workers [] = pure (Right (ports, socks, workers))
     go ports socks workers (lc : rest) = do
-      eOne <- startOneListener store dedup muxRt reg tel runner lc
+      eOne <- startOneListener store dedup muxRt reg tel inFlightVar runner lc
       case eOne of
         Left err -> do
           mapM_ cancel workers
@@ -276,11 +279,12 @@ startOneListener ::
   MuxRuntime ->
   BackendRegistry ->
   TelemetryHandle ->
+  TVar Int ->
   PolicyRunner ->
   ListenerConfig ->
   IO (Either Text (Int, Socket, Async ()))
-startOneListener store dedup muxRt reg tel runner lc =
-  let handler peer raw = handleRawPacket store dedup muxRt reg tel runner (lcTransport lc) (lcRole lc) peer raw
+startOneListener store dedup muxRt reg tel inFlightVar runner lc =
+  let handler peer raw = handleRawPacket store dedup muxRt reg tel inFlightVar runner (lcTransport lc) (lcRole lc) peer raw
    in case lcTransport lc of
         TransportUDP -> Right <$> startUdpListener (lcHost lc) (lcPort lc) handler
         TransportTCP -> Right <$> startTcpListener (lcHost lc) (lcPort lc) handler
@@ -296,15 +300,48 @@ handleRawPacket ::
   MuxRuntime ->
   BackendRegistry ->
   TelemetryHandle ->
+  TVar Int ->
   PolicyRunner ->
   TransportKind ->
   ListenerRole ->
   PeerAddr ->
   ByteString ->
   IO (Maybe ByteString)
-handleRawPacket store dedup muxRt reg tel runner transport role peer raw = do
-  tStart <- getMonotonicTimeNSec
+handleRawPacket store dedup muxRt reg tel inFlightVar runner transport role peer raw = do
   rcfg <- readConfigStore store
+  let maxInFlight = secMaxInFlightRequests (cfgSecurity (rcfgRaw rcfg))
+  (allowed, didAcquire) <-
+    if maxInFlight <= 0
+      then pure (True, False)
+      else atomically $ do
+        cur <- readTVar inFlightVar
+        if cur >= maxInFlight
+          then pure (False, False)
+          else do
+            writeTVar inFlightVar (cur + 1)
+            pure (True, True)
+  if not allowed
+    then do
+      recordCounter tel "airdash.packets.overloaded" 1 []
+      pure Nothing
+    else
+      handleRawPacketBody rcfg dedup muxRt reg tel runner transport role peer raw
+        `finally` when didAcquire (atomically (modifyTVar' inFlightVar (\n -> max 0 (n - 1))))
+
+handleRawPacketBody ::
+  RuntimeConfig ->
+  DedupCache ->
+  MuxRuntime ->
+  BackendRegistry ->
+  TelemetryHandle ->
+  PolicyRunner ->
+  TransportKind ->
+  ListenerRole ->
+  PeerAddr ->
+  ByteString ->
+  IO (Maybe ByteString)
+handleRawPacketBody rcfg dedup muxRt reg tel runner transport role peer raw = do
+  tStart <- getMonotonicTimeNSec
   let dict = rcfgDictionary rcfg
       clients = cfgClients (rcfgRaw rcfg)
   case matchClient clients peer transport role of

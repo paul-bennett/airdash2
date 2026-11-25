@@ -163,6 +163,8 @@ data SecurityConfig = SecurityConfig
   -- ^ RFC 2865 §4.3 / RFC 5080 §2.4 delay before sending locally generated @Access-Reject@ in ms (default @0@).
   , secMaxProxyHops :: !Int
   -- ^ Maximum @Proxy-State@ attributes permitted on inbound requests before rejecting as a proxy loop (@0@ = unlimited; default @16@).
+  , secMaxInFlightRequests :: !Int
+  -- ^ Global cap on concurrent in-flight packet handlers across all listeners (@0@ = unlimited; default @2048@).
   }
   deriving stock (Eq, Show, Generic)
 
@@ -174,6 +176,7 @@ defaultSecurityConfig =
     , secCoaReplayWindowSec = 300
     , secRejectDelayMs = 0
     , secMaxProxyHops = 16
+    , secMaxInFlightRequests = 2048
     }
 
 instance FromJSON SecurityConfig where
@@ -184,6 +187,7 @@ instance FromJSON SecurityConfig where
       <*> o .:? "coa_replay_window_seconds" .!= secCoaReplayWindowSec defaultSecurityConfig
       <*> o .:? "reject_delay_ms" .!= secRejectDelayMs defaultSecurityConfig
       <*> o .:? "max_proxy_hops" .!= secMaxProxyHops defaultSecurityConfig
+      <*> o .:? "max_inflight_requests" .!= secMaxInFlightRequests defaultSecurityConfig
 
 instance ToJSON SecurityConfig where
   toJSON sc =
@@ -193,6 +197,7 @@ instance ToJSON SecurityConfig where
       , "coa_replay_window_seconds" .= secCoaReplayWindowSec sc
       , "reject_delay_ms" .= secRejectDelayMs sc
       , "max_proxy_hops" .= secMaxProxyHops sc
+      , "max_inflight_requests" .= secMaxInFlightRequests sc
       ]
 
 data ClientDef = ClientDef
