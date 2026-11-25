@@ -4,7 +4,7 @@ This roadmap organizes the open GitHub issues for [`paul-bennett/airdash2`](http
 
 ```mermaid
 flowchart LR
-    P1["Phase 1: Production Proxy & Ops (#2, #3, #17, #22)"]
+    P1["Phase 1: Production Proxy & Ops (#2, #3, #16, #17, #22)"]
     P2["Phase 2: Modern RadSec & RADIUS/1.1 (#7, #20, #8, #18, #19)"]
     P3["Phase 3: Carrier Accounting & CoA (#14, #13, #21, #23)"]
     P4["Phase 4: Roaming Federations (#6, #24, #5, #25)"]
@@ -34,6 +34,7 @@ Before Phase 1, Airdash2 already implements:
 |---|---|---|
 | [#2](https://github.com/paul-bennett/airdash2/issues/2) | Weighted & consistent-hash load-balancing `Policy` combinators | Core proxy primitive for sticky scale-out routing; pure `RadiusM` + YAML, low risk. |
 | [#3](https://github.com/paul-bennett/airdash2/issues/3) | Prometheus `/metrics` scrape endpoint & OTLP/gRPC exporter | Prometheus `/metrics` is table-stakes for Kubernetes/Grafana ops alongside existing OTLP/HTTP. |
+| [#16](https://github.com/paul-bennett/airdash2/issues/16) | RFC 4668–4673 Operational Metrics Parity via OpenTelemetry (sub-issues [#26](https://github.com/paul-bennett/airdash2/issues/26), [#27](https://github.com/paul-bennett/airdash2/issues/27), [#28](https://github.com/paul-bennett/airdash2/issues/28), [#29](https://github.com/paul-bennett/airdash2/issues/29)) | Exposes the full RFC 4668–4673 server & upstream client operational counter/gauge set via bounded-cardinality OTel (no SNMP needed). |
 | [#17](https://github.com/paul-bennett/airdash2/issues/17) | Bundle additional standard RFC & vendor dictionaries (Cisco, Juniper, Aruba, 3GPP, Mikrotik, RFC 4849/5607/6519/6572/8045/8559/9445) | Zero runtime complexity; eliminates manual dictionary setup for common NAS hardware. |
 | [#22](https://github.com/paul-bennett/airdash2/issues/22) | `draft-ietf-radext-deprecating-radius` strict post-Blast-RADIUS hardening profile | Small incremental addition to `SecurityConfig` (strict MA on Acct/CoA, weak-secret warnings in `--check-config`, UDP-disable switch). |
 
@@ -97,7 +98,6 @@ Before Phase 1, Airdash2 already implements:
 | Issue | Notes |
 |---|---|
 | [#12](https://github.com/paul-bennett/airdash2/issues/12) — RFC 7499 (Multi-Packet UDP Fragmentation) | Low NAS adoption; prefer **RFC 7930 (`#8`)** over TCP/RadSec where possible. |
-| [#16](https://github.com/paul-bennett/airdash2/issues/16) — RFC 4668–4673 (RADIUS SNMP MIBs) | Legacy NMS compatibility; prefer native OTLP + Prometheus `/metrics` (`#3`). |
 
 ---
 
