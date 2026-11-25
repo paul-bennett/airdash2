@@ -27,9 +27,10 @@ import Crypto.Random (getRandomBytes)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
-import Data.List (find, isSuffixOf, nub)
+import Data.List (find, isSuffixOf)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (getCurrentTime)
@@ -131,8 +132,15 @@ mergeReplyAttrs :: AttrMergePolicy -> [TargetId] -> [(TargetId, Packet)] -> Pack
 mergeReplyAttrs MergeFromPrimary _ _ winner = winner
 mergeReplyAttrs MergePreferOrder targetOrder resps winner =
   let orderedPkts = [p | tid <- targetOrder, Just p <- [lookup tid resps]]
-      allAvps = nub (pktAvps winner <> concatMap pktAvps orderedPkts)
+      allAvps = dedupAvps (pktAvps winner <> concatMap pktAvps orderedPkts)
    in winner {pktAvps = allAvps}
+  where
+    dedupAvps = go Set.empty
+      where
+        go _ [] = []
+        go seen (a : rest)
+          | Set.member a seen = go seen rest
+          | otherwise = a : go (Set.insert a seen) rest
 mergeReplyAttrs MergeConcatAll targetOrder resps winner =
   let orderedPkts = [p | tid <- targetOrder, Just p <- [lookup tid resps]]
       extra = concat [pktAvps p | p <- orderedPkts, p /= winner]

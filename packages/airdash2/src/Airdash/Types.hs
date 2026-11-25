@@ -171,6 +171,8 @@ data SecurityConfig = SecurityConfig
   -- ^ Slowloris / idle frame read timeout in milliseconds for TCP and RadSec connections (@0@ = disabled; default @30000@).
   , secTlsHandshakeTimeoutMs :: !Int
   -- ^ Maximum time in milliseconds allowed to complete a RadSec TLS handshake (@0@ = disabled; default @10000@).
+  , secMaxAvpsPerPacket :: !Int
+  -- ^ Maximum number of AVPs permitted per inbound RADIUS packet (@0@ = unlimited; default @256@).
   }
   deriving stock (Eq, Show, Generic)
 
@@ -186,6 +188,7 @@ defaultSecurityConfig =
     , secMaxTcpConnections = 512
     , secStreamReadTimeoutMs = 30000
     , secTlsHandshakeTimeoutMs = 10000
+    , secMaxAvpsPerPacket = 256
     }
 
 instance FromJSON SecurityConfig where
@@ -200,6 +203,7 @@ instance FromJSON SecurityConfig where
       <*> o .:? "max_tcp_connections" .!= secMaxTcpConnections defaultSecurityConfig
       <*> o .:? "stream_read_timeout_ms" .!= secStreamReadTimeoutMs defaultSecurityConfig
       <*> o .:? "tls_handshake_timeout_ms" .!= secTlsHandshakeTimeoutMs defaultSecurityConfig
+      <*> o .:? "max_avps_per_packet" .!= secMaxAvpsPerPacket defaultSecurityConfig
 
 instance ToJSON SecurityConfig where
   toJSON sc =
@@ -213,6 +217,7 @@ instance ToJSON SecurityConfig where
       , "max_tcp_connections" .= secMaxTcpConnections sc
       , "stream_read_timeout_ms" .= secStreamReadTimeoutMs sc
       , "tls_handshake_timeout_ms" .= secTlsHandshakeTimeoutMs sc
+      , "max_avps_per_packet" .= secMaxAvpsPerPacket sc
       ]
 
 data ClientDef = ClientDef

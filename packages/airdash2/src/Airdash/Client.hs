@@ -586,8 +586,7 @@ formatResponseJson dict secret reqAuth res =
 
 decodeResponseAvps :: Dictionary -> SharedSecret -> Authenticator -> Packet -> [(Text, Text)]
 decodeResponseAvps dict secret reqAuth resp =
-  let decoded = decodeAllAttrs dict resp
-   in foldl' (\acc d -> acc <> [renderDecoded d]) [] decoded
+  map renderDecoded (decodeAllAttrs dict resp)
   where
     renderValue aName av =
       case av of

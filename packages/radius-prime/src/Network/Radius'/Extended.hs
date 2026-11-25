@@ -154,15 +154,23 @@ encodeNestedTlv (TlvNode ty children) = do
   body <- encodeTlvEntries childEntries
   Right (TlvEntry ty body)
 
+-- | Maximum recursive TLV nesting depth permitted by 'decodeNestedTlv'.
+maxTlvNestingDepth :: Int
+maxTlvNestingDepth = 16
+
 -- | Recursively decode a TLV buffer using a predicate identifying container types at each path.
+-- Rejects nesting deeper than 'maxTlvNestingDepth' (16) to prevent stack/CPU exhaustion.
 decodeNestedTlv :: ([Word8] -> Bool) -> ByteString -> Either CodecError [NestedTlv]
-decodeNestedTlv isContainer = go []
+decodeNestedTlv isContainer = go 0 []
   where
-    go path bs = do
-      entries <- decodeTlvEntries bs
-      traverse (step path) entries
-    step path (TlvEntry ty val) =
+    go depth path bs
+      | depth > maxTlvNestingDepth =
+          Left (CodecInvalidTlv ("TLV nesting depth exceeds maximum (" <> T.pack (show maxTlvNestingDepth) <> ")"))
+      | otherwise = do
+          entries <- decodeTlvEntries bs
+          traverse (step depth path) entries
+    step depth path (TlvEntry ty val) =
       let path' = path <> [ty]
        in if isContainer path'
-            then TlvNode ty <$> go path' val
+            then TlvNode ty <$> go (depth + 1) path' val
             else Right (TlvLeaf ty val)

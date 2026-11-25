@@ -370,15 +370,21 @@ handleRawPacketBody rcfg dedup muxRt reg tel runner transport role peer raw = do
           recordCounter tel "airdash.packets.malformed" 1 [("client", unClientId (cdId (rcClient ctx)))]
           pure Nothing
         Right pkt ->
-          withSpan
-            tel
-            Nothing
-            "radius.handle_packet"
-            SpanKindServer
-            [ ("radius.code", T.pack (show (pktCode pkt)))
-            , ("radius.client", unClientId (cdId (rcClient ctx)))
-            , ("radius.transport", T.pack (show transport))
-            ]
+          let maxAvps = secMaxAvpsPerPacket (cfgSecurity (rcfgRaw rcfg))
+           in if maxAvps > 0 && length (pktAvps pkt) > maxAvps
+                then do
+                  recordCounter tel "airdash.packets.too_many_avps" 1 [("client", unClientId (cdId (rcClient ctx)))]
+                  pure Nothing
+                else
+                  withSpan
+                    tel
+                    Nothing
+                    "radius.handle_packet"
+                    SpanKindServer
+                    [ ("radius.code", T.pack (show (pktCode pkt)))
+                    , ("radius.client", unClientId (cdId (rcClient ctx)))
+                    , ("radius.transport", T.pack (show transport))
+                    ]
             $ \spanCtx attrsVar -> do
               recordCounter tel "airdash.packets.received" 1 [("code", T.pack (show (pktCode pkt)))]
               if not (isPacketAllowedForRole role (pktCode pkt))

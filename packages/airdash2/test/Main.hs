@@ -1464,6 +1464,45 @@ liveIntegrationTests dict =
           assertBool
             ("Expected unknown_client metric NOT to contain unbounded 'peer' label, got: " <> show (map mpAttributes unkMetrics))
             (all (\m -> all (\(k, _) -> k /= "peer") (mpAttributes m)) unkMetrics)
+    , testCase "Security Issue 7: rejects AVP-bomb packets (>256 AVPs) and caps deeply nested TLV recursion depth" $ do
+        -- Part A: Deeply nested TLV (>16 levels) MUST be rejected
+        let leafTlv = BS.pack [2, 3, 42]
+            deepTlv = foldr (\_ inner -> BS.pack [1, fromIntegral (BS.length inner + 2)] <> inner) leafTlv ([1 :: Int .. 24])
+            eDeep = decodeNestedTlv (\p -> case reverse p of (1 : _) -> True; _ -> False) deepTlv
+        assertBool ("Expected >16-deep nested TLV to fail with Left, got: " <> show eDeep) (either (const True) (const False) eDeep)
+
+        -- Part B: Packet with 300 AVPs (>256 default max_avps_per_packet) MUST be dropped with too_many_avps metric
+        let sec = SharedSecret "avp-bomb-sec"
+            cfg =
+              AirdashConfig
+                { cfgDictionaries = []
+                , cfgListeners = [ListenerConfig "udp-avp" "127.0.0.1" 0 TransportUDP RoleAuth Nothing]
+                , cfgClients = [ClientDef (ClientId "local") "Local" "127.0.0.1/32" sec]
+                , cfgUpstreams = []
+                , cfgBackends = []
+                , cfgRoutes = []
+                , cfgDedup = defaultDedupConfig
+                , cfgStatePin = defaultStatePinConfig
+                , cfgSecurity = defaultSecurityConfig
+                , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True, telSampleRatio = 1.0}
+                }
+            acceptAllPol _ = pure (DecisionAccept [])
+        Right srv <- runServerWithPolicy cfg acceptAllPol
+        bracket (pure srv) stopServer $ \s -> do
+          let port = serverBoundPorts s Map.! "udp-avp"
+              bombAvps = replicate 300 (RawAvp 18 "x")
+              bombPkt = finalizeRequest dict sec True (Packet AccessRequest 7 (Authenticator (BS.replicate 16 7)) bombAvps)
+              hints = Sock.defaultHints {addrSocketType = Datagram}
+          ai <- resolveAddrOne hints "127.0.0.1" (show port)
+          bracket (Sock.openSocket ai) Sock.close $ \sock -> do
+            Sock.connect sock (addrAddress ai)
+            SB.sendAll sock (encodePacket bombPkt)
+            mResp <- timeout 200_000 (SB.recv sock 4096)
+            assertBool ("Expected 300-AVP bomb packet to be dropped, got reply: " <> show mResp) (mResp == Nothing)
+          flushTelemetry (serverTelemetry s)
+          Just im <- pure (getInMemoryTelemetry (serverTelemetry s))
+          metrics <- readTVarIO (imMetrics im)
+          assertBool "Expected airdash.packets.too_many_avps counter" (any (\m -> mpName m == "airdash.packets.too_many_avps") metrics)
     ]
 
 waitUntil :: Int -> IO Bool -> IO ()
