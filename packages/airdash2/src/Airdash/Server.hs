@@ -21,7 +21,7 @@ module Airdash.Server
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, async, cancel)
 import Control.Concurrent.STM (TVar)
-import Control.Exception (SomeException, catch)
+import Control.Exception (SomeException, catch, onException)
 import Data.ByteString (ByteString)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -341,7 +341,14 @@ handleRawPacket store dedup muxRt reg tel runner transport role peer raw = do
                       emitLog tel (Just spanCtx) LogWarn "Packet failed authenticator or Message-Authenticator check" []
                       pure Nothing
                     else do
-                      let dKey = DedupKey (paHost peer) (pktId pkt) (unAuthenticator (pktAuthenticator pkt))
+                      let dKey =
+                            DedupKey
+                              { dkClientAddr = paHost peer
+                              , dkClientPort = paPort peer
+                              , dkPacketCode = codeToWord8 (pktCode pkt)
+                              , dkPacketId = pktId pkt
+                              , dkAuthenticator = unAuthenticator (pktAuthenticator pkt)
+                              }
                       dRes <- checkAndRegister dedup dKey
                       case dRes of
                         DedupDuplicateInFlight -> do
@@ -350,18 +357,21 @@ handleRawPacket store dedup muxRt reg tel runner transport role peer raw = do
                         DedupCachedReply cached -> do
                           recordCounter tel "airdash.dedup.cache_hit" 1 []
                           pure (Just cached)
-                        DedupNew -> do
-                          decision <- runner rcfg muxRt reg ctx spanCtx attrsVar pkt
-                          mReplyPkt <- realizeDecision dict (rcfgUpstreams rcfg) muxRt ctx spanCtx pkt decision
-                          tEnd <- getMonotonicTimeNSec
-                          let latMs = fromIntegral (tEnd - tStart) / 1_000_000.0
-                          recordHistogram tel "airdash.request.duration_ms" latMs [("client", unClientId (cdId (rcClient ctx)))]
-                          case mReplyPkt of
-                            Nothing -> do
-                              cancelDedup dedup dKey
-                              pure Nothing
-                            Just replyPkt -> do
-                              let encoded = encodePacket replyPkt
-                              completeDedup dedup dKey encoded
-                              recordCounter tel "airdash.packets.sent" 1 [("code", T.pack (show (pktCode replyPkt)))]
-                              pure (Just encoded)
+                        DedupNew ->
+                          ( do
+                              decision <- runner rcfg muxRt reg ctx spanCtx attrsVar pkt
+                              mReplyPkt <- realizeDecision dict (rcfgUpstreams rcfg) muxRt ctx spanCtx pkt decision
+                              tEnd <- getMonotonicTimeNSec
+                              let latMs = if tEnd >= tStart then fromIntegral (tEnd - tStart) / 1_000_000.0 else 0.0
+                              recordHistogram tel "airdash.request.duration_ms" latMs [("client", unClientId (cdId (rcClient ctx)))]
+                              case mReplyPkt of
+                                Nothing -> do
+                                  cancelDedup dedup dKey
+                                  pure Nothing
+                                Just replyPkt -> do
+                                  let encoded = encodePacket replyPkt
+                                  completeDedup dedup dKey encoded
+                                  recordCounter tel "airdash.packets.sent" 1 [("code", T.pack (show (pktCode replyPkt)))]
+                                  pure (Just encoded)
+                          )
+                            `onException` cancelDedup dedup dKey

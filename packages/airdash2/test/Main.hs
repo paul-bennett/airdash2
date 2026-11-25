@@ -252,14 +252,20 @@ cacheTests :: TestTree
 cacheTests =
   testGroup
     "Sharded Caches (RFC 5080 Dedup & Access-Challenge Pinning)"
-    [ testCase "RFC 5080 sharded dedup cache handles new, in-flight drop, cached replay, and count" $ do
+    [ testCase "RFC 5080 sharded dedup cache handles new, in-flight drop, cached replay, 5-tuple isolation, and count" $ do
         cache <- newDedupCache 16 30 128
-        let key = DedupKey "127.0.0.1" 7 (BS.replicate 16 0x11)
+        let auth = BS.replicate 16 0x11
+            key = DedupKey "127.0.0.1" 50001 1 7 auth
+            keyOtherPort = DedupKey "127.0.0.1" 50002 1 7 auth
+            keyOtherCode = DedupKey "127.0.0.1" 50001 4 7 auth
         checkAndRegister cache key >>= (@?= DedupNew)
         checkAndRegister cache key >>= (@?= DedupDuplicateInFlight)
+        -- Different source port or packet code must NOT collide per RFC 5080 §2.2.2
+        checkAndRegister cache keyOtherPort >>= (@?= DedupNew)
+        checkAndRegister cache keyOtherCode >>= (@?= DedupNew)
         completeDedup cache key "cached-wire-reply"
         checkAndRegister cache key >>= (@?= DedupCachedReply "cached-wire-reply")
-        dedupEntryCount cache >>= (@?= 1)
+        dedupEntryCount cache >>= (@?= 3)
     , testCase "sharded ChallengePinCache stores and retrieves pinned TargetId" $ do
         sp <- newChallengePinCache 16 60
         lookupChallengePinCache sp "opaque-state-1" >>= (@?= Nothing)
@@ -431,6 +437,7 @@ liveIntegrationTests dict =
                       inRadSec = ports Map.! "radsec-in"
 
                   -- 1. UDP Access-Request fanned out across UDP + TCP + RadSec with User-Password re-keying & Proxy-State
+                  -- 2. RFC 5080 dedup replay from the same client UDP socket (same source port, no additional upstream hits)
                   let reqAuth1 = Authenticator (BS.pack [1 .. 16])
                       pkt1 =
                         finalizeRequest dict clientSecret True $
@@ -439,18 +446,27 @@ liveIntegrationTests dict =
                               either (error . show) id $
                                 setAttrByName dict "User-Name" (ValText "alice@fanout.example") $
                                   Packet AccessRequest 10 reqAuth1 []
-                  resp1 <- sendUdpOnce inUdp (encodePacket pkt1)
+                      hintsUdp = Sock.defaultHints {addrSocketType = Datagram}
+                  aiUdp <- resolveAddrOne hintsUdp "127.0.0.1" (show inUdp)
+                  (resp1, resp1Dup, uBefore, uAfter) <-
+                    bracket (Sock.openSocket aiUdp) Sock.close $ \cSock -> do
+                      Sock.connect cSock (addrAddress aiUdp)
+                      SB.sendAll cSock (encodePacket pkt1)
+                      raw1 <- SB.recv cSock 4096
+                      r1 <- either (fail . show) pure (decodePacket raw1)
+                      ub <- readTVarIO udpHits
+                      SB.sendAll cSock (encodePacket pkt1)
+                      rawDup <- SB.recv cSock 4096
+                      rDup <- either (fail . show) pure (decodePacket rawDup)
+                      ua <- readTVarIO udpHits
+                      pure (r1, rDup, ub, ua)
                   pktCode resp1 @?= AccessAccept
                   assertBool "UDP response authenticator valid" (verifyResponseAuth clientSecret reqAuth1 resp1)
                   assertBool "UDP response Message-Authenticator valid" (verifyMessageAuthenticator dict clientSecret reqAuth1 resp1)
                   Right msgs1 <- pure (getAttrsByName dict "Reply-Message" resp1)
                   assertBool ("Expected 3 merged Reply-Messages, got: " <> show msgs1) (length msgs1 == 3)
-
-                  -- 2. RFC 5080 dedup replay (no additional upstream hits)
-                  uBefore <- readTVarIO udpHits
-                  resp1Dup <- sendUdpOnce inUdp (encodePacket pkt1)
                   resp1Dup @?= resp1
-                  readTVarIO udpHits >>= (@?= uBefore)
+                  uAfter @?= uBefore
 
                   -- 3. RFC 6613 RADIUS-over-TCP request
                   let reqAuth2 = Authenticator (BS.pack [21 .. 36])
@@ -1037,6 +1053,45 @@ liveIntegrationTests dict =
           pktCode (cerResponse rStatus) @?= AccessAccept
 
           stopServer srv
+    , testCase "DedupInFlight cleans up via onException when a custom PolicyExt throws so client retry succeeds" $ do
+        attemptVar <- newTVarIO (0 :: Int)
+        let sec = SharedSecret "ex-dedup-sec"
+            cfg =
+              AirdashConfig
+                { cfgDictionaries = []
+                , cfgListeners = [ListenerConfig "udp-ex" "127.0.0.1" 0 TransportUDP RoleAuth Nothing]
+                , cfgClients = [ClientDef (ClientId "c-ex") "C Ex" "127.0.0.1" sec]
+                , cfgUpstreams = []
+                , cfgBackends = []
+                , cfgRoutes = []
+                , cfgDedup = defaultDedupConfig
+                , cfgStatePin = defaultStatePinConfig
+                , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                }
+            ioHandler :: CustomDbEffect a -> IO a
+            ioHandler (FetchTenantVlan _) = do
+              n <- atomically $ do
+                c <- readTVar attemptVar
+                writeTVar attemptVar (c + 1)
+                pure (c + 1)
+              if n == 1
+                then ioError (userError "transient DB boom")
+                else pure (Just 777)
+            pol :: PolicyExt CustomDbEffect
+            pol _ = do
+              mv <- liftExt (FetchTenantVlan "retry-user")
+              pure $ maybe (DecisionReject []) (\v -> DecisionAccept [RawAvp 18 (TE.encodeUtf8 ("ok-" <> T.pack (show v)))]) mv
+        eSrv <- runServerWithPolicyExt cfg ioHandler pol
+        srv <- either (assertFailure . T.unpack) pure eSrv
+        let port = serverBoundPorts srv Map.! "udp-ex"
+            retx = RetransmitPolicy 80 200 3 3000 1.0 0.0
+        -- Attempt 1 throws -> server cancels DedupInFlight -> client retransmits identical 5-tuple -> attempt 2 succeeds!
+        eRes <- sendClientRequest dict (ClientTarget "127.0.0.1" port sec TransportUDP Nothing) retx (Just 91) True AccessRequest [("User-Name", "retry-user")] (\_ _ -> pure ())
+        res <- either (assertFailure . T.unpack) pure eRes
+        pktCode (cerResponse res) @?= AccessAccept
+        cerAttempts res @?= 2
+        getAttrByName dict "Reply-Message" (cerResponse res) @?= Right (Just (ValText "ok-777"))
+        stopServer srv
     ]
 
 waitUntil :: Int -> IO Bool -> IO ()

@@ -24,8 +24,12 @@ import Data.Word (Word64, Word8)
 import GHC.Clock (getMonotonicTimeNSec)
 import GHC.Generics (Generic)
 
+-- | RFC 5080 §2.2.2 duplicate-detection 5-tuple:
+-- @(source IP, source port, packet code, packet identifier, request authenticator)@.
 data DedupKey = DedupKey
   { dkClientAddr :: !Text
+  , dkClientPort :: !Int
+  , dkPacketCode :: !Word8
   , dkPacketId :: !Word8
   , dkAuthenticator :: !ByteString
   }

@@ -198,9 +198,9 @@ Key invariants enforced in `executeMux`:
 ### Resilience Primitives
 
 #### Sharded RFC 5080 Dedup Cache (`Airdash.Mux.Dedup`)
-- Keyed by `(clientAddr, packetId, requestAuthenticator)` hashed across `N` independent `TVar (Map DedupKey DedupEntry)` shards (default 16) to eliminate cross-core lock contention.
+- Keyed by the full RFC 5080 §2.2.2 5-tuple `(clientAddr, clientPort, packetCode, packetId, requestAuthenticator)` hashed across `N` independent `TVar (Map DedupKey DedupEntry)` shards (default 16) to eliminate cross-core lock contention.
 - Three states:
-  - `DedupNew`: inserts `DedupInFlight expiryNs` and proceeds to policy evaluation.
+  - `DedupNew`: inserts `DedupInFlight expiryNs` and proceeds to policy evaluation (guarded with `onException` to release the key immediately if a custom policy throws).
   - `DedupDuplicateInFlight`: silently drops retransmissions while the original request is still being processed, preventing upstream amplification.
   - `DedupCachedReply bytes`: immediately replays the cached wire reply within the RFC 5080 TTL (default 30s) without hitting upstreams again.
 - Per-shard capacity caps and a periodic 5s background sweeper bound memory usage.
@@ -235,7 +235,7 @@ Key invariants enforced in `executeMux`:
 |---|---|---|
 | `proto-dict` | Bundled 18-file RFC/Microsoft load, TH `Lift`, `$INCLUDE` cycle & optional `$INCLUDE-`, custom `format=2,1`, fixed lengths `[N]`, EVS/TLV nesting, `mergeDictionaries`, Hedgehog round-trip & encrypted-OID invariants | **9/9 PASS** |
 | `radius-prime` | RFC 2865 §7.1 vectors, RFC 2866/5176 authenticators, RFC 3579 EAP `concat` + MA, RFC 5997 MA, RFC 2868/2548 `encrypt=2`, pure PAP/CHAP/salted-SHA256 verification (`Network.Radius'.Auth`), cross-secret `rekeyRequestPure`/`rekeyResponsePure`, RFC 6929 fragmentation/EVS/nested TLV, RFC 7542 NAI, RFC 8044 codecs, bundled + custom vendor TH codegen, Hedgehog round-trips | **19/19 PASS** |
-| `airdash2` | Pure `RadiusM`/`runPolicyPure`/`runPolicyPureWith`, `authenticateLocally` + custom GADT `PolicyExt`, pure RFC 5080 `RetransmitPolicy` & `Airdash.Client` parser/crafter, all 7 `ResponsePolicy` modes, YAML config compilation & atomic `TVar` hot-reload, sharded Dedup & ChallengePin, Hedgehog properties, live UDP + TCP + RadSec mixed fan-out, CoA fan-out, Proxy-State, live `Access-Challenge` pinning, live File & REST end-server auth + `runServerWithPolicyExt`, live server & client RFC 5080 UDP retransmission (preserving `PacketId` & `Authenticator`), 300-concurrent >256-ID pool auto-scaling, RFC 5997 health death/revival, Telemetry non-blocking drop queue & live mock OTLP `/v1/traces`+`/v1/metrics`+`/v1/logs` collector | **18/18 PASS** |
+| `airdash2` | Pure `RadiusM`/`runPolicyPure`/`runPolicyPureWith`, `authenticateLocally` + custom GADT `PolicyExt`, pure RFC 5080 `RetransmitPolicy` & `Airdash.Client` parser/crafter, all 7 `ResponsePolicy` modes, YAML config compilation & atomic `TVar` hot-reload, sharded RFC 5080 5-tuple Dedup (+ `onException` cleanup) & ChallengePin, Hedgehog properties, live UDP + TCP + RadSec mixed fan-out, CoA fan-out, Proxy-State, live `Access-Challenge` pinning, live File & REST end-server auth + `runServerWithPolicyExt`, live server & client RFC 5080 UDP retransmission (preserving `PacketId` & `Authenticator`), 300-concurrent >256-ID pool auto-scaling, RFC 5997 health death/revival, Telemetry non-blocking drop queue & live mock OTLP `/v1/traces`+`/v1/metrics`+`/v1/logs` collector | **19/19 PASS** |
 
 ---
 
