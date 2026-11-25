@@ -1,12 +1,17 @@
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
 
 module Airdash.Policy
-  ( -- * Pure Operational RadiusM Monad
-    RadiusInstr (..)
+  ( -- * Extensible Pure Operational RadiusM Monad
+    NoExt
+  , absurdExt
+  , RadiusInstr (..)
   , RadiusM (..)
+  , PolicyExt
   , Policy
   , liftInstr
+  , liftExt
   , getDictionary
   , getRequestContext
   , getTimestamp
@@ -17,85 +22,118 @@ module Airdash.Policy
   , addSpanAttr
   , forwardTo
   , multiplexTo
+  , lookupUser
+  , verifyExternal
+  , queryAttrs
 
-    -- * Pure Deterministic Interpreter (Zero IO)
+    -- * Built-In Pure End-Server Authentication Policy
+  , authenticateLocally
+
+    -- * Pure Deterministic Interpreters (Zero IO)
   , PureEnv (..)
+  , defaultPureEnv
   , PureTrace (..)
   , emptyPureTrace
   , runPolicyPure
+  , runPolicyPureWith
   ) where
 
 import Control.Monad (ap)
 import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
 import Data.Int (Int64)
+import Data.Kind (Type)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
+import Data.Text.Encoding qualified as TE
 import Data.Time (UTCTime)
-import Network.ProtoDict.Types (Dictionary)
-import Network.Radius'.Types (Packet)
+import Network.ProtoDict.Compile (lookupByName)
+import Network.ProtoDict.Types (AttrDef (..), AttrOid (..), Dictionary)
+import Network.Radius'.Attribute (getAttrByName, parseAttrValueText, setAttrByName)
+import Network.Radius'.Auth (extractPapPassword, verifyChap, verifyPap, verifyPasswordHash)
+import Network.Radius'.Types
 import Airdash.Types
 
+-- | Uninhabited extension GADT for standard policies without custom effects.
+data NoExt (a :: Type)
+
+absurdExt :: NoExt a -> b
+absurdExt x = case x of {}
+
 -- | Pure operational instruction GADT for RADIUS policies (zero IO).
-data RadiusInstr a where
-  GetDictionary :: RadiusInstr Dictionary
-  GetRequestContext :: RadiusInstr RequestContext
-  GetTimestamp :: RadiusInstr UTCTime
-  LookupChallengePin :: !ByteString -> RadiusInstr (Maybe TargetId)
-  SaveChallengePin :: !ByteString -> !TargetId -> RadiusInstr ()
-  LogEvent :: !LogLevel -> !Text -> ![(Text, Text)] -> RadiusInstr ()
-  IncCounter :: !Text -> !Int64 -> ![(Text, Text)] -> RadiusInstr ()
-  AddSpanAttr :: !Text -> !Text -> RadiusInstr ()
-  MultiplexTargets :: !MuxPlan -> RadiusInstr (Either Text Packet)
+-- Parameterized by a user-defined effect GADT @ext@ for open extensibility
+-- while providing built-in auth/directory backend lookups out of the box.
+data RadiusInstr (ext :: Type -> Type) a where
+  GetDictionary :: RadiusInstr ext Dictionary
+  GetRequestContext :: RadiusInstr ext RequestContext
+  GetTimestamp :: RadiusInstr ext UTCTime
+  LookupChallengePin :: !ByteString -> RadiusInstr ext (Maybe TargetId)
+  SaveChallengePin :: !ByteString -> !TargetId -> RadiusInstr ext ()
+  LogEvent :: !LogLevel -> !Text -> ![(Text, Text)] -> RadiusInstr ext ()
+  IncCounter :: !Text -> !Int64 -> ![(Text, Text)] -> RadiusInstr ext ()
+  AddSpanAttr :: !Text -> !Text -> RadiusInstr ext ()
+  MultiplexTargets :: !MuxPlan -> RadiusInstr ext (Either Text Packet)
+  -- Built-in pluggable directory/auth backend instructions (file, REST, SQL, LDAP):
+  LookupUser :: !BackendId -> !Text -> RadiusInstr ext (Either Text (Maybe UserRecord))
+  VerifyExternal :: !BackendId -> !ExternalAuthCheck -> RadiusInstr ext (Either Text AuthOutcome)
+  QueryAttrs :: !BackendId -> !Text -> ![(Text, Text)] -> RadiusInstr ext (Either Text (Map Text Text))
+  -- Open user-defined domain effect extension:
+  LiftExt :: !(ext a) -> RadiusInstr ext a
 
-data RadiusM a where
-  Pure :: a -> RadiusM a
-  Bind :: RadiusInstr x -> (x -> RadiusM a) -> RadiusM a
+data RadiusM (ext :: Type -> Type) a where
+  Pure :: a -> RadiusM ext a
+  Bind :: RadiusInstr ext x -> (x -> RadiusM ext a) -> RadiusM ext a
 
-instance Functor RadiusM where
+instance Functor (RadiusM ext) where
   fmap f (Pure a) = Pure (f a)
   fmap f (Bind instr k) = Bind instr (fmap f . k)
 
-instance Applicative RadiusM where
+instance Applicative (RadiusM ext) where
   pure = Pure
   (<*>) = ap
 
-instance Monad RadiusM where
+instance Monad (RadiusM ext) where
   Pure a >>= f = f a
   Bind instr k >>= f = Bind instr (\x -> k x >>= f)
 
--- | Pure packet handling policy function (zero IO).
-type Policy = Packet -> RadiusM PacketDecision
+-- | Extensible pure packet handling policy parameterized by custom domain effects @ext@.
+type PolicyExt ext = Packet -> RadiusM ext PacketDecision
 
-liftInstr :: RadiusInstr a -> RadiusM a
+-- | Standard pure packet handling policy (no custom effects; @Policy = PolicyExt NoExt@).
+type Policy = PolicyExt NoExt
+
+liftInstr :: RadiusInstr ext a -> RadiusM ext a
 liftInstr instr = Bind instr Pure
 
-getDictionary :: RadiusM Dictionary
+liftExt :: ext a -> RadiusM ext a
+liftExt = liftInstr . LiftExt
+
+getDictionary :: RadiusM ext Dictionary
 getDictionary = liftInstr GetDictionary
 
-getRequestContext :: RadiusM RequestContext
+getRequestContext :: RadiusM ext RequestContext
 getRequestContext = liftInstr GetRequestContext
 
-getTimestamp :: RadiusM UTCTime
+getTimestamp :: RadiusM ext UTCTime
 getTimestamp = liftInstr GetTimestamp
 
-lookupChallengePin :: ByteString -> RadiusM (Maybe TargetId)
+lookupChallengePin :: ByteString -> RadiusM ext (Maybe TargetId)
 lookupChallengePin = liftInstr . LookupChallengePin
 
-saveChallengePin :: ByteString -> TargetId -> RadiusM ()
+saveChallengePin :: ByteString -> TargetId -> RadiusM ext ()
 saveChallengePin st tid = liftInstr (SaveChallengePin st tid)
 
-logEvent :: LogLevel -> Text -> [(Text, Text)] -> RadiusM ()
+logEvent :: LogLevel -> Text -> [(Text, Text)] -> RadiusM ext ()
 logEvent lvl msg attrs = liftInstr (LogEvent lvl msg attrs)
 
-incCounter :: Text -> Int64 -> [(Text, Text)] -> RadiusM ()
+incCounter :: Text -> Int64 -> [(Text, Text)] -> RadiusM ext ()
 incCounter name delta attrs = liftInstr (IncCounter name delta attrs)
 
-addSpanAttr :: Text -> Text -> RadiusM ()
+addSpanAttr :: Text -> Text -> RadiusM ext ()
 addSpanAttr k v = liftInstr (AddSpanAttr k v)
 
--- | Query a single target synchronously inside a multi-step 'RadiusM' policy.
-forwardTo :: TargetId -> Packet -> RadiusM (Either Text Packet)
+forwardTo :: TargetId -> Packet -> RadiusM ext (Either Text Packet)
 forwardTo tid pkt =
   multiplexTo
     MuxPlan
@@ -108,11 +146,127 @@ forwardTo tid pkt =
       , mpAddProxyState = False
       }
 
--- | Execute a concurrent multiplexing fan-out inside a multi-step 'RadiusM' policy.
-multiplexTo :: MuxPlan -> RadiusM (Either Text Packet)
+multiplexTo :: MuxPlan -> RadiusM ext (Either Text Packet)
 multiplexTo = liftInstr . MultiplexTargets
 
--- Pure deterministic interpreter for 100% IO-free unit & property testing
+-- | Fetch a 'UserRecord' from a registered backend (file, REST, SQL, LDAP, or pure test mock).
+lookupUser :: BackendId -> Text -> RadiusM ext (Either Text (Maybe UserRecord))
+lookupUser bid user = liftInstr (LookupUser bid user)
+
+-- | Delegate credential verification to an external backend (e.g., LDAP bind or REST @/verify@).
+verifyExternal :: BackendId -> ExternalAuthCheck -> RadiusM ext (Either Text AuthOutcome)
+verifyExternal bid chk = liftInstr (VerifyExternal bid chk)
+
+-- | Query dynamic authorization attributes from a backend.
+queryAttrs :: BackendId -> Text -> [(Text, Text)] -> RadiusM ext (Either Text (Map Text Text))
+queryAttrs bid key params = liftInstr (QueryAttrs bid key params)
+
+-- | Reusable pure end-server authentication policy supporting PAP and CHAP
+-- against either a 'LookupUser' store or a 'VerifyExternal' verifier.
+authenticateLocally :: BackendId -> AuthMode -> [RawAvp] -> PolicyExt ext
+authenticateLocally bid mode extraAcceptAvps pkt = do
+  dict <- getDictionary
+  ctx <- getRequestContext
+  let secret = cdSecret (rcClient ctx)
+  case getAttrByName dict "User-Name" pkt of
+    Right (Just (ValText uname)) -> do
+      addSpanAttr "airdash.auth.backend" (unBackendId bid)
+      addSpanAttr "airdash.auth.user" uname
+      case mode of
+        AuthModeLookup -> do
+          eRec <- lookupUser bid uname
+          case eRec of
+            Left err -> do
+              logEvent LogError ("Auth backend lookup failed: " <> err) [("backend", unBackendId bid)]
+              incCounter "airdash.auth.backend_error" 1 [("backend", unBackendId bid)]
+              pure (DecisionReject [RawAvp 18 "Authentication backend unavailable"])
+            Right Nothing -> do
+              incCounter "airdash.auth.rejected" 1 [("reason", "unknown_user")]
+              pure (DecisionReject [RawAvp 18 "Unknown user"])
+            Right (Just urec)
+              | not (urEnabled urec) -> do
+                  incCounter "airdash.auth.rejected" 1 [("reason", "disabled")]
+                  pure (DecisionReject [RawAvp 18 "Account disabled"])
+              | verifyUserRecord dict secret pkt urec -> do
+                  incCounter "airdash.auth.accepted" 1 [("backend", unBackendId bid)]
+                  let userAvps = compileReplyAttrMap dict (urReplyAttrs urec)
+                  pure (DecisionAccept (userAvps <> extraAcceptAvps))
+              | otherwise -> do
+                  incCounter "airdash.auth.rejected" 1 [("reason", "bad_credentials")]
+                  pure (DecisionReject [RawAvp 18 "Invalid credentials"])
+        AuthModeExternalVerify ->
+          case buildExternalCheck dict secret uname pkt of
+            Nothing -> do
+              incCounter "airdash.auth.rejected" 1 [("reason", "missing_credentials")]
+              pure (DecisionReject [RawAvp 18 "Missing PAP or CHAP credentials"])
+            Just chk -> do
+              eOut <- verifyExternal bid chk
+              case eOut of
+                Left err -> do
+                  logEvent LogError ("External auth verify failed: " <> err) [("backend", unBackendId bid)]
+                  incCounter "airdash.auth.backend_error" 1 [("backend", unBackendId bid)]
+                  pure (DecisionReject [RawAvp 18 "Authentication backend unavailable"])
+                Right (AuthAccepted replyMap) -> do
+                  incCounter "airdash.auth.accepted" 1 [("backend", unBackendId bid)]
+                  let userAvps = compileReplyAttrMap dict replyMap
+                  pure (DecisionAccept (userAvps <> extraAcceptAvps))
+                Right (AuthRejected mReason) -> do
+                  incCounter "airdash.auth.rejected" 1 [("reason", "external_reject")]
+                  let msg = maybe "Authentication rejected" id mReason
+                  pure (DecisionReject [RawAvp 18 (TE.encodeUtf8 msg)])
+    _ -> pure (DecisionReject [RawAvp 18 "Missing User-Name"])
+
+verifyUserRecord :: Dictionary -> SharedSecret -> Packet -> UserRecord -> Bool
+verifyUserRecord dict secret pkt urec =
+  case extractPapPassword dict secret pkt of
+    Right (Just papPlain) ->
+      case (urPasswordHash urec, urPassword urec) of
+        (Just hashSpec, _) -> verifyPasswordHash hashSpec papPlain
+        (Nothing, Just plainPw) ->
+          either (const False) id (verifyPap dict secret pkt (TE.encodeUtf8 plainPw))
+        (Nothing, Nothing) -> False
+    _ ->
+      case urPassword urec of
+        Just plainPw -> verifyChap dict pkt (TE.encodeUtf8 plainPw)
+        Nothing -> False
+
+buildExternalCheck :: Dictionary -> SharedSecret -> Text -> Packet -> Maybe ExternalAuthCheck
+buildExternalCheck dict secret uname pkt =
+  case extractPapPassword dict secret pkt of
+    Right (Just papPlain) -> Just (CheckPapPassword uname papPlain)
+    _ ->
+      let chapPwCode =
+            case lookupByName "CHAP-Password" dict of
+              Just AttrDef {adOid = StandardAttr w} -> w
+              _ -> 3
+          chapChalCode =
+            case lookupByName "CHAP-Challenge" dict of
+              Just AttrDef {adOid = StandardAttr w} -> w
+              _ -> 60
+          chal =
+            case [avpValue a | a <- pktAvps pkt, avpType a == chapChalCode] of
+              (c : _) -> c
+              [] -> unAuthenticator (pktAuthenticator pkt)
+       in case [avpValue a | a <- pktAvps pkt, avpType a == chapPwCode] of
+            (raw : _) | BS.length raw == 17 ->
+              Just (CheckChapChallenge uname (BS.index raw 0) (BS.drop 1 raw) chal)
+            _ -> Nothing
+
+compileReplyAttrMap :: Dictionary -> Map Text Text -> [RawAvp]
+compileReplyAttrMap dict m =
+  let base = Packet AccessAccept 0 zeroAuthenticator []
+      filled =
+        Map.foldlWithKey'
+          ( \p k v ->
+              case parseAttrValueText dict k v of
+                Just av -> either (const p) id (setAttrByName dict k av p)
+                Nothing -> p
+          )
+          base
+          m
+   in pktAvps filled
+
+-- Pure deterministic interpreters (Zero IO)
 
 data PureEnv = PureEnv
   { peDictionary :: !Dictionary
@@ -120,7 +274,23 @@ data PureEnv = PureEnv
   , peTimestamp :: !UTCTime
   , peChallengePins :: !(Map ByteString TargetId)
   , peMockMux :: MuxPlan -> Either Text Packet
+  , peLookupUser :: BackendId -> Text -> Either Text (Maybe UserRecord)
+  , peVerifyExternal :: BackendId -> ExternalAuthCheck -> Either Text AuthOutcome
+  , peQueryAttrs :: BackendId -> Text -> [(Text, Text)] -> Either Text (Map Text Text)
   }
+
+defaultPureEnv :: Dictionary -> RequestContext -> UTCTime -> PureEnv
+defaultPureEnv dict ctx ts =
+  PureEnv
+    { peDictionary = dict
+    , peRequestContext = ctx
+    , peTimestamp = ts
+    , peChallengePins = Map.empty
+    , peMockMux = \_ -> Left "No mock mux configured"
+    , peLookupUser = \_ _ -> Right Nothing
+    , peVerifyExternal = \_ _ -> Right (AuthRejected (Just "No mock verifier configured"))
+    , peQueryAttrs = \_ _ _ -> Right Map.empty
+    }
 
 data PureTrace = PureTrace
   { ptLogs :: ![(LogLevel, Text, [(Text, Text)])]
@@ -128,14 +298,26 @@ data PureTrace = PureTrace
   , ptSpanAttrs :: ![(Text, Text)]
   , ptSavedPins :: ![(ByteString, TargetId)]
   , ptMuxPlans :: ![MuxPlan]
+  , ptBackendLookups :: ![(BackendId, Text)]
+  , ptExternalChecks :: ![(BackendId, ExternalAuthCheck)]
   }
   deriving stock (Show)
 
 emptyPureTrace :: PureTrace
-emptyPureTrace = PureTrace [] [] [] [] []
+emptyPureTrace = PureTrace [] [] [] [] [] [] []
 
+-- | Pure deterministic interpreter for standard 'Policy' (zero IO).
 runPolicyPure :: PureEnv -> Policy -> Packet -> (PacketDecision, PureTrace)
-runPolicyPure env policy pkt = go (peChallengePins env) emptyPureTrace (policy pkt)
+runPolicyPure = runPolicyPureWith absurdExt
+
+-- | Pure deterministic interpreter for an extensible 'PolicyExt' with a pure handler for @ext@.
+runPolicyPureWith ::
+  (forall x. ext x -> x) ->
+  PureEnv ->
+  PolicyExt ext ->
+  Packet ->
+  (PacketDecision, PureTrace)
+runPolicyPureWith runExt env policy pkt = go (peChallengePins env) emptyPureTrace (policy pkt)
   where
     go _ tr (Pure dec) =
       ( dec
@@ -145,6 +327,8 @@ runPolicyPure env policy pkt = go (peChallengePins env) emptyPureTrace (policy p
           , ptSpanAttrs = reverse (ptSpanAttrs tr)
           , ptSavedPins = reverse (ptSavedPins tr)
           , ptMuxPlans = reverse (ptMuxPlans tr)
+          , ptBackendLookups = reverse (ptBackendLookups tr)
+          , ptExternalChecks = reverse (ptExternalChecks tr)
           }
       )
     go pins tr (Bind instr k) =
@@ -163,3 +347,11 @@ runPolicyPure env policy pkt = go (peChallengePins env) emptyPureTrace (policy p
           go pins tr {ptSpanAttrs = (kA, vA) : ptSpanAttrs tr} (k ())
         MultiplexTargets plan ->
           go pins tr {ptMuxPlans = plan : ptMuxPlans tr} (k (peMockMux env plan))
+        LookupUser bid u ->
+          go pins tr {ptBackendLookups = (bid, u) : ptBackendLookups tr} (k (peLookupUser env bid u))
+        VerifyExternal bid chk ->
+          go pins tr {ptExternalChecks = (bid, chk) : ptExternalChecks tr} (k (peVerifyExternal env bid chk))
+        QueryAttrs bid key params ->
+          go pins tr {ptBackendLookups = (bid, key) : ptBackendLookups tr} (k (peQueryAttrs env bid key params))
+        LiftExt e ->
+          go pins tr (k (runExt e))

@@ -1,3 +1,4 @@
+{-# LANGUAGE GADTs #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 module Main (main) where
@@ -33,6 +34,7 @@ import System.Process (callProcess)
 import Test.Tasty
 import Test.Tasty.Hedgehog (testProperty)
 import Test.Tasty.HUnit
+import Airdash.Auth.Backend
 import Airdash.Config
 import Airdash.Mux
 import Airdash.Mux.ChallengePin
@@ -94,12 +96,8 @@ pureCoreTests dict =
                 _ ->
                   pure (DecisionReject [RawAvp 18 "Denied"])
             env =
-              PureEnv
-                { peDictionary = dict
-                , peRequestContext = sampleContext
-                , peTimestamp = sampleTime
-                , peChallengePins = Map.empty
-                , peMockMux = \_ -> Right (Packet AccessAccept 1 zeroAuthenticator [])
+              (defaultPureEnv dict sampleContext sampleTime)
+                { peMockMux = \_ -> Right (Packet AccessAccept 1 zeroAuthenticator [])
                 }
             pktOk = either (error . show) id (setAttrByName dict "User-Name" (ValText "admin@corp.example") (Packet AccessRequest 1 zeroAuthenticator []))
             (dec1, tr1) = runPolicyPure env policy pktOk
@@ -229,7 +227,7 @@ configAndReloadTests dict =
         isJust (matchClient (cfgClients cfg1) (PeerAddr "192.168.1.1" 12345) TransportUDP RoleAuth) @?= False
 
         let pkt = either (error . show) id (setAttrByName dict "User-Name" (ValText "home.org!alice@CORP.EXAMPLE") (Packet AccessRequest 1 zeroAuthenticator []))
-            env = PureEnv dict sampleContext sampleTime Map.empty (const (Left "none"))
+            env = defaultPureEnv dict sampleContext sampleTime
             (dec1, _) = runPolicyPure env (rcfgPolicy rcfg1) pkt
         case dec1 of
           DecisionMux plan -> do
@@ -370,6 +368,7 @@ liveIntegrationTests dict =
                                   (Just (TlsConfig Nothing Nothing Nothing False True (Just "127.0.0.1")))
                                   defaultHealthCheckConfig
                               ]
+                          , cfgBackends = []
                           , cfgRoutes =
                               [ RouteConfig
                                   { rcName = "fanout-all-three"
@@ -569,6 +568,7 @@ liveIntegrationTests dict =
                         [ UpstreamDef (TargetId "up-1") "127.0.0.1" p1 TransportUDP (Just (SharedSecret "up1-sec")) 3000 0 1 2 Nothing defaultHealthCheckConfig
                         , UpstreamDef (TargetId "up-2") "127.0.0.1" p2 TransportUDP (Just (SharedSecret "up2-sec")) 3000 0 1 2 Nothing defaultHealthCheckConfig
                         ]
+                    , cfgBackends = []
                     , cfgRoutes = []
                     , cfgDedup = defaultDedupConfig
                     , cfgStatePin = defaultStatePinConfig
@@ -621,6 +621,209 @@ liveIntegrationTests dict =
         assertBool "SampleTraceIdRatio 0.5 samples 0x00.." (shouldSample (SampleTraceIdRatio 0.5) (BS.replicate 16 0x00))
         assertBool "SampleTraceIdRatio 0.5 skips 0xff.." (not (shouldSample (SampleTraceIdRatio 0.5) (BS.replicate 16 0xff)))
         shutdownTelemetry th
+    , testCase "Pure authenticateLocally (PAP, CHAP, salted SHA-256, external verify) and custom GADT PolicyExt via runPolicyPureWith" $ do
+        let bid = BackendId "mock-users"
+            sec = cdSecret (rcClient sampleContext)
+            reqAuth = Authenticator (BS.pack [1 .. 16])
+            alice =
+              UserRecord
+                { urUsername = "alice@local.example"
+                , urPassword = Just "chap-secret"
+                , urPasswordHash = Just ("salted-sha256:s1:" <> sha256Hex "s1pap-secret")
+                , urEnabled = True
+                , urGroups = ["staff"]
+                , urReplyAttrs = Map.fromList [("Reply-Message", "Hello Alice"), ("Session-Timeout", "3600")]
+                }
+            disabledBob = alice {urUsername = "bob@local.example", urEnabled = False}
+            env =
+              (defaultPureEnv dict sampleContext sampleTime)
+                { peLookupUser = \_ u ->
+                    case u of
+                      "alice@local.example" -> Right (Just alice)
+                      "bob@local.example" -> Right (Just disabledBob)
+                      _ -> Right Nothing
+                , peVerifyExternal = \_ chk ->
+                    case chk of
+                      CheckPapPassword "ext@corp.example" "ldap-ok" ->
+                        Right (AuthAccepted (Map.singleton "Reply-Message" "LDAP-OK"))
+                      _ -> Right (AuthRejected (Just "Bad LDAP credentials"))
+                }
+            papOk =
+              either (error . show) id $
+                setEncryptedAttr dict (StandardAttr 2) sec reqAuth (BS.pack [0x81, 0x02]) Nothing "pap-secret" $
+                  either (error . show) id $
+                    setAttrByName dict "User-Name" (ValText "alice@local.example") (Packet AccessRequest 1 reqAuth [])
+            papBad =
+              either (error . show) id $
+                setEncryptedAttr dict (StandardAttr 2) sec reqAuth (BS.pack [0x81, 0x02]) Nothing "wrong" $
+                  either (error . show) id $
+                    setAttrByName dict "User-Name" (ValText "alice@local.example") (Packet AccessRequest 2 reqAuth [])
+            bobPkt =
+              either (error . show) id $
+                setAttrByName dict "User-Name" (ValText "bob@local.example") (Packet AccessRequest 3 reqAuth [])
+            chapChal = BS.pack [11 .. 26]
+            chapPkt =
+              either (error . show) id $
+                setAttrByName dict "User-Name" (ValText "alice@local.example") $
+                  Packet AccessRequest 4 reqAuth [RawAvp 3 (BS.cons 9 (computeChapResponse 9 "chap-secret" chapChal)), RawAvp 60 chapChal]
+            extOk =
+              either (error . show) id $
+                setEncryptedAttr dict (StandardAttr 2) sec reqAuth (BS.pack [0x81, 0x02]) Nothing "ldap-ok" $
+                  either (error . show) id $
+                    setAttrByName dict "User-Name" (ValText "ext@corp.example") (Packet AccessRequest 5 reqAuth [])
+
+        -- Pure lookup mode tests
+        let (d1, tr1) = runPolicyPure env (authenticateLocally bid AuthModeLookup []) papOk
+        case d1 of
+          DecisionAccept avps -> assertBool "Should include Reply-Message" (RawAvp 18 "Hello Alice" `elem` avps)
+          other -> assertFailure ("Expected DecisionAccept, got " <> show other)
+        ptBackendLookups tr1 @?= [(bid, "alice@local.example")]
+
+        case fst (runPolicyPure env (authenticateLocally bid AuthModeLookup []) papBad) of
+          DecisionReject _ -> pure ()
+          other -> assertFailure ("Expected DecisionReject for bad PAP, got " <> show other)
+
+        case fst (runPolicyPure env (authenticateLocally bid AuthModeLookup []) bobPkt) of
+          DecisionReject _ -> pure ()
+          other -> assertFailure ("Expected DecisionReject for disabled user, got " <> show other)
+
+        case fst (runPolicyPure env (authenticateLocally bid AuthModeLookup []) chapPkt) of
+          DecisionAccept _ -> pure ()
+          other -> assertFailure ("Expected DecisionAccept for valid CHAP, got " <> show other)
+
+        -- Pure external verify mode test
+        let (dExt, trExt) = runPolicyPure env (authenticateLocally bid AuthModeExternalVerify []) extOk
+        case dExt of
+          DecisionAccept avps -> assertBool "Should include LDAP-OK" (RawAvp 18 "LDAP-OK" `elem` avps)
+          other -> assertFailure ("Expected DecisionAccept from external verify, got " <> show other)
+        length (ptExternalChecks trExt) @?= 1
+
+        -- Custom domain GADT effect tested purely via runPolicyPureWith
+        let extPolicy :: PolicyExt CustomDbEffect
+            extPolicy pkt = do
+              d <- getDictionary
+              case getAttrByName d "User-Name" pkt of
+                Right (Just (ValText u)) -> do
+                  mVlan <- liftExt (FetchTenantVlan u)
+                  case mVlan of
+                    Just v -> pure (DecisionAccept [RawAvp 18 (TE.encodeUtf8 ("vlan-" <> T.pack (show v)))])
+                    Nothing -> pure (DecisionReject [])
+                _ -> pure (DecisionReject [])
+            pureHandler :: CustomDbEffect a -> a
+            pureHandler (FetchTenantVlan "alice@local.example") = Just 200
+            pureHandler (FetchTenantVlan _) = Nothing
+        case fst (runPolicyPureWith pureHandler env extPolicy papOk) of
+          DecisionAccept [RawAvp 18 "vlan-200"] -> pure ()
+          other -> assertFailure ("Expected custom GADT DecisionAccept vlan-200, got " <> show other)
+    , testCase "Live End-Server Auth over UDP with File backend, REST backend (lookup + external_verify), and runServerWithPolicyExt" $
+        withSystemTempDirectory "airdash2-auth" $ \tmpDir -> do
+          let usersYaml = tmpDir </> "users.yaml"
+              cliSec = SharedSecret "end-server-sec"
+          BS8.writeFile
+            usersYaml
+            ( BS8.unlines
+                [ "users:"
+                , "  alice@file.example:"
+                , "    password_hash: \"salted-sha256:k9:" <> TE.encodeUtf8 (sha256Hex "k9alice-pass") <> "\""
+                , "    password: \"alice-chap\""
+                , "    enabled: true"
+                , "    reply_attrs:"
+                , "      Reply-Message: \"File-Auth-OK\""
+                , "      Session-Timeout: \"1800\""
+                ]
+            )
+          bracket startMockRestAuthServer (\(_, s, a) -> cancel a >> Sock.close s) $ \(restPort, _, _) -> do
+            let cfg =
+                  AirdashConfig
+                    { cfgDictionaries = []
+                    , cfgListeners = [ListenerConfig "udp-end" "127.0.0.1" 0 TransportUDP RoleAuth Nothing]
+                    , cfgClients = [ClientDef (ClientId "nas-end") "NAS End" "127.0.0.1" cliSec]
+                    , cfgUpstreams = []
+                    , cfgBackends =
+                        [ BackendFile (BackendId "local-file") usersYaml
+                        , BackendRest (BackendId "corp-rest") (RestBackendConfig ("http://127.0.0.1:" <> T.pack (show restPort)) Map.empty 2000)
+                        ]
+                    , cfgRoutes =
+                        [ RouteConfig
+                            "file-auth"
+                            (RouteMatchConfig (Just ["access-request"]) Nothing (Just "file.example") Nothing [] Map.empty)
+                            []
+                            (ActionAuthenticate (BackendId "local-file") AuthModeLookup [])
+                        , RouteConfig
+                            "rest-lookup-auth"
+                            (RouteMatchConfig (Just ["access-request"]) Nothing (Just "rest-lookup.example") Nothing [] Map.empty)
+                            []
+                            (ActionAuthenticate (BackendId "corp-rest") AuthModeLookup [])
+                        , RouteConfig
+                            "rest-verify-auth"
+                            (RouteMatchConfig (Just ["access-request"]) Nothing (Just "rest-verify.example") Nothing [] Map.empty)
+                            []
+                            (ActionAuthenticate (BackendId "corp-rest") AuthModeExternalVerify [])
+                        ]
+                    , cfgDedup = defaultDedupConfig
+                    , cfgStatePin = defaultStatePinConfig
+                    , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True, telSampleRatio = 1.0}
+                    }
+            eSrv <- runServerFromConfig cfg
+            srv <- either (assertFailure . T.unpack) pure eSrv
+            let port = serverBoundPorts srv Map.! "udp-end"
+
+            -- 1. File backend PAP accept & reject
+            let mkPapReq pid authByte user pw =
+                  let ra = Authenticator (BS.replicate 16 authByte)
+                   in finalizeRequest dict cliSec True $
+                        either (error . show) id $
+                          setEncryptedAttr dict (StandardAttr 2) cliSec ra (BS.pack [0x82, pid]) Nothing pw $
+                            either (error . show) id $
+                              setAttrByName dict "User-Name" (ValText user) (Packet AccessRequest pid ra [])
+            rFileOk <- sendUdpOnce port (encodePacket (mkPapReq 1 0x11 "alice@file.example" "alice-pass"))
+            pktCode rFileOk @?= AccessAccept
+            getAttrByName dict "Reply-Message" rFileOk @?= Right (Just (ValText "File-Auth-OK"))
+            getAttrByName dict "Session-Timeout" rFileOk @?= Right (Just (ValWord32 1800))
+
+            rFileBad <- sendUdpOnce port (encodePacket (mkPapReq 2 0x12 "alice@file.example" "wrong-pass"))
+            pktCode rFileBad @?= AccessReject
+
+            -- 2. REST backend lookup mode (GET /users/restuser@rest-lookup.example)
+            rRestLookup <- sendUdpOnce port (encodePacket (mkPapReq 3 0x13 "restuser@rest-lookup.example" "rest-secret"))
+            pktCode rRestLookup @?= AccessAccept
+            getAttrByName dict "Reply-Message" rRestLookup @?= Right (Just (ValText "REST-Lookup-OK"))
+
+            -- 3. REST backend external verify mode (POST /verify)
+            rRestVerifyOk <- sendUdpOnce port (encodePacket (mkPapReq 4 0x14 "ldapuser@rest-verify.example" "bind-pass"))
+            pktCode rRestVerifyOk @?= AccessAccept
+            getAttrByName dict "Reply-Message" rRestVerifyOk @?= Right (Just (ValText "REST-Verify-OK"))
+
+            rRestVerifyBad <- sendUdpOnce port (encodePacket (mkPapReq 5 0x15 "ldapuser@rest-verify.example" "bad-bind"))
+            pktCode rRestVerifyBad @?= AccessReject
+
+            -- Verify OpenTelemetry recorded backend client spans
+            flushTelemetry (serverTelemetry srv)
+            Just im <- pure (getInMemoryTelemetry (serverTelemetry srv))
+            spans <- readTVarIO (imSpans im)
+            assertBool "Expected radius.backend.* spans" (any (\s -> "radius.backend." `T.isPrefixOf` spanName s) spans)
+            stopServer srv
+
+            -- 4. Live runServerWithPolicyExt with custom domain GADT effect
+            let extCfg = cfg {cfgBackends = [], cfgRoutes = []}
+                ioHandler :: CustomDbEffect a -> IO a
+                ioHandler (FetchTenantVlan "vip@ext.example") = pure (Just 404)
+                ioHandler (FetchTenantVlan _) = pure Nothing
+                extPol :: PolicyExt CustomDbEffect
+                extPol pkt = do
+                  d <- getDictionary
+                  case getAttrByName d "User-Name" pkt of
+                    Right (Just (ValText u)) -> do
+                      mv <- liftExt (FetchTenantVlan u)
+                      pure $ maybe (DecisionReject []) (\v -> DecisionAccept [RawAvp 18 (TE.encodeUtf8 ("ext-vlan-" <> T.pack (show v)))]) mv
+                    _ -> pure (DecisionReject [])
+            eExtSrv <- runServerWithPolicyExt extCfg ioHandler extPol
+            extSrv <- either (assertFailure . T.unpack) pure eExtSrv
+            let extPort = serverBoundPorts extSrv Map.! "udp-end"
+            rExt <- sendUdpOnce extPort (encodePacket (mkPapReq 6 0x16 "vip@ext.example" "any"))
+            pktCode rExt @?= AccessAccept
+            getAttrByName dict "Reply-Message" rExt @?= Right (Just (ValText "ext-vlan-404"))
+            stopServer extSrv
     ]
 
 waitUntil :: Int -> IO Bool -> IO ()
@@ -825,6 +1028,118 @@ startMockOtlpCollector logVar = do
           if BS.null chunk then pure acc else readHttpRequest cSock (acc <> chunk)
 
     parseContentLength hdrs =
+      let ls = BS8.lines hdrs
+          matching =
+            [ BS8.drop 15 l
+            | l <- ls
+            , BS8.map toLowerAscii (BS8.take 15 l) == "content-length:"
+            ]
+       in case matching of
+            (v : _) -> maybe 0 fst (BS8.readInt (BS8.dropWhile (== ' ') v))
+            [] -> 0
+
+    toLowerAscii c
+      | c >= 'A' && c <= 'Z' = toEnum (fromEnum c + 32)
+      | otherwise = c
+
+data CustomDbEffect a where
+  FetchTenantVlan :: Text -> CustomDbEffect (Maybe Word32)
+
+startMockRestAuthServer :: IO (Int, Socket, Async ())
+startMockRestAuthServer = do
+  let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Stream}
+  ai <- resolveAddrOne hints "127.0.0.1" "0"
+  sock <- Sock.openSocket ai
+  Sock.setSocketOption sock Sock.ReuseAddr 1
+  Sock.bind sock (addrAddress ai)
+  Sock.listen sock 64
+  port <- fromIntegral <$> Sock.socketPort sock
+  worker <- async (acceptLoop sock)
+  pure (port, sock, worker)
+  where
+    acceptLoop sock = do
+      (cSock, _) <- Sock.accept sock
+      _ <- async (handleHttp cSock `catch` (\(_ :: SomeException) -> pure ()) >> Sock.close cSock)
+      acceptLoop sock
+
+    handleHttp cSock = do
+      raw <- readReq cSock BS.empty
+      let (hdrBlock, bodyRest) = BS.breakSubstring "\r\n\r\n" raw
+          body = BS.drop 4 bodyRest
+          reqLine = BS.takeWhile (/= 13) hdrBlock
+          (mth, path) =
+            case BS8.words reqLine of
+              (m : p : _) -> (m, p)
+              _ -> ("GET", "/")
+          sendJson :: Aeson.ToJSON a => ByteString -> a -> IO ()
+          sendJson statusLine payload =
+            let b = BL.toStrict (Aeson.encode payload)
+             in SB.sendAll
+                  cSock
+                  ( "HTTP/1.1 "
+                      <> statusLine
+                      <> "\r\nContent-Type: application/json\r\nContent-Length: "
+                      <> BS8.pack (show (BS.length b))
+                      <> "\r\nConnection: close\r\n\r\n"
+                      <> b
+                  )
+      case (mth, path) of
+        ("GET", "/users/restuser@rest-lookup.example") ->
+          sendJson
+            "200 OK"
+            ( UserRecord
+                { urUsername = "restuser@rest-lookup.example"
+                , urPassword = Just "rest-secret"
+                , urPasswordHash = Nothing
+                , urEnabled = True
+                , urGroups = ["rest-users"]
+                , urReplyAttrs = Map.singleton "Reply-Message" "REST-Lookup-OK"
+                }
+            )
+        ("GET", _) ->
+          sendJson "404 Not Found" (Aeson.object ["error" Aeson..= ("not found" :: Text)])
+        ("POST", "/verify") ->
+          case Aeson.decode (BL.fromStrict body) :: Maybe (Map.Map Text Aeson.Value) of
+            Just m
+              | Map.lookup "username" m == Just (Aeson.String "ldapuser@rest-verify.example")
+                  && Map.lookup "password" m == Just (Aeson.String "bind-pass") ->
+                  sendJson
+                    "200 OK"
+                    ( Aeson.object
+                        [ "accept" Aeson..= True
+                        , "reply_attrs" Aeson..= Map.singleton ("Reply-Message" :: Text) ("REST-Verify-OK" :: Text)
+                        ]
+                    )
+            _ ->
+              sendJson
+                "200 OK"
+                ( Aeson.object
+                    [ "accept" Aeson..= False
+                    , "reply_attrs" Aeson..= (Map.empty :: Map.Map Text Text)
+                    , "reason" Aeson..= ("Bad credentials" :: Text)
+                    ]
+                )
+        ("POST", "/attrs") ->
+          sendJson "200 OK" (Map.singleton ("Reply-Message" :: Text) ("REST-Attrs" :: Text))
+        _ ->
+          sendJson "404 Not Found" (Aeson.object ["error" Aeson..= ("unknown route" :: Text)])
+
+    readReq cSock acc =
+      case BS.breakSubstring "\r\n\r\n" acc of
+        (hdrs, rest)
+          | not (BS.null rest) ->
+              let bodySoFar = BS.drop 4 rest
+                  cLen = parseLen hdrs
+               in if BS.length bodySoFar >= cLen
+                    then pure (hdrs <> "\r\n\r\n" <> BS.take cLen bodySoFar)
+                    else do
+                      chunk <- SB.recv cSock 4096
+                      if BS.null chunk then pure acc else readReq cSock (acc <> chunk)
+        _ -> do
+          chunk <- SB.recv cSock 4096
+          if BS.null chunk then pure acc else readReq cSock (acc <> chunk)
+
+    parseLen hdrs =
       let ls = BS8.lines hdrs
           matching =
             [ BS8.drop 15 l

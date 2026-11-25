@@ -54,6 +54,7 @@ data RouteAction
   = RouteAccept ![AttrTransform]
   | RouteReject ![AttrTransform]
   | RouteDrop !Text
+  | RouteAuthenticate !BackendId !AuthMode ![AttrTransform]
   | RouteMux
       ![TargetId]
       !ResponsePolicy
@@ -137,8 +138,8 @@ applyTransform dict tr pkt =
 applyTransforms :: Dictionary -> [AttrTransform] -> Packet -> Packet
 applyTransforms dict trs pkt = foldl (flip (applyTransform dict)) pkt trs
 
--- | Compile an ordered list of declarative 'Route's directly into a pure 'Policy'.
-compileRoutes :: [Route] -> Policy
+-- | Compile an ordered list of declarative 'Route's directly into a pure 'PolicyExt'.
+compileRoutes :: [Route] -> PolicyExt ext
 compileRoutes routes pkt = do
   dict <- getDictionary
   ctx <- getRequestContext
@@ -162,6 +163,9 @@ compileRoutes routes pkt = do
               pure (DecisionReject (pktAvps replyPkt))
             RouteDrop reason ->
               pure (DecisionDrop reason)
+            RouteAuthenticate bid mode extraTrs -> do
+              let extraPkt = applyTransforms dict extraTrs (Packet AccessAccept (pktId pkt) (pktAuthenticator pkt) [])
+              authenticateLocally bid mode (pktAvps extraPkt) transformed
             RouteMux targets respPol postMode stripDec usePin addPS ->
               pure $
                 DecisionMux

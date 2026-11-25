@@ -1,9 +1,11 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
 
 module Airdash.Server
   ( AirdashServer (..)
   , runServerFromConfig
   , runServerWithPolicy
+  , runServerWithPolicyExt
   , startServer
   , stopServer
   , reloadServer
@@ -13,10 +15,12 @@ module Airdash.Server
   , serverHealthTracker
   , serverConfigStore
   , serverPoolManager
+  , serverBackendRegistry
   ) where
 
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, async, cancel)
+import Control.Concurrent.STM (TVar)
 import Control.Exception (SomeException, catch)
 import Data.ByteString (ByteString)
 import Data.Map.Strict (Map)
@@ -30,25 +34,37 @@ import Network.Radius'.Types
 import Network.Radius'.Wire (decodePacket, encodePacket)
 import Network.Socket (Socket)
 import Network.Socket qualified as Sock
+import Airdash.Auth.Backend
 import Airdash.Config
 import Airdash.Mux
 import Airdash.Mux.ChallengePin
 import Airdash.Mux.Dedup
-import Airdash.Policy (Policy)
+import Airdash.Policy (Policy, PolicyExt)
 import Airdash.StatusServer
 import Airdash.Telemetry
-import Airdash.Telemetry.Types (SpanKind (..))
+import Airdash.Telemetry.Types (SpanContext, SpanKind (..))
 import Airdash.Transport
 import Airdash.Transport.RadSec (startRadSecListener)
 import Airdash.Transport.TCP (startTcpListener)
 import Airdash.Transport.UDP (startUdpListener)
 import Airdash.Types
 
+type PolicyRunner =
+  RuntimeConfig ->
+  MuxRuntime ->
+  BackendRegistry ->
+  RequestContext ->
+  SpanContext ->
+  TVar [(Text, Text)] ->
+  Packet ->
+  IO PacketDecision
+
 data AirdashServer = AirdashServer
   { srvConfigStore :: !ConfigStore
   , srvDedup :: !DedupCache
   , srvChallengePin :: !ChallengePinCache
   , srvPoolMgr :: !UpstreamPoolManager
+  , srvBackends :: !BackendRegistry
   , srvHealth :: !HealthTracker
   , srvMux :: !MuxRuntime
   , srvTelemetry :: !TelemetryHandle
@@ -72,6 +88,9 @@ serverConfigStore = srvConfigStore
 serverPoolManager :: AirdashServer -> UpstreamPoolManager
 serverPoolManager = srvPoolMgr
 
+serverBackendRegistry :: AirdashServer -> BackendRegistry
+serverBackendRegistry = srvBackends
+
 -- | Start an Airdash2 server using the routes compiled from an 'AirdashConfig'.
 runServerFromConfig :: AirdashConfig -> IO (Either Text AirdashServer)
 runServerFromConfig cfg = startServer cfg Nothing
@@ -80,51 +99,104 @@ runServerFromConfig cfg = startServer cfg Nothing
 runServerWithPolicy :: AirdashConfig -> Policy -> IO (Either Text AirdashServer)
 runServerWithPolicy cfg customPol = startServer cfg (Just customPol)
 
+-- | Start an Airdash2 server with an extensible pure Haskell 'PolicyExt'
+-- and an IO interpreter for its custom domain effect GADT @ext@.
+runServerWithPolicyExt ::
+  AirdashConfig ->
+  (forall x. ext x -> IO x) ->
+  PolicyExt ext ->
+  IO (Either Text AirdashServer)
+runServerWithPolicyExt cfg runExt extPolicy =
+  let runner rcfg muxRt reg ctx spanCtx attrsVar pkt =
+        runPolicyIOWith
+          runExt
+          (rcfgDictionary rcfg)
+          (rcfgUpstreams rcfg)
+          muxRt
+          reg
+          ctx
+          spanCtx
+          attrsVar
+          (extPolicy pkt)
+   in startServerWithRunner cfg Nothing runner
+
 startServer :: AirdashConfig -> Maybe Policy -> IO (Either Text AirdashServer)
 startServer cfg mCustomPolicy =
+  let defaultRunner rcfg muxRt reg ctx spanCtx attrsVar pkt =
+        runPolicyIO
+          (rcfgDictionary rcfg)
+          (rcfgUpstreams rcfg)
+          muxRt
+          reg
+          ctx
+          spanCtx
+          attrsVar
+          (rcfgPolicy rcfg pkt)
+   in startServerWithRunner cfg mCustomPolicy defaultRunner
+
+startServerWithRunner ::
+  AirdashConfig ->
+  Maybe Policy ->
+  PolicyRunner ->
+  IO (Either Text AirdashServer)
+startServerWithRunner cfg mCustomPolicy runner =
   case validateConfig cfg of
     Left err -> pure (Left err)
     Right () -> do
       eDict <- loadConfiguredDictionaries cfg
       case eDict of
         Left err -> pure (Left err)
-        Right dict -> startServerWithDict dict cfg mCustomPolicy
+        Right dict -> startServerWithDict dict cfg mCustomPolicy runner
 
-startServerWithDict :: Dictionary -> AirdashConfig -> Maybe Policy -> IO (Either Text AirdashServer)
-startServerWithDict dict cfg mCustomPolicy = do
-  store <- newConfigStore dict cfg mCustomPolicy
-  dedup <- newDedupCache (dcShards (cfgDedup cfg)) (dcTtlSeconds (cfgDedup cfg)) (dcMaxEntriesPerShard (cfgDedup cfg))
-  pinCache <- newChallengePinCache (spShards (cfgStatePin cfg)) (spTtlSeconds (cfgStatePin cfg))
-  tel <- startTelemetry (cfgTelemetry cfg)
-  poolMgr <- newUpstreamPoolManager (cfgUpstreams cfg)
-  health <- startHealthTracker dict poolMgr tel (cfgUpstreams cfg)
-  muxRt <- newMuxRuntime poolMgr health pinCache tel
-
-  sweeper <- async (cacheSweeperLoop dedup pinCache)
-
-  eListeners <- startAllListeners store dedup muxRt tel (cfgListeners cfg)
-  case eListeners of
+startServerWithDict ::
+  Dictionary ->
+  AirdashConfig ->
+  Maybe Policy ->
+  PolicyRunner ->
+  IO (Either Text AirdashServer)
+startServerWithDict dict cfg mCustomPolicy runner = do
+  backendReg <- newBackendRegistry
+  eBackends <- loadConfiguredBackends backendReg (cfgBackends cfg)
+  case eBackends of
     Left err -> do
-      cancel sweeper
-      stopHealthTracker health
-      closeUpstreamPoolManager poolMgr
-      shutdownTelemetry tel
+      closeBackendRegistry backendReg
       pure (Left err)
-    Right (portsMap, socks, listenerAsyncs) ->
-      pure $
-        Right
-          AirdashServer
-            { srvConfigStore = store
-            , srvDedup = dedup
-            , srvChallengePin = pinCache
-            , srvPoolMgr = poolMgr
-            , srvHealth = health
-            , srvMux = muxRt
-            , srvTelemetry = tel
-            , srvBoundPorts = portsMap
-            , srvSockets = socks
-            , srvWorkers = sweeper : listenerAsyncs
-            }
+    Right () -> do
+      store <- newConfigStore dict cfg mCustomPolicy
+      dedup <- newDedupCache (dcShards (cfgDedup cfg)) (dcTtlSeconds (cfgDedup cfg)) (dcMaxEntriesPerShard (cfgDedup cfg))
+      pinCache <- newChallengePinCache (spShards (cfgStatePin cfg)) (spTtlSeconds (cfgStatePin cfg))
+      tel <- startTelemetry (cfgTelemetry cfg)
+      poolMgr <- newUpstreamPoolManager (cfgUpstreams cfg)
+      health <- startHealthTracker dict poolMgr tel (cfgUpstreams cfg)
+      muxRt <- newMuxRuntime poolMgr health pinCache tel
+
+      sweeper <- async (cacheSweeperLoop dedup pinCache)
+
+      eListeners <- startAllListeners store dedup muxRt backendReg tel runner (cfgListeners cfg)
+      case eListeners of
+        Left err -> do
+          cancel sweeper
+          stopHealthTracker health
+          closeUpstreamPoolManager poolMgr
+          closeBackendRegistry backendReg
+          shutdownTelemetry tel
+          pure (Left err)
+        Right (portsMap, socks, listenerAsyncs) ->
+          pure $
+            Right
+              AirdashServer
+                { srvConfigStore = store
+                , srvDedup = dedup
+                , srvChallengePin = pinCache
+                , srvPoolMgr = poolMgr
+                , srvBackends = backendReg
+                , srvHealth = health
+                , srvMux = muxRt
+                , srvTelemetry = tel
+                , srvBoundPorts = portsMap
+                , srvSockets = socks
+                , srvWorkers = sweeper : listenerAsyncs
+                }
 
 stopServer :: AirdashServer -> IO ()
 stopServer srv = do
@@ -132,16 +204,21 @@ stopServer srv = do
   mapM_ (\s -> Sock.close s `catch` (\(_ :: SomeException) -> pure ())) (srvSockets srv)
   stopHealthTracker (srvHealth srv)
   closeUpstreamPoolManager (srvPoolMgr srv)
+  closeBackendRegistry (srvBackends srv)
   shutdownTelemetry (srvTelemetry srv)
 
 reloadServer :: AirdashServer -> AirdashConfig -> IO (Either Text Int)
 reloadServer srv newCfg = do
-  res <- reloadConfigStore (srvConfigStore srv) newCfg
-  case res of
+  eBackends <- loadConfiguredBackends (srvBackends srv) (cfgBackends newCfg)
+  case eBackends of
     Left err -> pure (Left err)
-    Right gen -> do
-      syncUpstreamPools (srvPoolMgr srv) (cfgUpstreams newCfg)
-      pure (Right gen)
+    Right () -> do
+      res <- reloadConfigStore (srvConfigStore srv) newCfg
+      case res of
+        Left err -> pure (Left err)
+        Right gen -> do
+          syncUpstreamPools (srvPoolMgr srv) (cfgUpstreams newCfg)
+          pure (Right gen)
 
 reloadServerFromFile :: AirdashServer -> FilePath -> IO (Either Text Int)
 reloadServerFromFile srv fp = do
@@ -163,14 +240,16 @@ startAllListeners ::
   ConfigStore ->
   DedupCache ->
   MuxRuntime ->
+  BackendRegistry ->
   TelemetryHandle ->
+  PolicyRunner ->
   [ListenerConfig] ->
   IO (Either Text (Map Text Int, [Socket], [Async ()]))
-startAllListeners store dedup muxRt tel = go Map.empty [] []
+startAllListeners store dedup muxRt reg tel runner = go Map.empty [] []
   where
     go ports socks workers [] = pure (Right (ports, socks, workers))
     go ports socks workers (lc : rest) = do
-      eOne <- startOneListener store dedup muxRt tel lc
+      eOne <- startOneListener store dedup muxRt reg tel runner lc
       case eOne of
         Left err -> do
           mapM_ cancel workers
@@ -183,11 +262,13 @@ startOneListener ::
   ConfigStore ->
   DedupCache ->
   MuxRuntime ->
+  BackendRegistry ->
   TelemetryHandle ->
+  PolicyRunner ->
   ListenerConfig ->
   IO (Either Text (Int, Socket, Async ()))
-startOneListener store dedup muxRt tel lc =
-  let handler peer raw = handleRawPacket store dedup muxRt tel (lcTransport lc) (lcRole lc) peer raw
+startOneListener store dedup muxRt reg tel runner lc =
+  let handler peer raw = handleRawPacket store dedup muxRt reg tel runner (lcTransport lc) (lcRole lc) peer raw
    in case lcTransport lc of
         TransportUDP -> Right <$> startUdpListener (lcHost lc) (lcPort lc) handler
         TransportTCP -> Right <$> startTcpListener (lcHost lc) (lcPort lc) handler
@@ -201,13 +282,15 @@ handleRawPacket ::
   ConfigStore ->
   DedupCache ->
   MuxRuntime ->
+  BackendRegistry ->
   TelemetryHandle ->
+  PolicyRunner ->
   TransportKind ->
   ListenerRole ->
   PeerAddr ->
   ByteString ->
   IO (Maybe ByteString)
-handleRawPacket store dedup muxRt tel transport role peer raw = do
+handleRawPacket store dedup muxRt reg tel runner transport role peer raw = do
   tStart <- getMonotonicTimeNSec
   rcfg <- readConfigStore store
   let dict = rcfgDictionary rcfg
@@ -233,7 +316,6 @@ handleRawPacket store dedup muxRt tel transport role peer raw = do
             ]
             $ \spanCtx attrsVar -> do
               recordCounter tel "airdash.packets.received" 1 [("code", T.pack (show (pktCode pkt)))]
-              -- 1. RFC 5997 Status-Server: hop-by-hop only, mandatory Message-Authenticator
               if pktCode pkt == StatusServer
                 then case handleStatusServer dict ctx pkt of
                   Nothing -> do
@@ -243,7 +325,6 @@ handleRawPacket store dedup muxRt tel transport role peer raw = do
                     recordCounter tel "airdash.status_server.ok" 1 []
                     pure (Just (encodePacket replyPkt))
                 else do
-                  -- 2. Verify Request Authenticator (RFC 2866/5176) & RFC 3579 EAP Message-Authenticator
                   let secret = cdSecret (rcClient ctx)
                       authOk = verifyRequestAuth secret pkt
                       authForHmac =
@@ -260,7 +341,6 @@ handleRawPacket store dedup muxRt tel transport role peer raw = do
                       emitLog tel (Just spanCtx) LogWarn "Packet failed authenticator or Message-Authenticator check" []
                       pure Nothing
                     else do
-                      -- 3. RFC 5080 sharded dedup cache
                       let dKey = DedupKey (paHost peer) (pktId pkt) (unAuthenticator (pktAuthenticator pkt))
                       dRes <- checkAndRegister dedup dKey
                       case dRes of
@@ -271,8 +351,7 @@ handleRawPacket store dedup muxRt tel transport role peer raw = do
                           recordCounter tel "airdash.dedup.cache_hit" 1 []
                           pure (Just cached)
                         DedupNew -> do
-                          -- 4. Execute pure RadiusM Policy via runPolicyIO
-                          decision <- runPolicyIO dict (rcfgUpstreams rcfg) muxRt ctx spanCtx attrsVar (rcfgPolicy rcfg pkt)
+                          decision <- runner rcfg muxRt reg ctx spanCtx attrsVar pkt
                           mReplyPkt <- realizeDecision dict (rcfgUpstreams rcfg) muxRt ctx spanCtx pkt decision
                           tEnd <- getMonotonicTimeNSec
                           let latMs = fromIntegral (tEnd - tStart) / 1_000_000.0

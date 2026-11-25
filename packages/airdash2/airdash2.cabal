@@ -19,6 +19,7 @@ library
     hs-source-dirs:     src
     exposed-modules:
         Airdash.Types
+        Airdash.Auth.Backend
         Airdash.Telemetry
         Airdash.Telemetry.Types
         Airdash.Telemetry.OTLP

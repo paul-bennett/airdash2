@@ -72,6 +72,7 @@ main = do
             , cfgListeners = [ListenerConfig "udp-bench" "127.0.0.1" 0 TransportUDP RoleAuth Nothing]
             , cfgClients = [ClientDef (ClientId "bench-nas") "Bench NAS" "127.0.0.1" clientSecret]
             , cfgUpstreams = upDefs
+            , cfgBackends = []
             , cfgRoutes =
                 [ RouteConfig
                     { rcName = "bench-fanout"
@@ -140,7 +141,9 @@ runWorker :: Dictionary -> Int -> SharedSecret -> Int -> Int -> IO [Double]
 runWorker dict proxyPort secret wid count = do
   let hints = Sock.defaultHints {addrSocketType = Datagram}
   addrs <- Sock.getAddrInfo (Just hints) (Just "127.0.0.1") (Just (show proxyPort))
-  let ai = head addrs
+  ai <- case addrs of
+    (a : _) -> pure a
+    [] -> fail ("Failed to resolve 127.0.0.1:" <> show proxyPort)
   bracket (Sock.openSocket ai) Sock.close $ \sock -> do
     Sock.connect sock (addrAddress ai)
     go sock 0 []
@@ -174,7 +177,9 @@ startMockUpstream :: Dictionary -> SharedSecret -> IO (Int, Socket, Async ())
 startMockUpstream dict secret = do
   let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Datagram}
   addrs <- Sock.getAddrInfo (Just hints) (Just "127.0.0.1") (Just "0")
-  let ai = head addrs
+  ai <- case addrs of
+    (a : _) -> pure a
+    [] -> fail "Failed to resolve 127.0.0.1:0"
   sock <- Sock.openSocket ai
   Sock.bind sock (addrAddress ai)
   port <- fromIntegral <$> Sock.socketPort sock

@@ -1,0 +1,248 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+module Airdash.Auth.Backend
+  ( -- * Pluggable Backend Driver Interface
+    AuthBackendDriver (..)
+  , BackendRegistry
+  , newBackendRegistry
+  , registerBackend
+  , unregisterBackend
+  , lookupBackend
+  , closeBackendRegistry
+
+    -- * Built-In Backend Drivers
+  , newInMemoryAuthBackend
+  , newFileAuthBackend
+  , RestBackendConfig (..)
+  , newRestAuthBackend
+  ) where
+
+import Control.Concurrent.STM
+import Control.Exception (SomeException, try)
+import Data.Aeson (FromJSON (..), decode, encode, object, withObject, (.!=), (.:), (.:?), (.=))
+import Data.ByteString qualified as BS
+import Data.CaseInsensitive qualified as CI
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
+import Data.Text (Text)
+import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
+import Data.Yaml qualified as Yaml
+import GHC.Generics (Generic)
+import Network.HTTP.Client
+import Network.HTTP.Types.Header (hContentType)
+import Network.HTTP.Types.Status (statusCode)
+import Airdash.Types
+
+-- | Pluggable IO backend driver for local end-server authentication and
+-- dynamic attribute lookups (file, REST, SQL, LDAP, Redis, etc.).
+data AuthBackendDriver = AuthBackendDriver
+  { abdLookupUser :: Text -> IO (Either Text (Maybe UserRecord))
+  , abdVerifyExternal :: ExternalAuthCheck -> IO (Either Text AuthOutcome)
+  , abdQueryAttrs :: Text -> [(Text, Text)] -> IO (Either Text (Map Text Text))
+  , abdClose :: IO ()
+  }
+
+newtype BackendRegistry = BackendRegistry (TVar (Map BackendId AuthBackendDriver))
+
+newBackendRegistry :: IO BackendRegistry
+newBackendRegistry = BackendRegistry <$> newTVarIO Map.empty
+
+registerBackend :: BackendRegistry -> BackendId -> AuthBackendDriver -> IO ()
+registerBackend (BackendRegistry var) bid drv =
+  atomically $ modifyTVar' var (Map.insert bid drv)
+
+unregisterBackend :: BackendRegistry -> BackendId -> IO ()
+unregisterBackend (BackendRegistry var) bid = do
+  mOld <- atomically $ do
+    m <- readTVar var
+    writeTVar var (Map.delete bid m)
+    pure (Map.lookup bid m)
+  maybe (pure ()) abdClose mOld
+
+lookupBackend :: BackendRegistry -> BackendId -> IO (Maybe AuthBackendDriver)
+lookupBackend (BackendRegistry var) bid = Map.lookup bid <$> readTVarIO var
+
+closeBackendRegistry :: BackendRegistry -> IO ()
+closeBackendRegistry (BackendRegistry var) = do
+  drvs <- atomically $ do
+    m <- readTVar var
+    writeTVar var Map.empty
+    pure (Map.elems m)
+  mapM_ abdClose drvs
+
+-- | Simple in-memory backend backed by an immutable or TVar user map.
+newInMemoryAuthBackend :: Map Text UserRecord -> AuthBackendDriver
+newInMemoryAuthBackend users =
+  AuthBackendDriver
+    { abdLookupUser = \u -> pure (Right (Map.lookup u users))
+    , abdVerifyExternal = \_ -> pure (Left "In-memory backend does not implement external verify")
+    , abdQueryAttrs = \u _ ->
+        pure $ Right (maybe Map.empty urReplyAttrs (Map.lookup u users))
+    , abdClose = pure ()
+    }
+
+-- YAML / JSON File User Store Backend
+
+newtype UserFileDoc = UserFileDoc
+  { ufdUsers :: Map Text UserRecord
+  }
+  deriving stock (Eq, Show)
+
+instance FromJSON UserFileDoc where
+  parseJSON = withObject "UserFileDoc" $ \o -> do
+    rawMap <- o .: "users"
+    let normalized = Map.mapWithKey (\k rec -> if T.null (urUsername rec) then rec {urUsername = k} else rec) rawMap
+    pure (UserFileDoc normalized)
+
+-- | Load a YAML or JSON user database file into an in-memory 'AuthBackendDriver'.
+newFileAuthBackend :: FilePath -> IO (Either Text AuthBackendDriver)
+newFileAuthBackend path = do
+  eBytes <- try (BS.readFile path)
+  case eBytes of
+    Left (ex :: SomeException) ->
+      pure (Left ("Failed to read auth file " <> T.pack path <> ": " <> T.pack (show ex)))
+    Right bs ->
+      case Yaml.decodeEither' bs of
+        Left err ->
+          pure (Left ("Invalid auth file " <> T.pack path <> ": " <> T.pack (Yaml.prettyPrintParseException err)))
+        Right (UserFileDoc users) ->
+          pure (Right (newInMemoryAuthBackend users))
+
+-- HTTP/REST JSON Backend
+
+data RestBackendConfig = RestBackendConfig
+  { rbcBaseUrl :: !Text
+  , rbcHeaders :: !(Map Text Text)
+  , rbcTimeoutMs :: !Int
+  }
+  deriving stock (Eq, Show, Generic)
+
+instance FromJSON RestBackendConfig where
+  parseJSON = withObject "RestBackendConfig" $ \o ->
+    RestBackendConfig
+      <$> o .: "base_url"
+      <*> o .:? "headers" .!= Map.empty
+      <*> o .:? "timeout_ms" .!= 2000
+
+data RestVerifyResponse = RestVerifyResponse !Bool !(Map Text Text) !(Maybe Text)
+
+instance FromJSON RestVerifyResponse where
+  parseJSON = withObject "RestVerifyResponse" $ \o ->
+    RestVerifyResponse
+      <$> o .: "accept"
+      <*> o .:? "reply_attrs" .!= Map.empty
+      <*> o .:? "reason"
+
+-- | Create an HTTP/REST JSON 'AuthBackendDriver':
+--
+--   * @LookupUser@: @GET <base_url>/users/<username>@ (404 -> @Nothing@)
+--   * @VerifyExternal@: @POST <base_url>/verify@ returning @{ "accept": bool, "reply_attrs": {...}, "reason": "..." }@
+--   * @QueryAttrs@: @POST <base_url>/attrs@ returning a JSON object of attribute name -> value strings.
+newRestAuthBackend :: RestBackendConfig -> IO AuthBackendDriver
+newRestAuthBackend cfg = do
+  mgr <- newManager defaultManagerSettings
+  let baseUrl = T.dropWhileEnd (== '/') (rbcBaseUrl cfg)
+      extraHdrs = [(CI.mk (TE.encodeUtf8 k), TE.encodeUtf8 v) | (k, v) <- Map.toList (rbcHeaders cfg)]
+      timeoutUs = max 100 (rbcTimeoutMs cfg) * 1000
+
+      doLookup uname = do
+        let url = T.unpack (baseUrl <> "/users/" <> uname)
+        eRes <- try $ do
+          req0 <- parseRequest url
+          let req =
+                req0
+                  { method = "GET"
+                  , requestHeaders = extraHdrs
+                  , responseTimeout = responseTimeoutMicro timeoutUs
+                  }
+          httpLbs req mgr
+        case eRes of
+          Left (ex :: SomeException) -> pure (Left ("REST lookup error: " <> T.pack (show ex)))
+          Right resp ->
+            case statusCode (responseStatus resp) of
+              404 -> pure (Right Nothing)
+              code
+                | code >= 200 && code < 300 ->
+                    case decode (responseBody resp) of
+                      Just urec -> pure (Right (Just urec))
+                      Nothing -> pure (Left "Invalid JSON UserRecord from REST backend")
+                | otherwise ->
+                    pure (Left ("REST lookup HTTP " <> T.pack (show code)))
+
+      doVerify chk = do
+        let url = T.unpack (baseUrl <> "/verify")
+            payload =
+              case chk of
+                CheckPapPassword u pw ->
+                  object ["method" .= ("pap" :: Text), "username" .= u, "password" .= TE.decodeUtf8Lenient pw]
+                CheckChapChallenge u cid respBytes chalBytes ->
+                  object
+                    [ "method" .= ("chap" :: Text)
+                    , "username" .= u
+                    , "chap_id" .= cid
+                    , "response" .= encodeHex respBytes
+                    , "challenge" .= encodeHex chalBytes
+                    ]
+                CheckCustom u kvs ->
+                  object ["method" .= ("custom" :: Text), "username" .= u, "params" .= Map.fromList kvs]
+        eRes <- try $ do
+          req0 <- parseRequest url
+          let req =
+                req0
+                  { method = "POST"
+                  , requestHeaders = (hContentType, "application/json") : extraHdrs
+                  , requestBody = RequestBodyLBS (encode payload)
+                  , responseTimeout = responseTimeoutMicro timeoutUs
+                  }
+          httpLbs req mgr
+        case eRes of
+          Left (ex :: SomeException) -> pure (Left ("REST verify error: " <> T.pack (show ex)))
+          Right resp ->
+            let code = statusCode (responseStatus resp)
+             in if code >= 200 && code < 300
+                  then case decode (responseBody resp) of
+                    Just (RestVerifyResponse True attrs _) -> pure (Right (AuthAccepted attrs))
+                    Just (RestVerifyResponse False _ reason) -> pure (Right (AuthRejected reason))
+                    Nothing -> pure (Left "Invalid JSON verify response from REST backend")
+                  else pure (Left ("REST verify HTTP " <> T.pack (show code)))
+
+      doQueryAttrs key params = do
+        let url = T.unpack (baseUrl <> "/attrs")
+            payload = object ["key" .= key, "params" .= Map.fromList params]
+        eRes <- try $ do
+          req0 <- parseRequest url
+          let req =
+                req0
+                  { method = "POST"
+                  , requestHeaders = (hContentType, "application/json") : extraHdrs
+                  , requestBody = RequestBodyLBS (encode payload)
+                  , responseTimeout = responseTimeoutMicro timeoutUs
+                  }
+          httpLbs req mgr
+        case eRes of
+          Left (ex :: SomeException) -> pure (Left ("REST attrs error: " <> T.pack (show ex)))
+          Right resp ->
+            let code = statusCode (responseStatus resp)
+             in if code >= 200 && code < 300
+                  then case decode (responseBody resp) of
+                    Just attrMap -> pure (Right attrMap)
+                    Nothing -> pure (Left "Invalid JSON attribute map from REST backend")
+                  else pure (Left ("REST attrs HTTP " <> T.pack (show code)))
+
+  pure
+    AuthBackendDriver
+      { abdLookupUser = doLookup
+      , abdVerifyExternal = doVerify
+      , abdQueryAttrs = doQueryAttrs
+      , abdClose = pure ()
+      }
+
+encodeHex :: BS.ByteString -> Text
+encodeHex bs = T.pack (concatMap byteHex (BS.unpack bs))
+  where
+    hexChars = "0123456789abcdef"
+    byteHex b =
+      let hi = fromIntegral (b `div` 16)
+          lo = fromIntegral (b `mod` 16)
+       in [hexChars !! hi, hexChars !! lo]

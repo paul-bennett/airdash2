@@ -3,6 +3,7 @@
 module Airdash.Config
   ( AirdashConfig (..)
   , ListenerConfig (..)
+  , BackendConfig (..)
   , RouteConfig (..)
   , RouteMatchConfig (..)
   , AttrMutation (..)
@@ -19,6 +20,7 @@ module Airdash.Config
   , parseConfigYaml
   , validateConfig
   , loadConfiguredDictionaries
+  , loadConfiguredBackends
   , compileConfigPolicy
 
     -- * Atomic TVar Hot-Reload Store & Client Matching
@@ -46,10 +48,35 @@ import Data.Yaml qualified as Yaml
 import GHC.Generics (Generic)
 import Network.ProtoDict
 import Network.Radius'.Types (IPv4 (..), PacketCode (..), parseIPv4)
+import Airdash.Auth.Backend
 import Airdash.Pipeline
 import Airdash.Policy (Policy)
 import Airdash.Telemetry.Types (TelemetryConfig, defaultTelemetryConfig)
 import Airdash.Types
+
+data BackendConfig
+  = BackendFile !BackendId !FilePath
+  | BackendRest !BackendId !RestBackendConfig
+  deriving stock (Eq, Show, Generic)
+
+backendConfigId :: BackendConfig -> BackendId
+backendConfigId (BackendFile bid _) = bid
+backendConfigId (BackendRest bid _) = bid
+
+instance FromJSON BackendConfig where
+  parseJSON = withObject "BackendConfig" $ \o -> do
+    bid <- o .: "id"
+    kind <- o .: "type"
+    case T.toLower kind of
+      "file" -> BackendFile bid <$> o .: "path"
+      "rest" ->
+        BackendRest bid
+          <$> ( RestBackendConfig
+                  <$> o .: "base_url"
+                  <*> o .:? "headers" .!= Map.empty
+                  <*> o .:? "timeout_ms" .!= 2000
+              )
+      other -> fail ("Unknown backend type: " <> T.unpack other)
 
 data AirdashConfig = AirdashConfig
   { cfgDictionaries :: ![FilePath]
@@ -57,6 +84,8 @@ data AirdashConfig = AirdashConfig
   , cfgListeners :: ![ListenerConfig]
   , cfgClients :: ![ClientDef]
   , cfgUpstreams :: ![UpstreamDef]
+  , cfgBackends :: ![BackendConfig]
+  -- ^ Optional local auth/directory backends (file, REST).
   , cfgRoutes :: ![RouteConfig]
   , cfgDedup :: !DedupConfig
   , cfgStatePin :: !StatePinConfig
@@ -76,6 +105,7 @@ instance FromJSON AirdashConfig where
       <$> o .:? "listeners" .!= []
       <*> o .:? "clients" .!= []
       <*> pure ups
+      <*> o .:? "backends" .!= []
       <*> o .:? "routes" .!= []
       <*> o .:? "dedup" .!= defaultDedupConfig
       <*> o .:? "state_pinning" .!= defaultStatePinConfig
@@ -217,6 +247,7 @@ data RouteActionConfig
   = ActionAccept ![AttrMutation]
   | ActionReject ![AttrMutation]
   | ActionDrop !Text
+  | ActionAuthenticate !BackendId !AuthMode ![AttrMutation]
   | ActionForward !ForwardActionConfig
   deriving stock (Eq, Show, Generic)
 
@@ -227,6 +258,11 @@ instance FromJSON RouteActionConfig where
       "accept" -> ActionAccept <$> o .:? "reply_attrs" .!= []
       "reject" -> ActionReject <$> o .:? "reply_attrs" .!= []
       "drop" -> ActionDrop <$> o .:? "reason" .!= "dropped by policy"
+      "authenticate" ->
+        ActionAuthenticate
+          <$> o .: "backend"
+          <*> o .:? "mode" .!= AuthModeLookup
+          <*> o .:? "reply_attrs" .!= []
       "forward" ->
         ActionForward
           <$> ( ForwardActionConfig
@@ -315,7 +351,8 @@ loadConfigFile path = do
 validateConfig :: AirdashConfig -> Either Text ()
 validateConfig cfg = do
   let knownTargets = map udId (cfgUpstreams cfg)
-  mapM_ (validateRoute knownTargets) (cfgRoutes cfg)
+      knownBackends = map backendConfigId (cfgBackends cfg)
+  mapM_ (validateRoute knownTargets knownBackends) (cfgRoutes cfg)
   if dcShards (cfgDedup cfg) < 1
     then Left "dedup.shards must be >= 1"
     else
@@ -323,7 +360,7 @@ validateConfig cfg = do
         then Left "state_pinning.shards must be >= 1"
         else Right ()
   where
-    validateRoute knownTargets route =
+    validateRoute knownTargets knownBackends route =
       case rcAction route of
         ActionForward fac ->
           if null (facTargets fac)
@@ -333,7 +370,28 @@ validateConfig cfg = do
                 [] -> Right ()
                 (missing : _) ->
                   Left ("Route " <> rcName route <> " references unknown upstream: " <> unTargetId missing)
+        ActionAuthenticate bid _ _ ->
+          if bid `elem` knownBackends
+            then Right ()
+            else Left ("Route " <> rcName route <> " references unknown backend: " <> unBackendId bid)
         _ -> Right ()
+
+-- | Load and register all YAML-configured auth/directory backends into a 'BackendRegistry'.
+loadConfiguredBackends :: BackendRegistry -> [BackendConfig] -> IO (Either Text ())
+loadConfiguredBackends reg = go
+  where
+    go [] = pure (Right ())
+    go (bc : rest) =
+      case bc of
+        BackendFile bid path -> do
+          eDrv <- newFileAuthBackend path
+          case eDrv of
+            Left err -> pure (Left err)
+            Right drv -> registerBackend reg bid drv >> go rest
+        BackendRest bid restCfg -> do
+          drv <- newRestAuthBackend restCfg
+          registerBackend reg bid drv
+          go rest
 
 -- | Load the bundled RADIUS dictionary and merge any extra dictionaries configured in YAML.
 loadConfiguredDictionaries :: AirdashConfig -> IO (Either Text Dictionary)
@@ -410,6 +468,7 @@ toRouteAction :: RouteActionConfig -> RouteAction
 toRouteAction (ActionAccept muts) = RouteAccept (map toTransform muts)
 toRouteAction (ActionReject muts) = RouteReject (map toTransform muts)
 toRouteAction (ActionDrop reason) = RouteDrop reason
+toRouteAction (ActionAuthenticate bid mode muts) = RouteAuthenticate bid mode (map toTransform muts)
 toRouteAction (ActionForward fac) =
   let targets = facTargets fac
       mergePol =

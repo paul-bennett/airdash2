@@ -3,6 +3,7 @@
 module Airdash.Types
   ( TargetId (..)
   , ClientId (..)
+  , BackendId (..)
   , PeerAddr (..)
   , TransportKind (..)
   , ListenerRole (..)
@@ -12,6 +13,10 @@ module Airdash.Types
   , ClientDef (..)
   , UpstreamDef (..)
   , upstreamSecret
+  , UserRecord (..)
+  , ExternalAuthCheck (..)
+  , AuthOutcome (..)
+  , AuthMode (..)
   , IncomingRequest (..)
   , RequestContext (..)
   , UpstreamOutcome (..)
@@ -26,12 +31,16 @@ module Airdash.Types
   , isPositiveResponse
   ) where
 
-import Data.Aeson (FromJSON (..), ToJSON (..), withObject, withText, (.!=), (.:), (.:?))
+import Data.Aeson (FromJSON (..), ToJSON (..), object, withObject, withText, (.!=), (.:), (.:?), (.=))
+import Data.ByteString (ByteString)
+import Data.Hashable (Hashable)
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
+import Data.Word (Word8)
 import GHC.Generics (Generic)
-import Data.Hashable (Hashable)
 import Network.Radius'.Types
 
 newtype TargetId = TargetId {unTargetId :: Text}
@@ -39,6 +48,10 @@ newtype TargetId = TargetId {unTargetId :: Text}
   deriving newtype (Hashable, FromJSON, ToJSON)
 
 newtype ClientId = ClientId {unClientId :: Text}
+  deriving stock (Eq, Ord, Show, Generic)
+  deriving newtype (Hashable, FromJSON, ToJSON)
+
+newtype BackendId = BackendId {unBackendId :: Text}
   deriving stock (Eq, Ord, Show, Generic)
   deriving newtype (Hashable, FromJSON, ToJSON)
 
@@ -302,3 +315,74 @@ isPositiveResponse AccountingResponse = True
 isPositiveResponse DisconnectAck = True
 isPositiveResponse CoAAck = True
 isPositiveResponse _ = False
+
+-- | User record returned by a directory/auth backend (file, SQL, REST, LDAP).
+data UserRecord = UserRecord
+  { urUsername :: !Text
+  , urPassword :: !(Maybe Text)
+  -- ^ Optional cleartext secret (needed for CHAP or plain PAP).
+  , urPasswordHash :: !(Maybe Text)
+  -- ^ Optional hash spec (@plain:...@, @sha256:...@, @salted-sha256:<salt>:<hex>@).
+  , urEnabled :: !Bool
+  , urGroups :: ![Text]
+  , urReplyAttrs :: !(Map Text Text)
+  -- ^ Authorization reply attributes (resolved via 'Dictionary').
+  }
+  deriving stock (Eq, Show, Generic)
+
+instance FromJSON UserRecord where
+  parseJSON = withObject "UserRecord" $ \o ->
+    UserRecord
+      <$> o .:? "username" .!= ""
+      <*> o .:? "password"
+      <*> o .:? "password_hash"
+      <*> o .:? "enabled" .!= True
+      <*> o .:? "groups" .!= []
+      <*> o .:? "reply_attrs" .!= Map.empty
+
+instance ToJSON UserRecord where
+  toJSON u =
+    object
+      [ "username" .= urUsername u
+      , "password" .= urPassword u
+      , "password_hash" .= urPasswordHash u
+      , "enabled" .= urEnabled u
+      , "groups" .= urGroups u
+      , "reply_attrs" .= urReplyAttrs u
+      ]
+
+-- | Credential verification check delegated to an external verifier (e.g. LDAP bind or REST webhook).
+data ExternalAuthCheck
+  = CheckPapPassword !Text !ByteString
+  | CheckChapChallenge !Text !Word8 !ByteString !ByteString
+  -- ^ username, chapId, chapResponse (16 bytes), chapChallenge (16 bytes)
+  | CheckCustom !Text ![(Text, Text)]
+  deriving stock (Eq, Show, Generic)
+
+-- | Result of an external verification call.
+data AuthOutcome
+  = AuthAccepted !(Map Text Text)
+  -- ^ Accepted with optional reply attributes to include in Access-Accept.
+  | AuthRejected !(Maybe Text)
+  -- ^ Rejected with optional Reply-Message reason.
+  deriving stock (Eq, Show, Generic)
+
+-- | How a local authentication route verifies credentials against a backend.
+data AuthMode
+  = AuthModeLookup
+  -- ^ Fetch 'UserRecord' via @LookupUser@ and verify PAP/CHAP purely in Haskell.
+  | AuthModeExternalVerify
+  -- ^ Delegate verification via @VerifyExternal@ (e.g., LDAP simple bind or REST /verify).
+  deriving stock (Eq, Ord, Show, Generic)
+
+instance FromJSON AuthMode where
+  parseJSON = withText "AuthMode" $ \t ->
+    case T.toLower t of
+      "lookup" -> pure AuthModeLookup
+      "external_verify" -> pure AuthModeExternalVerify
+      "external" -> pure AuthModeExternalVerify
+      other -> fail ("Unknown auth mode: " <> T.unpack other)
+
+instance ToJSON AuthMode where
+  toJSON AuthModeLookup = toJSON ("lookup" :: Text)
+  toJSON AuthModeExternalVerify = toJSON ("external_verify" :: Text)

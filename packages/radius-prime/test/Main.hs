@@ -176,6 +176,28 @@ dictAndCryptoTests =
         formatAttrValue GB.radiusDictionary "Service-Type" (ValWord32 2) @?= "Framed-User"
         parseAttrValueText GB.radiusDictionary "Service-Type" "Framed-User" @?= Just (ValWord32 2)
         parseAttrValueText GB.radiusDictionary "NAS-IP-Address" "10.1.2.3" @?= Just (ValIPv4 (ipv4FromOctets 10 1 2 3))
+    , testCase "Pure PAP, CHAP (RFC 2865 §5.3), and salted SHA-256 password verification" $ do
+        let secret = "auth-sec" :: SharedSecret
+            reqAuth = Authenticator (BS.pack [1 .. 16])
+        -- PAP
+        papPkt <- either (assertFailure . show) pure (setEncryptedAttr GB.radiusDictionary (StandardAttr 2) secret reqAuth (BS.pack [0x80, 0x01]) Nothing "my-pap-pw" (Packet AccessRequest 1 reqAuth []))
+        verifyPap GB.radiusDictionary secret papPkt "my-pap-pw" @?= Right True
+        verifyPap GB.radiusDictionary secret papPkt "wrong-pw" @?= Right False
+        extractPapPassword GB.radiusDictionary secret papPkt @?= Right (Just "my-pap-pw")
+        -- CHAP with explicit CHAP-Challenge (Attr 60)
+        let chal = BS.pack [101 .. 116]
+            chapId = 7
+            chapResp = BS.cons chapId (computeChapResponse chapId "my-chap-pw" chal)
+            chapPkt = Packet AccessRequest 2 reqAuth [RawAvp 3 chapResp, RawAvp 60 chal]
+        assertBool "Valid CHAP verifies" (verifyChap GB.radiusDictionary chapPkt "my-chap-pw")
+        assertBool "Wrong CHAP secret fails" (not (verifyChap GB.radiusDictionary chapPkt "bad-pw"))
+        -- Password hash specs
+        let h1 = "sha256:" <> sha256Hex "hunter2"
+            h2 = "salted-sha256:salty:" <> sha256Hex "saltyhunter2"
+        assertBool "plain hash verifies" (verifyPasswordHash "plain:hunter2" "hunter2")
+        assertBool "sha256 hash verifies" (verifyPasswordHash h1 "hunter2")
+        assertBool "salted-sha256 hash verifies" (verifyPasswordHash h2 "hunter2")
+        assertBool "salted-sha256 rejects wrong pw" (not (verifyPasswordHash h2 "wrong"))
     ]
 
 extendedAndTlvTests :: TestTree

@@ -25,6 +25,7 @@ library
         Network.Radius'.NAI
         Network.Radius'.Attribute
         Network.Radius'.Crypto
+        Network.Radius'.Auth
         Network.Radius'.TH
     build-depends:
         base >= 4.17 && < 5,

@@ -56,6 +56,7 @@ main = do
               putStrLn ("  Listeners:   " <> show (length (cfgListeners cfg)))
               putStrLn ("  Clients:     " <> show (length (cfgClients cfg)))
               putStrLn ("  Upstreams:   " <> show (length (cfgUpstreams cfg)))
+              putStrLn ("  Backends:    " <> show (length (cfgBackends cfg)))
               putStrLn ("  Routes:      " <> show (length (cfgRoutes cfg)))
               putStrLn ("  Attributes:  " <> show (length (allAttributes dict)))
               putStrLn ("  Encrypted:   " <> show (Map.size (dictEncryptedMap dict)))

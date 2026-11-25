@@ -5,9 +5,11 @@ module Network.Radius'
   , module Network.Radius'.NAI
   , module Network.Radius'.Attribute
   , module Network.Radius'.Crypto
+  , module Network.Radius'.Auth
   ) where
 
 import Network.Radius'.Attribute
+import Network.Radius'.Auth
 import Network.Radius'.Crypto
 import Network.Radius'.Extended
 import Network.Radius'.NAI

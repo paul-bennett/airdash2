@@ -1,16 +1,18 @@
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
 
 module Airdash.Mux
   ( -- * Pure Streaming Reducers
     stepResponsePolicy
   , mergeReplyAttrs
 
-    -- * Concurrent Multiplexing Runtime & Policy Interpreter
+    -- * Concurrent Multiplexing Runtime & Policy Interpreters
   , MuxRuntime (..)
   , newMuxRuntime
   , executeMux
   , runPolicyIO
+  , runPolicyIOWith
   , realizeDecision
   ) where
 
@@ -33,6 +35,7 @@ import Network.Radius'.Attribute (getAttrByName, setAttrByName)
 import Network.Radius'.Crypto
 import Network.Radius'.NAI (formatNai, parseNai, stripDecoration)
 import Network.Radius'.Types
+import Airdash.Auth.Backend (AuthBackendDriver (..), BackendRegistry, lookupBackend)
 import Airdash.Mux.ChallengePin (ChallengePinCache, insertChallengePinCache, lookupChallengePinCache)
 import Airdash.Policy
 import Airdash.StatusServer (HealthTracker, getTargetHealth)
@@ -156,17 +159,33 @@ newMuxRuntime poolMgr health pinCache tel = do
       , mrActiveDrainers = drainers
       }
 
--- | Interpret a pure 'RadiusM' policy action against live Airdash2 runtime services.
+-- | Interpret a standard 'Policy' action (@RadiusM NoExt a@) against live Airdash2 services.
 runPolicyIO ::
   Dictionary ->
   Map TargetId UpstreamDef ->
   MuxRuntime ->
+  BackendRegistry ->
   RequestContext ->
   SpanContext ->
   TVar [(Text, Text)] ->
-  RadiusM a ->
+  RadiusM NoExt a ->
   IO a
-runPolicyIO dict upMap mr ctx spanCtx attrsVar = go
+runPolicyIO = runPolicyIOWith absurdExt
+
+-- | Interpret an extensible 'RadiusM ext a' action against live Airdash2 services,
+-- wrapping every backend lookup in an OpenTelemetry 'SpanKindClient' span.
+runPolicyIOWith ::
+  (forall x. ext x -> IO x) ->
+  Dictionary ->
+  Map TargetId UpstreamDef ->
+  MuxRuntime ->
+  BackendRegistry ->
+  RequestContext ->
+  SpanContext ->
+  TVar [(Text, Text)] ->
+  RadiusM ext a ->
+  IO a
+runPolicyIOWith runExt dict upMap mr backendReg ctx spanCtx attrsVar = go
   where
     go (Pure a) = pure a
     go (Bind instr k) =
@@ -180,6 +199,42 @@ runPolicyIO dict upMap mr ctx spanCtx attrsVar = go
         IncCounter name delta attrs -> recordCounter (mrTelemetry mr) name (fromIntegral delta) attrs >> go (k ())
         AddSpanAttr attrK attrV -> atomically (modifyTVar' attrsVar ((attrK, attrV) :)) >> go (k ())
         MultiplexTargets plan -> executeMux mr dict upMap ctx (Just spanCtx) plan >>= go . k
+        LookupUser bid uname -> do
+          res <- runBackendOp bid "lookup_user" (\drv -> abdLookupUser drv uname)
+          go (k res)
+        VerifyExternal bid chk -> do
+          res <- runBackendOp bid "verify_external" (\drv -> abdVerifyExternal drv chk)
+          go (k res)
+        QueryAttrs bid key params -> do
+          res <- runBackendOp bid "query_attrs" (\drv -> abdQueryAttrs drv key params)
+          go (k res)
+        LiftExt extAction ->
+          runExt extAction >>= go . k
+
+    runBackendOp :: BackendId -> Text -> (AuthBackendDriver -> IO (Either Text r)) -> IO (Either Text r)
+    runBackendOp bid opName call =
+      withSpan
+        (mrTelemetry mr)
+        (Just spanCtx)
+        ("radius.backend." <> unBackendId bid <> "." <> opName)
+        SpanKindClient
+        [("airdash.backend", unBackendId bid), ("airdash.backend.op", opName)]
+        $ \_ _ -> do
+          mDrv <- lookupBackend backendReg bid
+          case mDrv of
+            Nothing -> do
+              recordCounter (mrTelemetry mr) "airdash.backend.errors" 1 [("backend", unBackendId bid), ("reason", "not_found")]
+              pure (Left ("Auth backend not registered: " <> unBackendId bid))
+            Just drv -> do
+              t0 <- getMonotonicTimeNSec
+              res <- call drv
+              t1 <- getMonotonicTimeNSec
+              let latMs = fromIntegral (t1 - t0) / 1_000_000.0
+              recordHistogram (mrTelemetry mr) "airdash.backend.latency_ms" latMs [("backend", unBackendId bid), ("op", opName)]
+              case res of
+                Left _ -> recordCounter (mrTelemetry mr) "airdash.backend.errors" 1 [("backend", unBackendId bid), ("op", opName)]
+                Right _ -> pure ()
+              pure res
 
 -- | Turn a 'PacketDecision' into an optional finalized response 'Packet' for the NAS.
 realizeDecision ::
