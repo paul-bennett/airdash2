@@ -1293,6 +1293,18 @@ liveIntegrationTests dict =
                   Right (Just (ValWord32 d)) -> d >= 1
                   _ -> False
             other -> assertFailure ("Expected 2 accounting arrivals, got " <> show (length other))
+    , testCase "Security Issue 1: REST backend percent-encodes User-Name (blocks path traversal) and caps oversized responses" $ do
+        seenPaths <- newTVarIO ([] :: [ByteString])
+        bracket (startSecurityMockRestServer seenPaths) (\(_, s, a) -> cancel a >> Sock.close s) $ \(port, _, _) -> do
+          drv <- newRestAuthBackend (RestBackendConfig ("http://127.0.0.1:" <> T.pack (show port)) Map.empty 2000)
+          -- Path traversal attempt MUST NOT reach /admin
+          resTrav <- abdLookupUser drv "../admin?role=super"
+          paths <- readTVarIO seenPaths
+          assertBool ("Expected percent-encoded path under /users/, got: " <> show paths) (all ("/users/" `BS.isPrefixOf`) paths)
+          assertBool ("Path traversal must NOT return admin record, got: " <> show resTrav) (resTrav == Right Nothing)
+          -- Oversized 150 KiB response MUST be rejected instead of buffered into memory
+          resHuge <- abdLookupUser drv "huge-body"
+          assertBool ("Expected oversized REST body to return Left, got: " <> show resHuge) (either (const True) (const False) resHuge)
     ]
 
 waitUntil :: Int -> IO Bool -> IO ()
@@ -1683,3 +1695,50 @@ startFlakyAcctUpstream dict secret dropFirstN seenVar = do
               `catch` (\(_ :: SomeException) -> pure ())
         Left _ -> pure ()
       loop sock
+
+startSecurityMockRestServer :: TVar [ByteString] -> IO (Int, Socket, Async ())
+startSecurityMockRestServer seenPaths = do
+  let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Stream}
+  ai <- resolveAddrOne hints "127.0.0.1" "0"
+  sock <- Sock.openSocket ai
+  Sock.setSocketOption sock Sock.ReuseAddr 1
+  Sock.bind sock (addrAddress ai)
+  Sock.listen sock 64
+  port <- fromIntegral <$> Sock.socketPort sock
+  worker <- async (acceptLoop sock)
+  pure (port, sock, worker)
+  where
+    acceptLoop sock = do
+      (cSock, _) <- Sock.accept sock
+      _ <- async (handleHttp cSock `catch` (\(_ :: SomeException) -> pure ()) >> Sock.close cSock)
+      acceptLoop sock
+
+    handleHttp cSock = do
+      raw <- SB.recv cSock 4096
+      let reqLine = BS.takeWhile (/= 13) raw
+          path = case BS8.words reqLine of
+            (_ : p : _) -> p
+            _ -> "/"
+      atomically (modifyTVar' seenPaths (<> [path]))
+      let sendResp status body =
+            SB.sendAll
+              cSock
+              ( "HTTP/1.1 "
+                  <> status
+                  <> "\r\nContent-Type: application/json\r\nContent-Length: "
+                  <> BS8.pack (show (BS.length body))
+                  <> "\r\nConnection: close\r\n\r\n"
+                  <> body
+              )
+      if "/admin" `BS.isPrefixOf` path || "../admin" `BS.isInfixOf` path
+        then
+          sendResp
+            "200 OK"
+            (BL.toStrict (Aeson.encode (UserRecord "admin" (Just "leaked") Nothing True [] Map.empty)))
+        else
+          if path == "/users/huge-body"
+            then do
+              let hugeMsg = T.replicate 150000 "A"
+                  hugeBody = BL.toStrict (Aeson.encode (UserRecord "huge-body" (Just "pw") Nothing True [] (Map.singleton "Reply-Message" hugeMsg)))
+              sendResp "200 OK" hugeBody
+            else sendResp "404 Not Found" "{}"
