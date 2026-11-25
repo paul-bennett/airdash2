@@ -174,7 +174,26 @@ upstreams:
       revival_count: 2
 ```
 
-### 3.5 `routes`
+### 3.5 `backends` (End-Server Authentication & Directory Lookups)
+Airdash2 can act as an end authentication server (`Access-Accept` / `Access-Reject`) as well as a proxy. Define local or external backends under `backends:`:
+
+```yaml
+backends:
+  # Local YAML/JSON user file (supports PAP plain/sha256/salted-sha256 and CHAP)
+  - id: staff-file
+    type: file
+    path: /etc/airdash2/users.yaml
+
+  # External HTTP/REST JSON auth & attribute service
+  - id: corp-rest
+    type: rest
+    base_url: http://127.0.0.1:8080
+    timeout_ms: 2000
+    headers:
+      Authorization: "Bearer my-token"
+```
+
+### 3.6 `routes`
 Routes are evaluated in order; the first matching route executes its `transforms` and `action`.
 
 #### Match Criteria (`match`)
@@ -196,6 +215,7 @@ Applied to the outgoing request before dispatching:
 #### Actions (`action`)
 - **`type: accept`** / **`type: reject`**: Terminate locally with optional `reply_attrs`.
 - **`type: drop`**: Silently discard the packet with an optional `reason` for telemetry logs.
+- **`type: authenticate`**: Authenticate locally against a configured `backend` (`mode: lookup` fetches a `UserRecord` and verifies PAP/CHAP purely in Haskell; `mode: external_verify` delegates verification to the backend, e.g., REST `POST /verify`). Supports optional extra `reply_attrs` appended on `Access-Accept`. See the [Developer's Guide](developers-guide.md) for custom SQL/LDAP drivers and programmatic hybrid policies.
 - **`type: mux`** (or `type: forward`): Concurrently multiplex the request across `targets`:
 
 ```yaml
@@ -236,7 +256,7 @@ routes:
 - `cancel_remaining`: Immediately cancel remaining in-flight upstream legs once `response_policy` decides.
 - `{ mode: drain_in_background, max_concurrent: 64 }`: Reply to the NAS immediately while allowing up to `max_concurrent` shadow legs to finish in the background and emit latency histograms/spans.
 
-### 3.6 `dedup`, `state_pinning`, and `telemetry`
+### 3.7 `dedup`, `state_pinning`, and `telemetry`
 
 ```yaml
 dedup:

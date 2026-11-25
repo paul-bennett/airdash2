@@ -132,15 +132,18 @@ Proxying a packet from a client with `(clientSecret, clientReqAuth)` to an upstr
 
 ## 4. Package 3: `airdash2` (`Airdash.*`)
 
-### Pure Operational Policy Monad (`Airdash.Policy` & `Airdash.Pipeline`)
-Packet routing is unified behind a single pure type:
+### Pure Operational Policy Monad, End-Server Auth & Open Effects (`Airdash.Policy`, `Airdash.Pipeline`, `Airdash.Auth.Backend`)
+Packet routing and local end-server authentication are unified behind an extensible pure operational monad parameterized by an open custom effect GADT `ext`:
 ```haskell
-type Policy = Packet -> RadiusM PacketDecision
+type PolicyExt ext = Packet -> RadiusM ext PacketDecision
+type Policy        = PolicyExt NoExt
 ```
-`RadiusM` is a GADT-backed operational monad with zero `IO` (`GetDictionary`, `GetRequestContext`, `GetTimestamp`, `LookupChallengePin`, `SaveChallengePin`, `LogEvent`, `IncCounter`, `AddSpanAttr`, `MultiplexTargets`).
-- **Pure testing**: `runPolicyPure :: PureEnv -> Policy -> Packet -> (PacketDecision, PureTrace)` interprets any policy (including multi-step conditional policies that inspect upstream replies via `forwardTo` / `multiplexTo`) deterministically without sockets or threads.
-- **Declarative YAML & Combinators**: `Airdash.Config.compileConfigPolicy` compiles YAML `routes` into `Airdash.Pipeline.Route` values (`Predicate`, `AttrTransform`, `RouteAction`) and then into `Policy` via `compileRoutes`. Both YAML-configured servers (`runServerFromConfig`) and custom Haskell servers (`runServerWithPolicy`) execute through the exact same `runPolicyIO` engine.
-- **Atomic Hot-Reload**: `ConfigStore` wraps `RuntimeConfig` (dictionary, compiled `Policy`, upstream map, generation counter) in a `TVar`. `SIGHUP` or `reloadServer` validates and compiles the new configuration off-line, swaps the `TVar` atomically in STM, and synchronizes upstream transport pools (`syncUpstreamPools`) without dropping in-flight packets.
+`RadiusInstr ext a` carries zero `IO` (`GetDictionary`, `GetRequestContext`, `GetTimestamp`, `LookupChallengePin`, `SaveChallengePin`, `LogEvent`, `IncCounter`, `AddSpanAttr`, `MultiplexTargets`, plus built-in directory/auth lookups `LookupUser`, `VerifyExternal`, `QueryAttrs`, and the open extension escape hatch `LiftExt :: ext a -> RadiusInstr ext a`).
+- **End-Server Authentication + Pluggable Backends**: A policy can return `DecisionAccept`, `DecisionReject`, or `DecisionRespond` (e.g., `Access-Challenge`) instead of proxying, or combine local database interrogation with conditional upstream proxying. Pure credential verification lives in `Network.Radius'.Auth` (PAP, RFC 2865 §5.3 CHAP, constant-time `plain:` / `sha256:` / `salted-sha256:` hash verification), while `Airdash.Auth.Backend` isolates `IO` behind `AuthBackendDriver` and a `TVar`-backed `BackendRegistry` (built-in in-memory, YAML/JSON file, and HTTP/REST JSON drivers; extensible for SQL, LDAP, or Redis). Every backend call executed in `runPolicyIOWith` is automatically wrapped in an OpenTelemetry `SpanKindClient` span (`radius.backend.*`) with latency histograms and error counters.
+- **Open Domain Effects (`PolicyExt ext`)**: Applications needing strongly typed domain queries beyond `AuthBackendDriver` define a custom GADT `ext`, lift instructions with `liftExt`, test purely with `runPolicyPureWith`, and run in production with `runServerWithPolicyExt`.
+- **Pure testing**: `runPolicyPure` and `runPolicyPureWith` interpret any policy (including multi-step conditional policies, `authenticateLocally`, and custom `ext` effects) deterministically without sockets, databases, or threads, capturing `ptBackendLookups`, `ptExternalChecks`, `ptMuxPlans`, logs, counters, and span attributes in `PureTrace`.
+- **Declarative YAML & Combinators**: `Airdash.Config.compileConfigPolicy` compiles YAML `routes` (including `type: authenticate` backed by `backends:`) into `Airdash.Pipeline.Route` values (`Predicate`, `AttrTransform`, `RouteAction`) and then into `PolicyExt ext` via `compileRoutes`.
+- **Atomic Hot-Reload**: `ConfigStore` wraps `RuntimeConfig` (dictionary, compiled `Policy`, upstream map, generation counter) in a `TVar`. `SIGHUP` or `reloadServer` validates and compiles the new configuration off-line, reloads configured `file`/`rest` backends into `BackendRegistry`, swaps the `TVar` atomically in STM, and synchronizes upstream transport pools (`syncUpstreamPools`) without dropping in-flight packets.
 
 ### Unified Stream Core & Multi-Transport Pools (`Airdash.Transport.*`)
 
@@ -230,9 +233,9 @@ Key invariants enforced in `executeMux`:
 
 | Package | Test Suite Coverage | Verified Result |
 |---|---|---|
-| `protocol-dictionary` | Bundled 18-file RFC/Microsoft load, TH `Lift`, `$INCLUDE` cycle & optional `$INCLUDE-`, custom `format=2,1`, fixed lengths `[N]`, EVS/TLV nesting, `mergeDictionaries`, Hedgehog round-trip & encrypted-OID invariants | **9/9 PASS** (`71%` expr / `88%` local decls HPC) |
-| `radius-prime` | RFC 2865 §7.1 vectors, RFC 2866/5176 authenticators, RFC 3579 EAP `concat` + MA, RFC 5997 MA, RFC 2868/2548 `encrypt=2`, cross-secret `rekeyRequestPure`/`rekeyResponsePure`, RFC 6929 fragmentation/EVS/nested TLV, RFC 7542 NAI, RFC 8044 codecs, bundled + custom vendor TH codegen, Hedgehog round-trips | **18/18 PASS** (`54%` expr / `72%` local decls HPC) |
-| `airdash2` | Pure `RadiusM`/`runPolicyPure`, all 7 `ResponsePolicy` modes, YAML config compilation & atomic `TVar` hot-reload, sharded Dedup & ChallengePin, Hedgehog properties, live UDP + TCP + RadSec mixed fan-out, CoA fan-out, Proxy-State, live `Access-Challenge` pinning, 300-concurrent >256-ID pool auto-scaling, RFC 5997 health death/revival, Telemetry non-blocking drop queue & live mock OTLP `/v1/traces`+`/v1/metrics`+`/v1/logs` collector | **13/13 PASS** (`69%` expr / `88%` local decls HPC) |
+| `protocol-dictionary` | Bundled 18-file RFC/Microsoft load, TH `Lift`, `$INCLUDE` cycle & optional `$INCLUDE-`, custom `format=2,1`, fixed lengths `[N]`, EVS/TLV nesting, `mergeDictionaries`, Hedgehog round-trip & encrypted-OID invariants | **9/9 PASS** |
+| `radius-prime` | RFC 2865 §7.1 vectors, RFC 2866/5176 authenticators, RFC 3579 EAP `concat` + MA, RFC 5997 MA, RFC 2868/2548 `encrypt=2`, pure PAP/CHAP/salted-SHA256 verification (`Network.Radius'.Auth`), cross-secret `rekeyRequestPure`/`rekeyResponsePure`, RFC 6929 fragmentation/EVS/nested TLV, RFC 7542 NAI, RFC 8044 codecs, bundled + custom vendor TH codegen, Hedgehog round-trips | **19/19 PASS** |
+| `airdash2` | Pure `RadiusM`/`runPolicyPure`/`runPolicyPureWith`, `authenticateLocally` + custom GADT `PolicyExt`, all 7 `ResponsePolicy` modes, YAML config compilation & atomic `TVar` hot-reload, sharded Dedup & ChallengePin, Hedgehog properties, live UDP + TCP + RadSec mixed fan-out, CoA fan-out, Proxy-State, live `Access-Challenge` pinning, live File & REST end-server auth + `runServerWithPolicyExt`, 300-concurrent >256-ID pool auto-scaling, RFC 5997 health death/revival, Telemetry non-blocking drop queue & live mock OTLP `/v1/traces`+`/v1/metrics`+`/v1/logs` collector | **15/15 PASS** |
 
 ---
 
