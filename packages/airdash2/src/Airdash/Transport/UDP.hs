@@ -17,6 +17,7 @@ module Airdash.Transport.UDP
 import Control.Concurrent.Async (Async, async, cancel)
 import Control.Concurrent.STM
 import Control.Exception (SomeException, bracket, catch, try)
+import Data.Bits (shiftR, (.&.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.IntMap.Strict (IntMap)
@@ -29,6 +30,7 @@ import Network.Radius'.Wire (decodePacket, encodePacket)
 import Network.Socket (AddrInfo (..), SockAddr (..), Socket, SocketType (..))
 import Network.Socket qualified as Sock
 import Network.Socket.ByteString qualified as SB
+import Numeric (showHex)
 import System.Timeout (timeout)
 import Airdash.Retransmit
 import Airdash.Transport.Stream (IdMask256, allocIdFromMask, freeIdInMask, fullIdMask)
@@ -93,7 +95,17 @@ sockAddrToPeer (SockAddrInet p hostAddr) =
   let (a, b, c, d) = Sock.hostAddressToTuple hostAddr
    in PeerAddr (T.intercalate "." (map (T.pack . show) [a, b, c, d])) (fromIntegral p)
 sockAddrToPeer (SockAddrInet6 p _ hostAddr6 _) =
-  PeerAddr (T.pack (show hostAddr6)) (fromIntegral p)
+  let (h0, h1, h2, h3, h4, h5, h6, h7) = Sock.hostAddress6ToTuple hostAddr6
+      hostTxt =
+        if h0 == 0 && h1 == 0 && h2 == 0 && h3 == 0 && h4 == 0 && h5 == 0xffff
+          then
+            let a = h6 `shiftR` 8
+                b = h6 .&. 0xff
+                c = h7 `shiftR` 8
+                d = h7 .&. 0xff
+             in T.intercalate "." (map (T.pack . show) [a, b, c, d])
+          else T.intercalate ":" (map (\h -> T.pack (showHex h "")) [h0, h1, h2, h3, h4, h5, h6, h7])
+   in PeerAddr hostTxt (fromIntegral p)
 sockAddrToPeer other = PeerAddr (T.pack (show other)) 0
 
 -- Auto-scaling multi-socket UDP upstream pool

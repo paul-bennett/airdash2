@@ -52,6 +52,7 @@ import Airdash.Telemetry.Types
 import Airdash.Transport
 import Airdash.Transport.RadSec
 import Airdash.Transport.Stream
+import Airdash.Transport.UDP (sockAddrToPeer)
 import Airdash.Types
 
 main :: IO ()
@@ -1425,6 +1426,13 @@ liveIntegrationTests dict =
         -- Most recent entry MUST still be retained after evicting older entries
         mNewest <- lookupChallengePinCache cache (BS8.pack "state-flood-5000")
         mNewest @?= Just (TargetId "up-1")
+    , testCase "Security Issue 5: sockAddrToPeer formats IPv6 addresses as canonical colon-hex matching IPv6 client rules" $ do
+        let peerLoopback = sockAddrToPeer (Sock.SockAddrInet6 1812 0 (Sock.tupleToHostAddress6 (0, 0, 0, 0, 0, 0, 0, 1)) 0)
+            peerDoc = sockAddrToPeer (Sock.SockAddrInet6 1812 0 (Sock.tupleToHostAddress6 (0x2001, 0x0db8, 0, 0, 0, 0, 0, 0x0042)) 0)
+            peerMapped = sockAddrToPeer (Sock.SockAddrInet6 1812 0 (Sock.tupleToHostAddress6 (0, 0, 0, 0, 0, 0xffff, 0x7f00, 0x0001)) 0)
+        assertBool ("Expected ::1 peer to match ::1 client rule, got host=" <> T.unpack (paHost peerLoopback)) (addressMatches "::1" (paHost peerLoopback))
+        assertBool ("Expected 2001:db8::42 peer to match 2001:db8::/32 CIDR, got host=" <> T.unpack (paHost peerDoc)) (addressMatches "2001:db8::/32" (paHost peerDoc))
+        assertBool ("Expected ::ffff:127.0.0.1 peer to match 127.0.0.1/32, got host=" <> T.unpack (paHost peerMapped)) (addressMatches "127.0.0.1/32" (paHost peerMapped))
     ]
 
 waitUntil :: Int -> IO Bool -> IO ()
