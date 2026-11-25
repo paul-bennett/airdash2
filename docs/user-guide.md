@@ -300,6 +300,7 @@ dedup:
 state_pinning:
   shards: 16                  # Pins Access-Challenge State (Attr 24) to its upstream
   ttl_seconds: 60
+  max_entries_per_shard: 4096 # Caps ChallengePinCache memory per shard (O(log N) expiry eviction)
 
 security:
   require_message_authenticator: false  # Set true for strict Blast-RADIUS (CVE-2024-3596) enforcement on all Access-* packets
@@ -307,6 +308,13 @@ security:
   coa_replay_window_seconds: 300        # RFC 5176 §2.3 Event-Timestamp replay window (0 = disabled)
   reject_delay_ms: 0                    # RFC 5080 §2.4 Access-Reject throttling delay in ms (e.g. 1000 in prod)
   max_proxy_hops: 16                    # Reject requests exceeding this many Proxy-State AVPs (0 = unlimited)
+  max_inflight_requests: 2048           # Global cap on concurrent in-flight packet handlers across all listeners (0 = unlimited)
+  max_tcp_connections: 512              # Max concurrent TCP / RadSec client connections per listener (0 = unlimited)
+  stream_read_timeout_ms: 30000         # Slowloris / idle frame read timeout for TCP & RadSec connections in ms (0 = disabled)
+  tls_handshake_timeout_ms: 10000       # Max time allowed for a RadSec TLS handshake in ms (0 = disabled)
+  max_avps_per_packet: 256              # Reject crafted AVP-bomb packets exceeding this many AVPs (0 = unlimited)
+  max_client_pps: 0                     # Per-client sustained packet rate limit in packets/sec (0 = unlimited)
+  client_burst: 0                       # Per-client token-bucket burst size (0 = defaults to max_client_pps)
 
 telemetry:
   service_name: airdash2

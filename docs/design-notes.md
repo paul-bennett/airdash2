@@ -197,17 +197,15 @@ Key invariants enforced in `executeMux`:
 
 ### Resilience Primitives
 
-#### Sharded RFC 5080 Dedup Cache (`Airdash.Mux.Dedup`)
-- Keyed by the full RFC 5080 §2.2.2 5-tuple `(clientAddr, clientPort, packetCode, packetId, requestAuthenticator)` hashed across `N` independent `TVar (Map DedupKey DedupEntry)` shards (default 16) to eliminate cross-core lock contention.
-- Three states:
-  - `DedupNew`: inserts `DedupInFlight expiryNs` and proceeds to policy evaluation (guarded with `onException` to release the key immediately if a custom policy throws).
-  - `DedupDuplicateInFlight`: silently drops retransmissions while the original request is still being processed, preventing upstream amplification.
-  - `DedupCachedReply bytes`: immediately replays the cached wire reply within the RFC 5080 TTL (default 30s) without hitting upstreams again.
-- Per-shard capacity caps and a periodic 5s background sweeper bound memory usage.
+#### Sharded RFC 5080 Dedup Cache (`Airdash.Mux.Dedup`) & Challenge Pinning (`Airdash.Mux.ChallengePin`)
+- Both caches salt shard routing with a startup CSPRNG 64-bit key (`Crypto.Random.getRandomBytes`) to defeat algorithmic shard-collision DoS, and maintain a secondary `Set (Word64, Key)` expiry index per shard for `O(log N)` oldest-expiry eviction and `O(log N + k)` background sweeps (eliminating lexicographic eviction bias and `O(N)` full-shard filter scans).
+- `DedupCache` is keyed by the full RFC 5080 §2.2.2 5-tuple `(clientAddr, clientPort, packetCode, packetId, requestAuthenticator)` across `N` independent shards (default 16) with `onException` cleanup for `DedupInFlight`.
+- `ChallengePinCache` pins `Access-Challenge` `State` (Attr 24) octets → `(TargetId, expiryNs)` with bounded `max_entries_per_shard` (default 4096).
 
-#### Sharded `Access-Challenge` State Pinning (`Airdash.Mux.ChallengePin`)
-- Sharded `TVar` map from raw `State` (Attr 24) octets → `(TargetId, expiryNs)`.
-- Populated automatically whenever an upstream returns `Access-Challenge` carrying a `State` attribute.
+#### DoS & Resource Exhaustion Controls
+- **Bounded Concurrency & Slow-Reader Protection**: Global `secMaxInFlightRequests` (default 2048), UDP worker cap (4096), per-connection TCP/RadSec handler back-pressure (256), and non-blocking slow-reader disconnect on outbound queue saturation.
+- **TCP/RadSec Listener Hardening**: Pre-TLS client IP allowlist check on `accept`, `secMaxTcpConnections` cap (default 512), `secTlsHandshakeTimeoutMs` (default 10s), `secStreamReadTimeoutMs` Slowloris partial-frame timeout (default 30s), resilient `accept` `IOException` backoff, and `ConnRegistry` tracking so `stopServer` closes all active client sockets immediately.
+- **Per-Client Rate Limiting & AVP/TLV Caps**: Per-client STM token-bucket rate limiter (`max_client_pps` / `client_burst`) enforced ahead of `Status-Server`, crypto, and policy execution; `max_avps_per_packet` (default 256); `decodeNestedTlv` recursion cap (depth 16); `O(n log n)` / `O(n)` AVP merging and decoding; RFC 3986 percent-encoding + 64 KiB streaming response cap on REST auth backends; canonical IPv6/IPv4-mapped `sockAddrToPeer`; and bounded-cardinality OTel metric labels.
 
 #### RFC 5997 `Status-Server` & Health State Machine (`Airdash.StatusServer`)
 - **Inbound**: Handled strictly hop-by-hop inside `Airdash.Server` before dedup or policy execution (never proxied). Rejects packets missing or failing `Message-Authenticator`. Replies `Access-Accept` on `RoleAuth`/`RoleRadSec`, `Accounting-Response` on `RoleAcct`, and silently discards on `RoleCoA`.
@@ -234,8 +232,8 @@ Key invariants enforced in `executeMux`:
 | Package | Test Suite Coverage | Verified Result |
 |---|---|---|
 | `proto-dict` | Bundled 18-file RFC/Microsoft load, TH `Lift`, `$INCLUDE` cycle & optional `$INCLUDE-`, custom `format=2,1`, fixed lengths `[N]`, EVS/TLV nesting, `mergeDictionaries`, Hedgehog round-trip & encrypted-OID invariants | **9/9 PASS** |
-| `radius-prime` | RFC 2865 §7.1 vectors, RFC 2866/5176 authenticators, RFC 3579 EAP `concat` + MA, RFC 5997 MA, Blast-RADIUS (CVE-2024-3596) first-AVP MA & `validateBlastRadius`, RFC 4291 `parseIPv6`, RFC 2868/2548 `encrypt=2`, pure PAP/CHAP/salted-SHA256 verification (`Network.Radius'.Auth`), cross-secret `rekeyRequestPure`/`rekeyResponsePure`, RFC 6929 fragmentation/EVS/nested TLV, RFC 7542 NAI, RFC 8044 codecs, bundled + custom vendor TH codegen, Hedgehog round-trips | **20/20 PASS** |
-| `airdash2` | Pure `RadiusM`/`runPolicyPure`/`runPolicyPureWith`, `authenticateLocally` + custom GADT `PolicyExt`, pure RFC 5080 `RetransmitPolicy` & `Airdash.Client` parser/crafter, pure & live RFC hardening (Blast-RADIUS, end-server `Proxy-State` echo, role/code validation, CoA `Event-Timestamp` replay NAK, proxy loop detection, `Access-Reject` delay, `Acct-Delay-Time` retries, IPv6 CIDR, 4096B outbound guard), all 7 `ResponsePolicy` modes, YAML config compilation & atomic `TVar` hot-reload, sharded RFC 5080 5-tuple Dedup (+ `onException` cleanup) & ChallengePin, Hedgehog properties, live UDP + TCP + RadSec mixed fan-out, CoA fan-out, live `Access-Challenge` pinning, live File & REST end-server auth + `runServerWithPolicyExt`, live server & client RFC 5080 UDP retransmission, 300-concurrent >256-ID pool auto-scaling, RFC 5997 health death/revival, Telemetry non-blocking drop queue & live mock OTLP collector | **21/21 PASS** |
+| `radius-prime` | RFC 2865 §7.1 vectors, RFC 2866/5176 authenticators, RFC 3579 EAP `concat` + MA, RFC 5997 MA, Blast-RADIUS (CVE-2024-3596) first-AVP MA & `validateBlastRadius`, RFC 4291 `parseIPv6`, RFC 2868/2548 `encrypt=2`, pure PAP/CHAP/salted-SHA256 verification (`Network.Radius'.Auth`), cross-secret `rekeyRequestPure`/`rekeyResponsePure`, RFC 6929 fragmentation/EVS/nested TLV (including 16-level recursion cap), RFC 7542 NAI, RFC 8044 codecs, bundled + custom vendor TH codegen, Hedgehog round-trips | **20/20 PASS** |
+| `airdash2` | Pure `RadiusM`/`runPolicyPure`/`runPolicyPureWith`, `authenticateLocally` + custom GADT `PolicyExt`, pure RFC 5080 `RetransmitPolicy` & `Airdash.Client` parser/crafter, pure & live RFC hardening (Blast-RADIUS, end-server `Proxy-State` echo, role/code validation, CoA `Event-Timestamp` replay NAK, proxy loop detection, `Access-Reject` delay, `Acct-Delay-Time` retries, IPv6 CIDR, 4096B outbound guard), all 10 security & DoS regression tests (REST traversal/body-cap, slow-reader/concurrency bounds, TCP/RadSec allowlist/Slowloris/conn-cap, bounded `ChallengePinCache`, IPv6 `sockAddrToPeer`, bounded OTel metric cardinality, AVP-bomb/TLV-depth caps, salted `O(log N)` dedup eviction, per-client token-bucket rate limiter, clean `stopServer` socket shutdown), all 7 `ResponsePolicy` modes, YAML config compilation & atomic `TVar` hot-reload, sharded RFC 5080 5-tuple Dedup (+ `onException` cleanup) & ChallengePin, Hedgehog properties, live UDP + TCP + RadSec mixed fan-out, CoA fan-out, live `Access-Challenge` pinning, live File & REST end-server auth + `runServerWithPolicyExt`, live server & client RFC 5080 UDP retransmission, 300-concurrent >256-ID pool auto-scaling, RFC 5997 health death/revival, Telemetry non-blocking drop queue & live mock OTLP collector | **31/31 PASS** |
 
 ---
 

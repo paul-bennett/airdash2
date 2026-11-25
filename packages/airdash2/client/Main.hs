@@ -4,7 +4,6 @@ module Main (main) where
 
 import Control.Monad (forM, when)
 import Data.ByteString.Char8 qualified as BS8
-import Data.List (foldl')
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
