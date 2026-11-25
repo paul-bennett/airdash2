@@ -10,6 +10,8 @@ module Airdash.Types
   , TlsConfig (..)
   , HealthCheckConfig (..)
   , defaultHealthCheckConfig
+  , SecurityConfig (..)
+  , defaultSecurityConfig
   , ClientDef (..)
   , UpstreamDef (..)
   , upstreamSecret
@@ -147,6 +149,51 @@ instance FromJSON HealthCheckConfig where
       <*> o .:? "timeout_ms" .!= 2000
       <*> o .:? "unhealthy_threshold" .!= 3
       <*> o .:? "revival_count" .!= 2
+
+-- | RADIUS protocol security & RFC hardening controls (Blast-RADIUS CVE-2024-3596,
+-- RFC 5176 §2.3 CoA replay window, RFC 5080 §2.4 Access-Reject throttling, and proxy loop limit).
+data SecurityConfig = SecurityConfig
+  { secRequireMessageAuthenticator :: !Bool
+  -- ^ Require valid @Message-Authenticator@ on all @Access-*@ packets (CVE-2024-3596).
+  , secLimitProxyState :: !Bool
+  -- ^ Reject @Access-Request@ carrying @Proxy-State@ without @Message-Authenticator@ (CVE-2024-3596; default @True@).
+  , secCoaReplayWindowSec :: !Int
+  -- ^ RFC 5176 §2.3 @Event-Timestamp@ replay window in seconds for CoA/Disconnect (@0@ = disabled; default @300@).
+  , secRejectDelayMs :: !Int
+  -- ^ RFC 2865 §4.3 / RFC 5080 §2.4 delay before sending locally generated @Access-Reject@ in ms (default @0@).
+  , secMaxProxyHops :: !Int
+  -- ^ Maximum @Proxy-State@ attributes permitted on inbound requests before rejecting as a proxy loop (@0@ = unlimited; default @16@).
+  }
+  deriving stock (Eq, Show, Generic)
+
+defaultSecurityConfig :: SecurityConfig
+defaultSecurityConfig =
+  SecurityConfig
+    { secRequireMessageAuthenticator = False
+    , secLimitProxyState = True
+    , secCoaReplayWindowSec = 300
+    , secRejectDelayMs = 0
+    , secMaxProxyHops = 16
+    }
+
+instance FromJSON SecurityConfig where
+  parseJSON = withObject "SecurityConfig" $ \o ->
+    SecurityConfig
+      <$> o .:? "require_message_authenticator" .!= secRequireMessageAuthenticator defaultSecurityConfig
+      <*> o .:? "limit_proxy_state" .!= secLimitProxyState defaultSecurityConfig
+      <*> o .:? "coa_replay_window_seconds" .!= secCoaReplayWindowSec defaultSecurityConfig
+      <*> o .:? "reject_delay_ms" .!= secRejectDelayMs defaultSecurityConfig
+      <*> o .:? "max_proxy_hops" .!= secMaxProxyHops defaultSecurityConfig
+
+instance ToJSON SecurityConfig where
+  toJSON sc =
+    object
+      [ "require_message_authenticator" .= secRequireMessageAuthenticator sc
+      , "limit_proxy_state" .= secLimitProxyState sc
+      , "coa_replay_window_seconds" .= secCoaReplayWindowSec sc
+      , "reject_delay_ms" .= secRejectDelayMs sc
+      , "max_proxy_hops" .= secMaxProxyHops sc
+      ]
 
 data ClientDef = ClientDef
   { cdId :: !ClientId

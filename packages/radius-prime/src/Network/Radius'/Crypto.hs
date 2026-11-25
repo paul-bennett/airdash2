@@ -15,13 +15,16 @@ module Network.Radius'.Crypto
   , signRequest
   , signResponse
 
-    -- * Message-Authenticator & RFC 3579 EAP Enforcement
+    -- * Message-Authenticator, RFC 3579 EAP & Blast-RADIUS (CVE-2024-3596)
   , hasMessageAuthenticator
   , hasEapMessage
+  , hasProxyState
+  , isMessageAuthenticatorFirst
   , computeMessageAuthenticator
   , signMessageAuthenticator
   , verifyMessageAuthenticator
   , validateEapSecurity
+  , validateBlastRadius
   , finalizeRequest
   , finalizeResponse
 
@@ -127,6 +130,12 @@ resolveEapMsgCode dict =
     Just AttrDef {adOid = StandardAttr w} -> w
     _ -> 79
 
+resolveProxyStateCode :: Dictionary -> Word8
+resolveProxyStateCode dict =
+  case lookupByName "Proxy-State" dict of
+    Just AttrDef {adOid = StandardAttr w} -> w
+    _ -> 33
+
 hasMessageAuthenticator :: Dictionary -> Packet -> Bool
 hasMessageAuthenticator dict pkt =
   let maCode = resolveMsgAuthCode dict
@@ -137,6 +146,22 @@ hasEapMessage dict pkt =
   let eapCode = resolveEapMsgCode dict
    in any (\a -> avpType a == eapCode) (pktAvps pkt)
 
+hasProxyState :: Dictionary -> Packet -> Bool
+hasProxyState dict pkt =
+  let psCode = resolveProxyStateCode dict
+   in any (\a -> avpType a == psCode) (pktAvps pkt)
+
+-- | Check whether @Message-Authenticator@ is present as the very first attribute
+-- (per CVE-2024-3596 / Blast-RADIUS mitigation).
+isMessageAuthenticatorFirst :: Dictionary -> Packet -> Bool
+isMessageAuthenticatorFirst dict pkt =
+  let maCode = resolveMsgAuthCode dict
+   in case pktAvps pkt of
+        (RawAvp t _ : _) -> t == maCode
+        [] -> False
+
+-- | Compute the HMAC-MD5 @Message-Authenticator@ for verification (preserving the
+-- attribute's existing position if already present, or placing it first per Blast-RADIUS).
 computeMessageAuthenticator :: Dictionary -> SharedSecret -> Authenticator -> Packet -> ByteString
 computeMessageAuthenticator dict (SharedSecret secret) authForHmac pkt =
   let maCode = resolveMsgAuthCode dict
@@ -144,19 +169,21 @@ computeMessageAuthenticator dict (SharedSecret secret) authForHmac pkt =
       zeroedAvps =
         if any (\a -> avpType a == maCode) (pktAvps pkt)
           then map (\a -> if avpType a == maCode then RawAvp maCode zero16 else a) (pktAvps pkt)
-          else pktAvps pkt <> [RawAvp maCode zero16]
+          else RawAvp maCode zero16 : pktAvps pkt
       wire = encodePacket pkt {pktAuthenticator = authForHmac, pktAvps = zeroedAvps}
    in hmacMd5 secret wire
 
+-- | Sign a packet with @Message-Authenticator@, always placing it as the **first**
+-- attribute per Blast-RADIUS (CVE-2024-3596 / @draft-ietf-radext-deprecating-radius@)
+-- and removing any duplicate occurrences.
 signMessageAuthenticator :: Dictionary -> SharedSecret -> Authenticator -> Packet -> Packet
 signMessageAuthenticator dict secret authForHmac pkt =
   let maCode = resolveMsgAuthCode dict
-      mac = computeMessageAuthenticator dict secret authForHmac pkt
-      avps' =
-        if any (\a -> avpType a == maCode) (pktAvps pkt)
-          then map (\a -> if avpType a == maCode then RawAvp maCode mac else a) (pktAvps pkt)
-          else pktAvps pkt <> [RawAvp maCode mac]
-   in pkt {pktAvps = avps'}
+      zero16 = unAuthenticator zeroAuthenticator
+      withoutMa = filter (\a -> avpType a /= maCode) (pktAvps pkt)
+      prepPkt = pkt {pktAvps = RawAvp maCode zero16 : withoutMa}
+      mac = computeMessageAuthenticator dict secret authForHmac prepPkt
+   in pkt {pktAvps = RawAvp maCode mac : withoutMa}
 
 verifyMessageAuthenticator :: Dictionary -> SharedSecret -> Authenticator -> Packet -> Bool
 verifyMessageAuthenticator dict secret authForHmac pkt =
@@ -171,7 +198,31 @@ verifyMessageAuthenticator dict secret authForHmac pkt =
 -- and validates Message-Authenticator whenever present on any packet.
 validateEapSecurity :: Dictionary -> SharedSecret -> Authenticator -> Packet -> Either CryptoError ()
 validateEapSecurity dict secret authForHmac pkt =
-  let required = hasEapMessage dict pkt || pktCode pkt == StatusServer
+  validateBlastRadius dict secret authForHmac False False pkt
+
+-- | Full RFC 3579, RFC 5997, and Blast-RADIUS (CVE-2024-3596) @Message-Authenticator@ validation:
+--
+--   * Always requires valid @Message-Authenticator@ on @EAP-Message@ and @Status-Server@.
+--   * When @requireMa@ is @True@, requires valid @Message-Authenticator@ on all Access packets
+--     (@Access-Request@, @Access-Accept@, @Access-Reject@, @Access-Challenge@).
+--   * When @limitProxyState@ is @True@, rejects @Access-Request@ carrying @Proxy-State@ without
+--     @Message-Authenticator@.
+--   * Whenever @Message-Authenticator@ is present on any packet, verifies it in constant time.
+validateBlastRadius ::
+  Dictionary ->
+  SharedSecret ->
+  Authenticator ->
+  Bool ->
+  Bool ->
+  Packet ->
+  Either CryptoError ()
+validateBlastRadius dict secret authForHmac requireMa limitProxyState pkt =
+  let isAccess = pktCode pkt `elem` [AccessRequest, AccessAccept, AccessReject, AccessChallenge]
+      required =
+        hasEapMessage dict pkt
+          || pktCode pkt == StatusServer
+          || (requireMa && isAccess)
+          || (limitProxyState && pktCode pkt == AccessRequest && hasProxyState dict pkt)
       present = hasMessageAuthenticator dict pkt
    in if required && not present
         then Left CryptoMissingMessageAuthenticator

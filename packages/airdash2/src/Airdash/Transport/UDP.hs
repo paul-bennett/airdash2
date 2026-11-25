@@ -24,7 +24,7 @@ import Data.IntMap.Strict qualified as IntMap
 import Data.Text (Text)
 import Data.Text qualified as T
 import GHC.Clock (getMonotonicTimeNSec)
-import Network.Radius'.Types (Packet (..), PacketId)
+import Network.Radius'.Types (Packet (..), PacketCode (..), PacketId)
 import Network.Radius'.Wire (decodePacket, encodePacket)
 import Network.Socket (AddrInfo (..), SockAddr (..), Socket, SocketType (..))
 import Network.Socket qualified as Sock
@@ -136,33 +136,62 @@ sendViaUdpPool ::
   (PacketId -> IO Packet) ->
   IO (Either Text Packet)
 sendViaUdpPool pool timeoutMs buildPkt =
-  fmap fst <$> sendViaUdpPoolWithRetransmit pool (singleShotPolicy timeoutMs) (\_ _ -> pure ()) buildPkt
+  fmap fst <$> sendViaUdpPoolWithRetransmit pool (singleShotPolicy timeoutMs) (\_ _ -> pure ()) (\pid _ -> buildPkt pid)
 
 -- | Send a request over a pooled UDP socket following an RFC 5080 'RetransmitPolicy'.
--- Holds a single @(slot, PacketId, respVar)@ lease across all retransmissions so:
 --
---   1. Retransmissions carry the exact same 'PacketId' and 'Authenticator' (RFC 5080 §2.2.1).
---   2. A delayed response to an earlier transmission is accepted immediately even during a later wait window.
+--   * For @Access-Request@, @Status-Server@, @CoA-Request@, and @Disconnect-Request@
+--     (or when @rpUpdateAcctDelayTime@ is @False@), holds a single @(slot, PacketId, respVar)@
+--     lease across all retransmissions so every retry carries the exact same 'PacketId'
+--     and 'Authenticator' (RFC 5080 §2.2.1), and delayed replies to earlier sends resolve immediately.
+--   * For @Accounting-Request@ when @rpUpdateAcctDelayTime@ is @True@ (RFC 2866 §5.41 / RFC 5080 §2.2.1),
+--     rebuilds on retries with elapsed seconds and a fresh 'PacketId' + recomputed RFC 2866 authenticator.
 --
 -- Returns @(responsePacket, retransmitCount)@ where @retransmitCount == 0@ on first-try success.
 sendViaUdpPoolWithRetransmit ::
   UdpClientPool ->
   RetransmitPolicy ->
   (Int -> Int -> IO ()) ->
-  (PacketId -> IO Packet) ->
+  (PacketId -> Int -> IO Packet) ->
   IO (Either Text (Packet, Int))
 sendViaUdpPoolWithRetransmit pool policy onAttempt buildPkt = do
   eLease <- acquireSlotAndId pool
   case eLease of
     Left err -> pure (Left err)
-    Right (slot, pid, respVar) ->
-      bracket (pure ()) (\_ -> releaseSlotId slot pid) $ \_ -> do
-        pkt <- buildPkt pid
-        let wire = encodePacket pkt
-        startNs <- getMonotonicTimeNSec
-        loop slot respVar wire startNs 1 0
+    Right (slot, pid, respVar) -> do
+      pkt0 <- buildPkt pid 0
+      startNs <- getMonotonicTimeNSec
+      if rpUpdateAcctDelayTime policy && pktCode pkt0 == AccountingRequest
+        then do
+          -- Attempt 1 uses the already-built packet; subsequent retries allocate fresh PacketIds with elapsedSec.
+          res1 <-
+            bracket (pure ()) (\_ -> releaseSlotId slot pid) $ \_ -> do
+              u <- sampleUnitJitter
+              let plannedMs = nextRetransmitDelayMs policy 1 0 u
+              case clampToRemainingDuration policy 0 plannedMs of
+                Nothing -> pure (Left ("UDP upstream reached MRD" :: Text))
+                Just waitMs -> do
+                  onAttempt 1 waitMs
+                  eSend <- try (SB.sendAll (usSock slot) (encodePacket pkt0))
+                  case eSend of
+                    Left (ex :: SomeException) -> do
+                      markUdpSlotDead pool slot
+                      pure (Left ("UDP send error: " <> T.pack (show ex)))
+                    Right () -> do
+                      mResp <- timeout (waitMs * 1000) (atomically (takeTMVar respVar))
+                      case mResp of
+                        Just (Right resp) -> pure (Right (Just resp, plannedMs))
+                        Just (Left err) -> pure (Left err)
+                        Nothing -> pure (Right (Nothing, plannedMs))
+          case res1 of
+            Left err -> pure (Left err)
+            Right (Just resp, _) -> pure (Right (resp, 0))
+            Right (Nothing, prevDelay) -> loopFreshAcct startNs 2 prevDelay
+        else
+          bracket (pure ()) (\_ -> releaseSlotId slot pid) $ \_ ->
+            loopSameId slot respVar (encodePacket pkt0) startNs 1 0
   where
-    loop slot respVar wire startNs attempt prevDelay = do
+    loopSameId slot respVar wire startNs attempt prevDelay = do
       nowNs <- getMonotonicTimeNSec
       let elapsedMs :: Int
           elapsedMs = if nowNs >= startNs then fromIntegral ((nowNs - startNs) `div` 1_000_000) else 0
@@ -186,7 +215,45 @@ sendViaUdpPoolWithRetransmit pool policy onAttempt buildPkt = do
                   case mResp of
                     Just (Right resp) -> pure (Right (resp, attempt - 1))
                     Just (Left err) -> pure (Left err)
-                    Nothing -> loop slot respVar wire startNs (attempt + 1) plannedMs
+                    Nothing -> loopSameId slot respVar wire startNs (attempt + 1) plannedMs
+
+    loopFreshAcct startNs attempt prevDelay = do
+      nowNs <- getMonotonicTimeNSec
+      let elapsedMs :: Int
+          elapsedMs = if nowNs >= startNs then fromIntegral ((nowNs - startNs) `div` 1_000_000) else 0
+          elapsedSec = max 1 (elapsedMs `div` 1000)
+      if not (shouldContinueRetransmit policy attempt elapsedMs)
+        then pure (Left ("UDP upstream timed out after " <> T.pack (show (attempt - 1)) <> " attempt(s)"))
+        else do
+          u <- sampleUnitJitter
+          let plannedMs = nextRetransmitDelayMs policy attempt prevDelay u
+          case clampToRemainingDuration policy elapsedMs plannedMs of
+            Nothing ->
+              pure (Left ("UDP upstream reached MRD after " <> T.pack (show (attempt - 1)) <> " attempt(s)"))
+            Just waitMs -> do
+              onAttempt attempt waitMs
+              eLease' <- acquireSlotAndId pool
+              case eLease' of
+                Left err -> pure (Left err)
+                Right (slot', pid', respVar') -> do
+                  mOut <-
+                    bracket (pure ()) (\_ -> releaseSlotId slot' pid') $ \_ -> do
+                      pkt <- buildPkt pid' elapsedSec
+                      eSend <- try (SB.sendAll (usSock slot') (encodePacket pkt))
+                      case eSend of
+                        Left (ex :: SomeException) -> do
+                          markUdpSlotDead pool slot'
+                          pure (Left ("UDP send error: " <> T.pack (show ex)))
+                        Right () -> do
+                          mResp <- timeout (waitMs * 1000) (atomically (takeTMVar respVar'))
+                          case mResp of
+                            Just (Right resp) -> pure (Right (Just resp))
+                            Just (Left err) -> pure (Left err)
+                            Nothing -> pure (Right Nothing)
+                  case mOut of
+                    Left err -> pure (Left err)
+                    Right (Just resp) -> pure (Right (resp, attempt - 1))
+                    Right Nothing -> loopFreshAcct startNs (attempt + 1) plannedMs
 
 acquireSlotAndId ::
   UdpClientPool ->

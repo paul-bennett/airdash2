@@ -63,6 +63,7 @@ data ClientExchangeResult = ClientExchangeResult
   , cerRetransmits :: !Int
   , cerElapsedMs :: !Double
   , cerResponseAuthValid :: !Bool
+  , cerResponseCodeValid :: !Bool
   , cerMessageAuthValid :: !(Maybe Bool)
   -- ^ @Nothing@ if response carried no @Message-Authenticator@; @Just True/False@ otherwise.
   }
@@ -249,7 +250,11 @@ buildClientRequest dict secret code pid reqAuth forceMa rawPairs = do
   let chapChal = findChapChallenge pairs (unAuthenticator reqAuth)
   pktWithAvps <- foldMWithIdx (addOneAttr chapChal) (Packet finalCode pid reqAuth []) pairs
   let needMa = forceMa || finalCode == StatusServer || hasEapMessage dict pktWithAvps
-  Right (finalizeRequest dict secret needMa pktWithAvps)
+      finalPkt = finalizeRequest dict secret needMa pktWithAvps
+      wireLen = BS.length (encodePacket finalPkt)
+   in if wireLen > maxPacketLength
+        then Left ("Crafted RADIUS packet exceeds RFC 2865 4096-byte maximum (" <> T.pack (show wireLen) <> " bytes)")
+        else Right finalPkt
   where
     foldMWithIdx f z xs = go 0 z xs
       where
@@ -327,42 +332,46 @@ sendClientRequest dict target policy mFixedId forceMa code pairs onAttempt = do
   let pid = fromMaybe (if BS.null (unAuthenticator reqAuth) then 1 else BS.index (unAuthenticator reqAuth) 0) mFixedId
   case buildClientRequest dict (ctSecret target) code pid reqAuth forceMa pairs of
     Left err -> pure (Left err)
-    Right reqPkt -> do
+    Right reqPkt0 -> do
       t0 <- getMonotonicTimeNSec
       eRes <-
         case ctTransport target of
-          TransportUDP -> sendUdpClient target policy reqPkt onAttempt
-          TransportTCP -> sendStreamClient target policy reqPkt onAttempt openTcpStream
-          TransportRadSec -> sendStreamClient target policy reqPkt onAttempt openRadSecStream
+          TransportUDP -> sendUdpClient dict target policy reqPkt0 forceMa onAttempt
+          TransportTCP -> fmap (\(p, n) -> (reqPkt0, p, n)) <$> sendStreamClient target policy reqPkt0 onAttempt openTcpStream
+          TransportRadSec -> fmap (\(p, n) -> (reqPkt0, p, n)) <$> sendStreamClient target policy reqPkt0 onAttempt openRadSecStream
       t1 <- getMonotonicTimeNSec
       let elapsedMs = if t1 >= t0 then fromIntegral (t1 - t0) / 1_000_000.0 else 0.0
       case eRes of
         Left err -> pure (Left err)
-        Right (respPkt, retxCount) -> do
-          let respAuthOk = verifyResponseAuth (ctSecret target) (pktAuthenticator reqPkt) respPkt
+        Right (sentReqPkt, respPkt, retxCount) -> do
+          let respAuthOk = verifyResponseAuth (ctSecret target) (pktAuthenticator sentReqPkt) respPkt
+              respCodeOk = pktCode respPkt `elem` expectedResponseCodes (pktCode sentReqPkt)
               maValid =
                 if hasMessageAuthenticator dict respPkt
-                  then Just (verifyMessageAuthenticator dict (ctSecret target) (pktAuthenticator reqPkt) respPkt)
+                  then Just (verifyMessageAuthenticator dict (ctSecret target) (pktAuthenticator sentReqPkt) respPkt)
                   else Nothing
           pure $
             Right
               ClientExchangeResult
-                { cerRequest = reqPkt
+                { cerRequest = sentReqPkt
                 , cerResponse = respPkt
                 , cerAttempts = retxCount + 1
                 , cerRetransmits = retxCount
                 , cerElapsedMs = elapsedMs
                 , cerResponseAuthValid = respAuthOk
+                , cerResponseCodeValid = respCodeOk
                 , cerMessageAuthValid = maValid
                 }
 
 sendUdpClient ::
+  Dictionary ->
   ClientTarget ->
   RetransmitPolicy ->
   Packet ->
+  Bool ->
   (Int -> Int -> IO ()) ->
-  IO (Either Text (Packet, Int))
-sendUdpClient target policy reqPkt onAttempt = do
+  IO (Either Text (Packet, Packet, Int))
+sendUdpClient dict target policy reqPkt0 forceMa onAttempt = do
   let hints = Sock.defaultHints {addrSocketType = Datagram}
   eAddrs <- try (Sock.getAddrInfo (Just hints) (Just (ctHost target)) (Just (show (ctPort target))))
   case eAddrs of
@@ -374,13 +383,13 @@ sendUdpClient target policy reqPkt onAttempt = do
         case eConn of
           Left (ex :: SomeException) -> pure (Left ("UDP connect failed: " <> T.pack (show ex)))
           Right () -> do
-            let wire = encodePacket reqPkt
             startNs <- getMonotonicTimeNSec
-            loop sock wire startNs 1 0
+            loop sock startNs 1 0
   where
-    expectedId = pktId reqPkt
+    updateAcct = rpUpdateAcctDelayTime policy && pktCode reqPkt0 == AccountingRequest
+    needMa = forceMa || hasMessageAuthenticator dict reqPkt0
 
-    loop sock wire startNs attempt prevDelay = do
+    loop sock startNs attempt prevDelay = do
       nowNs <- getMonotonicTimeNSec
       let elapsedMs :: Int
           elapsedMs = if nowNs >= startNs then fromIntegral ((nowNs - startNs) `div` 1_000_000) else 0
@@ -394,15 +403,24 @@ sendUdpClient target policy reqPkt onAttempt = do
               pure (Left ("Reached max duration (MRD=" <> T.pack (show (rpMaxDurationMs policy)) <> "ms) after " <> T.pack (show (attempt - 1)) <> " attempt(s)"))
             Just waitMs -> do
               onAttempt attempt waitMs
+              let sentPkt =
+                    if updateAcct && attempt > 1
+                      then
+                        let elapsedSec = max 1 (elapsedMs `div` 1000)
+                            nextId = pktId reqPkt0 + fromIntegral (attempt - 1)
+                            updated = applyAcctDelayTime dict (fromIntegral elapsedSec) (reqPkt0 {pktId = nextId})
+                         in finalizeRequest dict (ctSecret target) needMa updated
+                      else reqPkt0
+                  wire = encodePacket sentPkt
               eSend <- try (SB.sendAll sock wire)
               case eSend of
                 Left (ex :: SomeException) -> pure (Left ("UDP send failed: " <> T.pack (show ex)))
                 Right () -> do
                   deadlineNs <- (+ (fromIntegral waitMs * 1_000_000)) <$> getMonotonicTimeNSec
-                  mResp <- recvMatchingUdp sock expectedId deadlineNs
+                  mResp <- recvMatchingUdp sock (pktId sentPkt) deadlineNs
                   case mResp of
-                    Right (Just resp) -> pure (Right (resp, attempt - 1))
-                    Right Nothing -> loop sock wire startNs (attempt + 1) plannedMs
+                    Right (Just resp) -> pure (Right (sentPkt, resp, attempt - 1))
+                    Right Nothing -> loop sock startNs (attempt + 1) plannedMs
                     Left err -> pure (Left err)
 
 recvMatchingUdp :: Socket -> PacketId -> Word64 -> IO (Either Text (Maybe Packet))
@@ -561,6 +579,7 @@ formatResponseJson dict secret reqAuth res =
             , "retransmits" .= cerRetransmits res
             , "elapsed_ms" .= cerElapsedMs res
             , "response_auth_valid" .= cerResponseAuthValid res
+            , "response_code_valid" .= cerResponseCodeValid res
             , "message_auth_valid" .= cerMessageAuthValid res
             , "attributes" .= [object ["name" .= k, "value" .= v] | (k, v) <- attrs]
             ]

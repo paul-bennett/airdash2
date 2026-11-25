@@ -32,6 +32,8 @@ module Network.Radius'.Types
   , ipv4ToOctets
   , formatIPv4
   , parseIPv4
+  , parseIPv6
+  , ipv6ToWord64Pair
 
     -- * Errors
   , CodecError (..)
@@ -49,6 +51,7 @@ import Data.Text.Encoding qualified as TE
 import Data.Word (Word16, Word32, Word64, Word8)
 import GHC.Generics (Generic)
 import Network.ProtoDict.Types (AttrDef, AttrOid, EncryptMethod)
+import Numeric (readHex)
 
 data PacketCode
   = AccessRequest -- ^ 1
@@ -266,6 +269,70 @@ parseIPv4 t =
       case reads (T.unpack s) of
         [(n :: Int, "")] | n >= 0 && n <= 255 -> Just (fromIntegral n)
         _ -> Nothing
+
+-- | Parse an RFC 4291 IPv6 address (supporting @::@ compression, leading zeros,
+-- optional @%zone@ suffix, and IPv4-mapped tails such as @::ffff:192.0.2.1@)
+-- into a canonical 16-byte 'IPv6'.
+parseIPv6 :: Text -> Maybe IPv6
+parseIPv6 raw =
+  let stripped = T.takeWhile (/= '%') (T.strip raw)
+      -- Strip optional brackets like [::1]
+      unbracketed =
+        if "[" `T.isPrefixOf` stripped && "]" `T.isSuffixOf` stripped
+          then T.drop 1 (T.dropEnd 1 stripped)
+          else stripped
+   in case T.splitOn "::" unbracketed of
+        [full] -> do
+          groups <- parseGroups full
+          if length groups == 8 then Just (groupsToIPv6 groups) else Nothing
+        [lhs, rhs] -> do
+          lg <- if T.null lhs then Just [] else parseGroups lhs
+          rg <- if T.null rhs then Just [] else parseGroups rhs
+          let missing = 8 - (length lg + length rg)
+          if missing >= 1
+            then Just (groupsToIPv6 (lg <> replicate missing 0 <> rg))
+            else Nothing
+        _ -> Nothing
+  where
+    parseGroups :: Text -> Maybe [Word16]
+    parseGroups txt =
+      let parts = T.splitOn ":" txt
+       in case reverse parts of
+            (lastPart : revInit) | "." `T.isInfixOf` lastPart -> do
+              IPv4 w4 <- parseIPv4 lastPart
+              initGroups <- traverse parseHextet (reverse revInit)
+              let hi = fromIntegral (w4 `shiftR` 16) :: Word16
+                  lo = fromIntegral (w4 .&. 0xffff) :: Word16
+              Just (initGroups <> [hi, lo])
+            _ -> traverse parseHextet parts
+
+    parseHextet :: Text -> Maybe Word16
+    parseHextet g
+      | T.null g || T.length g > 4 = Nothing
+      | otherwise =
+          case readHex (T.unpack g) of
+            [(n :: Int, "")] | n >= 0 && n <= 0xffff -> Just (fromIntegral n)
+            _ -> Nothing
+
+    groupsToIPv6 :: [Word16] -> IPv6
+    groupsToIPv6 gs =
+      IPv6 (BS.pack (concatMap (\w -> [fromIntegral (w `shiftR` 8), fromIntegral (w .&. 0xff)]) gs))
+
+-- | Convert a 16-byte 'IPv6' into big-endian @(high64, low64)@ for fast prefix masking.
+ipv6ToWord64Pair :: IPv6 -> (Word64, Word64)
+ipv6ToWord64Pair (IPv6 bs)
+  | BS.length bs /= 16 = (0, 0)
+  | otherwise = (readBE64 0, readBE64 8)
+  where
+    readBE64 off =
+      (fromIntegral (BS.index bs off) `shiftL` 56)
+        .|. (fromIntegral (BS.index bs (off + 1)) `shiftL` 48)
+        .|. (fromIntegral (BS.index bs (off + 2)) `shiftL` 40)
+        .|. (fromIntegral (BS.index bs (off + 3)) `shiftL` 32)
+        .|. (fromIntegral (BS.index bs (off + 4)) `shiftL` 24)
+        .|. (fromIntegral (BS.index bs (off + 5)) `shiftL` 16)
+        .|. (fromIntegral (BS.index bs (off + 6)) `shiftL` 8)
+        .|. fromIntegral (BS.index bs (off + 7))
 
 data CodecError
   = CodecPacketTooShort !Int

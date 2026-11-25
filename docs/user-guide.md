@@ -289,17 +289,24 @@ routes:
 - `cancel_remaining`: Immediately cancel remaining in-flight upstream legs once `response_policy` decides.
 - `{ mode: drain_in_background, max_concurrent: 64 }`: Reply to the NAS immediately while allowing up to `max_concurrent` shadow legs to finish in the background and emit latency histograms/spans.
 
-### 3.7 `dedup`, `state_pinning`, and `telemetry`
+### 3.7 `dedup`, `state_pinning`, `security`, and `telemetry`
 
 ```yaml
 dedup:
-  shards: 16                  # Sharded STM maps (RFC 5080)
+  shards: 16                  # Sharded STM maps (RFC 5080 5-tuple)
   ttl_seconds: 30
   max_entries_per_shard: 4096
 
 state_pinning:
   shards: 16                  # Pins Access-Challenge State (Attr 24) to its upstream
   ttl_seconds: 60
+
+security:
+  require_message_authenticator: false  # Set true for strict Blast-RADIUS (CVE-2024-3596) enforcement on all Access-* packets
+  limit_proxy_state: true               # Reject Access-Requests with Proxy-State unless Message-Authenticator is valid
+  coa_replay_window_seconds: 300        # RFC 5176 §2.3 Event-Timestamp replay window (0 = disabled)
+  reject_delay_ms: 0                    # RFC 5080 §2.4 Access-Reject throttling delay in ms (e.g. 1000 in prod)
+  max_proxy_hops: 16                    # Reject requests exceeding this many Proxy-State AVPs (0 = unlimited)
 
 telemetry:
   service_name: airdash2

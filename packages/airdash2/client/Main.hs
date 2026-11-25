@@ -38,6 +38,7 @@ data ClientOpts = ClientOpts
   , coMaxDurationMs :: !Int
   , coBackoff :: !Double
   , coJitter :: !Double
+  , coNoAcctDelayTime :: !Bool
   , coCaFile :: !(Maybe FilePath)
   , coCertFile :: !(Maybe FilePath)
   , coKeyFile :: !(Maybe FilePath)
@@ -187,6 +188,10 @@ clientOptsParser =
           <> showDefault
           <> help "RFC 5080 jitter fraction around each interval (0.1 = ±10%, 0.0 = exact)"
       )
+    <*> switch
+      ( long "no-acct-delay-time"
+          <> help "Do not update Acct-Delay-Time / PacketId on Accounting-Request retransmissions"
+      )
     <*> optional (strOption (long "ca-file" <> metavar "PEM" <> help "RadSec CA certificate bundle"))
     <*> optional (strOption (long "cert-file" <> metavar "PEM" <> help "RadSec client certificate"))
     <*> optional (strOption (long "key-file" <> metavar "PEM" <> help "RadSec client private key"))
@@ -248,6 +253,7 @@ main = do
           , rpMaxDurationMs = max 0 (coMaxDurationMs opts)
           , rpBackoffFactor = max 1.0 (coBackoff opts)
           , rpJitterFraction = max 0.0 (coJitter opts)
+          , rpUpdateAcctDelayTime = not (coNoAcctDelayTime opts)
           }
 
   exitCodes <-
@@ -281,10 +287,10 @@ main = do
           if coJson opts
             then BS8.putStrLn (formatResponseJson dict secret (pktAuthenticator req) res)
             else TIO.putStr (formatResponseText dict secret (pktAuthenticator req) res)
-          let sigOk = cerResponseAuthValid res && cerMessageAuthValid res /= Just False
+          let sigOk = cerResponseAuthValid res && cerResponseCodeValid res && cerMessageAuthValid res /= Just False
           if not sigOk
             then do
-              TIO.hPutStrLn stderr "Warning: server response failed cryptographic verification!"
+              TIO.hPutStrLn stderr "Warning: server response failed cryptographic or response-code verification!"
               pure 3
             else
               pure $

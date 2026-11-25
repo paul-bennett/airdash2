@@ -273,7 +273,7 @@ sendViaStreamPoolWithRetransmit ::
   StreamClientPool ->
   RetransmitPolicy ->
   (Int -> Int -> IO ()) ->
-  (PacketId -> IO Packet) ->
+  (PacketId -> Int -> IO Packet) ->
   IO (Either Text (Packet, Int))
 sendViaStreamPoolWithRetransmit pool policy onAttempt buildPkt = do
   startNs <- getMonotonicTimeNSec
@@ -283,6 +283,7 @@ sendViaStreamPoolWithRetransmit pool policy onAttempt buildPkt = do
       nowNs <- getMonotonicTimeNSec
       let elapsedMs :: Int
           elapsedMs = if nowNs >= startNs then fromIntegral ((nowNs - startNs) `div` 1_000_000) else 0
+          elapsedSec = if attempt <= 1 then 0 else max 1 (elapsedMs `div` 1000)
       if not (shouldContinueRetransmit policy attempt elapsedMs)
         then pure (Left (maybe "Stream upstream timed out" id mLastErr))
         else do
@@ -292,7 +293,7 @@ sendViaStreamPoolWithRetransmit pool policy onAttempt buildPkt = do
             Nothing -> pure (Left (maybe "Stream upstream reached MRD" id mLastErr))
             Just waitMs -> do
               onAttempt attempt waitMs
-              eRes <- sendViaStreamPool pool waitMs buildPkt
+              eRes <- sendViaStreamPool pool waitMs (\pid -> buildPkt pid elapsedSec)
               case eRes of
                 Right pkt -> pure (Right (pkt, attempt - 1))
                 Left err -> loop startNs (attempt + 1) plannedMs (Just err)

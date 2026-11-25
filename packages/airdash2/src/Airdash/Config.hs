@@ -32,6 +32,7 @@ module Airdash.Config
   , reloadConfigFromFile
   , setCustomPolicy
   , matchClient
+  , addressMatches
   ) where
 
 import Control.Concurrent.STM
@@ -43,11 +44,11 @@ import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Word (Word32)
+import Data.Word (Word32, Word64)
 import Data.Yaml qualified as Yaml
 import GHC.Generics (Generic)
 import Network.ProtoDict
-import Network.Radius'.Types (IPv4 (..), PacketCode (..), parseIPv4)
+import Network.Radius'.Types (IPv4 (..), PacketCode (..), ipv6ToWord64Pair, parseIPv4, parseIPv6)
 import Airdash.Auth.Backend
 import Airdash.Pipeline
 import Airdash.Policy (Policy)
@@ -89,6 +90,7 @@ data AirdashConfig = AirdashConfig
   , cfgRoutes :: ![RouteConfig]
   , cfgDedup :: !DedupConfig
   , cfgStatePin :: !StatePinConfig
+  , cfgSecurity :: !SecurityConfig
   , cfgTelemetry :: !TelemetryConfig
   }
   deriving stock (Eq, Show, Generic)
@@ -109,6 +111,7 @@ instance FromJSON AirdashConfig where
       <*> o .:? "routes" .!= []
       <*> o .:? "dedup" .!= defaultDedupConfig
       <*> o .:? "state_pinning" .!= defaultStatePinConfig
+      <*> o .:? "security" .!= defaultSecurityConfig
       <*> o .:? "telemetry" .!= defaultTelemetryConfig
 
 data ListenerConfig = ListenerConfig
@@ -563,18 +566,52 @@ matchClient clients peer transport role = go clients
           Just (RequestContext c peer transport role)
       | otherwise = go cs
 
+-- | Match an incoming peer IP (IPv4 or IPv6) against a client address specification
+-- (@*@, @0.0.0.0/0@, @::/0@, exact canonical IPv4/IPv6, IPv4 CIDR, or IPv6 CIDR).
 addressMatches :: Text -> Text -> Bool
 addressMatches spec peer
-  | spec == "*" || spec == "0.0.0.0/0" = True
+  | spec == "*" || spec == "0.0.0.0/0" || spec == "::/0" = True
   | spec == peer = True
   | otherwise =
       case T.splitOn "/" spec of
         [netStr, prefixStr] ->
-          case (parseIPv4 netStr, parseIPv4 peer, reads (T.unpack prefixStr)) of
-            (Just (IPv4 netIp), Just (IPv4 peerIp), [(pLen :: Int, "")])
-              | pLen >= 0 && pLen <= 32 ->
-                  let mask :: Word32
-                      mask = if pLen == 0 then 0 else maxBound `shiftL` (32 - pLen)
-                   in (netIp .&. mask) == (peerIp .&. mask)
+          case reads (T.unpack prefixStr) of
+            [(pLen :: Int, "")] ->
+              matchIpv4Cidr netStr pLen peer || matchIpv6Cidr netStr pLen peer
             _ -> False
-        _ -> False
+        _ ->
+          case (parseIPv6 spec, parseIPv6 peer) of
+            (Just a, Just b) -> a == b
+            _ ->
+              case (parseIPv4 spec, parseIPv4 peer) of
+                (Just a, Just b) -> a == b
+                _ -> False
+  where
+    matchIpv4Cidr netStr pLen peerStr
+      | pLen < 0 || pLen > 32 = False
+      | otherwise =
+          case (parseIPv4 netStr, parseIPv4 peerStr) of
+            (Just (IPv4 netIp), Just (IPv4 peerIp)) ->
+              let mask :: Word32
+                  mask = if pLen == 0 then 0 else maxBound `shiftL` (32 - pLen)
+               in (netIp .&. mask) == (peerIp .&. mask)
+            _ -> False
+
+    matchIpv6Cidr netStr pLen peerStr
+      | pLen < 0 || pLen > 128 = False
+      | otherwise =
+          case (parseIPv6 netStr, parseIPv6 peerStr) of
+            (Just net6, Just peer6) ->
+              let (nHi, nLo) = ipv6ToWord64Pair net6
+                  (pHi, pLo) = ipv6ToWord64Pair peer6
+                  (mHi, mLo) = ipv6PrefixMask pLen
+               in (nHi .&. mHi) == (pHi .&. mHi) && (nLo .&. mLo) == (pLo .&. mLo)
+            _ -> False
+
+    ipv6PrefixMask :: Int -> (Word64, Word64)
+    ipv6PrefixMask n
+      | n <= 0 = (0, 0)
+      | n < 64 = (maxBound `shiftL` (64 - n), 0)
+      | n == 64 = (maxBound, 0)
+      | n < 128 = (maxBound, maxBound `shiftL` (128 - n))
+      | otherwise = (maxBound, maxBound)

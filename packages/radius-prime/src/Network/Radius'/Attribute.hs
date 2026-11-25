@@ -467,17 +467,40 @@ parseAttrValueText dict aName raw = do
   def <- lookupByName aName dict
   case adType def of
     DtText -> Just (ValText raw)
-    DtOctets -> Just (ValOctets (TE.encodeUtf8 raw))
-    DtConcat -> Just (ValOctets (TE.encodeUtf8 raw))
+    DtOctets -> ValOctets <$> parseOctetsText raw
+    DtConcat -> ValOctets <$> parseOctetsText raw
     DtInteger -> parseIntOrEnum
     DtEnum -> parseIntOrEnum
     DtIPv4Addr -> ValIPv4 <$> parseIPv4 raw
+    DtIPv6Addr -> ValIPv6 <$> parseIPv6 raw
     DtTime ->
       case reads (T.unpack raw) of
         [(n, "")] -> Just (ValTime n)
         _ -> Nothing
-    _ -> Just (ValOctets (TE.encodeUtf8 raw))
+    _ -> ValOctets <$> parseOctetsText raw
   where
+    parseOctetsText t
+      | "0x" `T.isPrefixOf` T.toLower t = decodeHexBytes (T.drop 2 t)
+      | otherwise = Just (TE.encodeUtf8 t)
+
+    decodeHexBytes hexTxt =
+      let s = T.unpack hexTxt
+       in if even (length s) then BS.pack <$> go s else Nothing
+      where
+        go [] = Just []
+        go (a : b : rest) = do
+          hi <- hexVal a
+          lo <- hexVal b
+          ((hi * 16 + lo) :) <$> go rest
+        go [_] = Nothing
+
+        hexVal :: Char -> Maybe Word8
+        hexVal c
+          | c >= '0' && c <= '9' = Just (fromIntegral (fromEnum c - fromEnum '0'))
+          | c >= 'a' && c <= 'f' = Just (fromIntegral (10 + fromEnum c - fromEnum 'a'))
+          | c >= 'A' && c <= 'F' = Just (fromIntegral (10 + fromEnum c - fromEnum 'A'))
+          | otherwise = Nothing
+
     parseIntOrEnum =
       case lookupValueNumber aName raw dict of
         Just n -> Just (ValWord32 (fromIntegral n))

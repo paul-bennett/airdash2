@@ -198,6 +198,29 @@ dictAndCryptoTests =
         assertBool "sha256 hash verifies" (verifyPasswordHash h1 "hunter2")
         assertBool "salted-sha256 hash verifies" (verifyPasswordHash h2 "hunter2")
         assertBool "salted-sha256 rejects wrong pw" (not (verifyPasswordHash h2 "wrong"))
+    , testCase "Blast-RADIUS (CVE-2024-3596) first-AVP Message-Authenticator, validateBlastRadius, and RFC 4291 parseIPv6" $ do
+        let secret = "br-secret" :: SharedSecret
+            reqAuth = Authenticator (BS.pack [11 .. 26])
+            basePkt = Packet AccessRequest 1 reqAuth [RawAvp 1 "alice", RawAvp 33 "downstream-ps"]
+            signedPkt = finalizeRequest GB.radiusDictionary secret True basePkt
+        -- Outbound Message-Authenticator MUST be the very first attribute
+        assertBool "Message-Authenticator placed first" (isMessageAuthenticatorFirst GB.radiusDictionary signedPkt)
+        validateBlastRadius GB.radiusDictionary secret reqAuth True True signedPkt @?= Right ()
+        -- Without Message-Authenticator: rejected when requireMa=True OR when limitProxyState=True with Proxy-State
+        validateBlastRadius GB.radiusDictionary secret reqAuth True False basePkt @?= Left CryptoMissingMessageAuthenticator
+        validateBlastRadius GB.radiusDictionary secret reqAuth False True basePkt @?= Left CryptoMissingMessageAuthenticator
+        -- Legacy inbound packet with Message-Authenticator at the END still verifies cleanly
+        let legacyEnd = Packet AccessRequest 1 reqAuth [RawAvp 1 "alice", RawAvp 80 (BS.replicate 16 0)]
+            mac = computeMessageAuthenticator GB.radiusDictionary secret reqAuth legacyEnd
+            legacySigned = Packet AccessRequest 1 reqAuth [RawAvp 1 "alice", RawAvp 80 mac]
+        assertBool "Legacy trailing Message-Authenticator verifies" (verifyMessageAuthenticator GB.radiusDictionary secret reqAuth legacySigned)
+        -- RFC 4291 parseIPv6 canonical equivalence & IPv4-mapped support
+        parseIPv6 "2001:0db8:0000:0000::1" @?= parseIPv6 "2001:db8::1"
+        parseIPv6 "[::1]" @?= parseIPv6 "0:0:0:0:0:0:0:1"
+        parseIPv6 "fe80::1%eth0" @?= parseIPv6 "fe80::1"
+        parseIPv6 "::ffff:192.0.2.1" @?= parseIPv6 "::ffff:c000:0201"
+        parseIPv6 "2001:db8:::1" @?= Nothing
+        parseIPv6 "not-an-ip" @?= Nothing
     ]
 
 extendedAndTlvTests :: TestTree

@@ -102,7 +102,7 @@ sendToUpstreamWithRetransmit ::
   TargetId ->
   RetransmitPolicy ->
   (Int -> Int -> IO ()) ->
-  (PacketId -> IO Packet) ->
+  (PacketId -> Int -> IO Packet) ->
   IO (Either Text (Packet, Int))
 sendToUpstreamWithRetransmit (UpstreamPoolManager var) tid policy onAttempt buildPkt = do
   mPool <- Map.lookup tid <$> readTVarIO var

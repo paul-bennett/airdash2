@@ -16,6 +16,11 @@ module Airdash.Server
   , serverConfigStore
   , serverPoolManager
   , serverBackendRegistry
+
+    -- * Pure RFC Validation Helpers
+  , isPacketAllowedForRole
+  , validateCoaEventTimestamp
+  , detectProxyLoop
   ) where
 
 import Control.Concurrent (threadDelay)
@@ -23,12 +28,17 @@ import Control.Concurrent.Async (Async, async, cancel)
 import Control.Concurrent.STM (TVar)
 import Control.Exception (SomeException, catch, onException)
 import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Time (UTCTime, getCurrentTime)
+import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import GHC.Clock (getMonotonicTimeNSec)
-import Network.ProtoDict.Types (Dictionary)
+import Network.ProtoDict.Compile (lookupByName)
+import Network.ProtoDict.Types (AttrDef (..), AttrOid (..), Dictionary)
+import Network.Radius'.Attribute (getAttrByName, setAttrByName)
 import Network.Radius'.Crypto
 import Network.Radius'.Types
 import Network.Radius'.Wire (decodePacket, encodePacket)
@@ -169,6 +179,7 @@ startServerWithDict dict cfg mCustomPolicy runner = do
       poolMgr <- newUpstreamPoolManager (cfgUpstreams cfg)
       health <- startHealthTracker dict poolMgr tel (cfgUpstreams cfg)
       muxRt <- newMuxRuntime poolMgr health pinCache tel
+      setMuxSecurity muxRt (cfgSecurity cfg)
 
       sweeper <- async (cacheSweeperLoop dedup pinCache)
 
@@ -217,6 +228,7 @@ reloadServer srv newCfg = do
       case res of
         Left err -> pure (Left err)
         Right gen -> do
+          setMuxSecurity (srvMux srv) (cfgSecurity newCfg)
           syncUpstreamPools (srvPoolMgr srv) (cfgUpstreams newCfg)
           pure (Right gen)
 
@@ -316,62 +328,146 @@ handleRawPacket store dedup muxRt reg tel runner transport role peer raw = do
             ]
             $ \spanCtx attrsVar -> do
               recordCounter tel "airdash.packets.received" 1 [("code", T.pack (show (pktCode pkt)))]
-              if pktCode pkt == StatusServer
-                then case handleStatusServer dict ctx pkt of
-                  Nothing -> do
-                    recordCounter tel "airdash.status_server.rejected" 1 []
-                    pure Nothing
-                  Just replyPkt -> do
-                    recordCounter tel "airdash.status_server.ok" 1 []
-                    pure (Just (encodePacket replyPkt))
-                else do
-                  let secret = cdSecret (rcClient ctx)
-                      authOk = verifyRequestAuth secret pkt
-                      authForHmac =
-                        if usesZeroAuthRequestHash (pktCode pkt)
-                          then zeroAuthenticator
-                          else pktAuthenticator pkt
-                      maOk =
-                        case validateEapSecurity dict secret authForHmac pkt of
-                          Right () -> True
-                          Left _ -> False
-                  if not (authOk && maOk)
-                    then do
-                      recordCounter tel "airdash.packets.auth_failed" 1 [("client", unClientId (cdId (rcClient ctx)))]
-                      emitLog tel (Just spanCtx) LogWarn "Packet failed authenticator or Message-Authenticator check" []
-                      pure Nothing
+              if not (isPacketAllowedForRole role (pktCode pkt))
+                then do
+                  recordCounter tel "airdash.packets.invalid_code" 1 [("code", T.pack (show (pktCode pkt))), ("role", T.pack (show role))]
+                  emitLog tel (Just spanCtx) LogDebug ("Discarded disallowed packet code " <> T.pack (show (pktCode pkt)) <> " on " <> T.pack (show role)) []
+                  pure Nothing
+                else
+                  if pktCode pkt == StatusServer
+                    then case handleStatusServer dict ctx pkt of
+                      Nothing -> do
+                        recordCounter tel "airdash.status_server.rejected" 1 []
+                        pure Nothing
+                      Just replyPkt -> do
+                        recordCounter tel "airdash.status_server.ok" 1 []
+                        pure (Just (encodePacket replyPkt))
                     else do
-                      let dKey =
-                            DedupKey
-                              { dkClientAddr = paHost peer
-                              , dkClientPort = paPort peer
-                              , dkPacketCode = codeToWord8 (pktCode pkt)
-                              , dkPacketId = pktId pkt
-                              , dkAuthenticator = unAuthenticator (pktAuthenticator pkt)
-                              }
-                      dRes <- checkAndRegister dedup dKey
-                      case dRes of
-                        DedupDuplicateInFlight -> do
-                          recordCounter tel "airdash.dedup.inflight_drop" 1 []
+                      let secCfg = cfgSecurity (rcfgRaw rcfg)
+                          secret = cdSecret (rcClient ctx)
+                          authOk = verifyRequestAuth secret pkt
+                          authForHmac =
+                            if usesZeroAuthRequestHash (pktCode pkt)
+                              then zeroAuthenticator
+                              else pktAuthenticator pkt
+                          maOk =
+                            case validateBlastRadius dict secret authForHmac (secRequireMessageAuthenticator secCfg) (secLimitProxyState secCfg) pkt of
+                              Right () -> True
+                              Left _ -> False
+                      if not (authOk && maOk)
+                        then do
+                          recordCounter tel "airdash.packets.auth_failed" 1 [("client", unClientId (cdId (rcClient ctx)))]
+                          emitLog tel (Just spanCtx) LogWarn "Packet failed authenticator or Blast-RADIUS Message-Authenticator check" []
                           pure Nothing
-                        DedupCachedReply cached -> do
-                          recordCounter tel "airdash.dedup.cache_hit" 1 []
-                          pure (Just cached)
-                        DedupNew ->
-                          ( do
-                              decision <- runner rcfg muxRt reg ctx spanCtx attrsVar pkt
-                              mReplyPkt <- realizeDecision dict (rcfgUpstreams rcfg) muxRt ctx spanCtx pkt decision
-                              tEnd <- getMonotonicTimeNSec
-                              let latMs = if tEnd >= tStart then fromIntegral (tEnd - tStart) / 1_000_000.0 else 0.0
-                              recordHistogram tel "airdash.request.duration_ms" latMs [("client", unClientId (cdId (rcClient ctx)))]
-                              case mReplyPkt of
+                        else do
+                          nowUtc <- getCurrentTime
+                          case validateCoaEventTimestamp dict (secCoaReplayWindowSec secCfg) nowUtc pkt of
+                            Left reason -> do
+                              recordCounter tel "airdash.coa.replay_rejected" 1 [("client", unClientId (cdId (rcClient ctx)))]
+                              emitLog tel (Just spanCtx) LogWarn reason []
+                              let nakCode = if pktCode pkt == DisconnectRequest then DisconnectNak else CoANak
+                                  baseNak =
+                                    either (const (Packet nakCode (pktId pkt) (pktAuthenticator pkt) [])) id $
+                                      setAttrByName dict "Error-Cause" (ValWord32 404) $
+                                        Packet nakCode (pktId pkt) (pktAuthenticator pkt) (echoInboundProxyState dict pkt [])
+                                  signedNak = finalizeResponse dict secret (pktAuthenticator pkt) (hasMessageAuthenticator dict pkt) baseNak
+                              pure (Just (encodePacket signedNak))
+                            Right () ->
+                              case detectProxyLoop dict (mrInstanceTag muxRt) (secMaxProxyHops secCfg) pkt of
+                                Just loopMsg -> do
+                                  recordCounter tel "airdash.packets.proxy_loop" 1 [("client", unClientId (cdId (rcClient ctx)))]
+                                  emitLog tel (Just spanCtx) LogWarn loopMsg []
+                                  if pktCode pkt == AccessRequest
+                                    then do
+                                      let rejAvps = echoInboundProxyState dict pkt [RawAvp 18 "RADIUS proxy loop detected"]
+                                          needMa = hasMessageAuthenticator dict pkt || secRequireMessageAuthenticator secCfg
+                                          rejPkt = finalizeResponse dict secret (pktAuthenticator pkt) needMa (Packet AccessReject (pktId pkt) (pktAuthenticator pkt) rejAvps)
+                                      pure (Just (encodePacket rejPkt))
+                                    else pure Nothing
                                 Nothing -> do
-                                  cancelDedup dedup dKey
-                                  pure Nothing
-                                Just replyPkt -> do
-                                  let encoded = encodePacket replyPkt
-                                  completeDedup dedup dKey encoded
-                                  recordCounter tel "airdash.packets.sent" 1 [("code", T.pack (show (pktCode replyPkt)))]
-                                  pure (Just encoded)
-                          )
-                            `onException` cancelDedup dedup dKey
+                                  let dKey =
+                                        DedupKey
+                                          { dkClientAddr = paHost peer
+                                          , dkClientPort = paPort peer
+                                          , dkPacketCode = codeToWord8 (pktCode pkt)
+                                          , dkPacketId = pktId pkt
+                                          , dkAuthenticator = unAuthenticator (pktAuthenticator pkt)
+                                          }
+                                  dRes <- checkAndRegister dedup dKey
+                                  case dRes of
+                                    DedupDuplicateInFlight -> do
+                                      recordCounter tel "airdash.dedup.inflight_drop" 1 []
+                                      pure Nothing
+                                    DedupCachedReply cached -> do
+                                      recordCounter tel "airdash.dedup.cache_hit" 1 []
+                                      pure (Just cached)
+                                    DedupNew ->
+                                      ( do
+                                          decision <- runner rcfg muxRt reg ctx spanCtx attrsVar pkt
+                                          mReplyPkt <- realizeDecision dict (rcfgUpstreams rcfg) muxRt ctx spanCtx pkt decision
+                                          tEnd <- getMonotonicTimeNSec
+                                          let latMs = if tEnd >= tStart then fromIntegral (tEnd - tStart) / 1_000_000.0 else 0.0
+                                          recordHistogram tel "airdash.request.duration_ms" latMs [("client", unClientId (cdId (rcClient ctx)))]
+                                          case mReplyPkt of
+                                            Nothing -> do
+                                              cancelDedup dedup dKey
+                                              pure Nothing
+                                            Just replyPkt -> do
+                                              let encoded = encodePacket replyPkt
+                                              completeDedup dedup dKey encoded
+                                              recordCounter tel "airdash.packets.sent" 1 [("code", T.pack (show (pktCode replyPkt)))]
+                                              pure (Just encoded)
+                                      )
+                                        `onException` cancelDedup dedup dKey
+
+-- | RFC 2865 §4 / RFC 2866 / RFC 5176 / RFC 6614 listener-role to packet-code validation.
+-- Silently rejects response codes on server listeners and mismatched request codes per port role.
+isPacketAllowedForRole :: ListenerRole -> PacketCode -> Bool
+isPacketAllowedForRole RoleAuth code = code `elem` [AccessRequest, StatusServer]
+isPacketAllowedForRole RoleAcct code = code `elem` [AccountingRequest, StatusServer]
+isPacketAllowedForRole RoleCoA code = code `elem` [DisconnectRequest, CoARequest, StatusServer]
+isPacketAllowedForRole RoleRadSec code =
+  code `elem` [AccessRequest, AccountingRequest, StatusServer, DisconnectRequest, CoARequest]
+
+-- | RFC 5176 §2.3 replay protection: when a @CoA-Request@ or @Disconnect-Request@ carries
+-- @Event-Timestamp@ (Attr 55) and @windowSec > 0@, verify it lies within ±@windowSec@ of @nowUtc@.
+validateCoaEventTimestamp :: Dictionary -> Int -> UTCTime -> Packet -> Either Text ()
+validateCoaEventTimestamp dict windowSec nowUtc pkt
+  | windowSec <= 0 = Right ()
+  | pktCode pkt /= CoARequest && pktCode pkt /= DisconnectRequest = Right ()
+  | otherwise =
+      case getAttrByName dict "Event-Timestamp" pkt of
+        Right (Just (ValTime ts)) -> checkWindow ts
+        Right (Just (ValWord32 ts)) -> checkWindow ts
+        _ -> Right ()
+  where
+    nowSec :: Integer
+    nowSec = floor (utcTimeToPOSIXSeconds nowUtc)
+    checkWindow ts =
+      let diff = abs (nowSec - fromIntegral ts)
+       in if diff <= fromIntegral windowSec
+            then Right ()
+            else
+              Left
+                ( "RFC 5176 Event-Timestamp outside ±"
+                    <> T.pack (show windowSec)
+                    <> "s replay window (delta="
+                    <> T.pack (show diff)
+                    <> "s)"
+                )
+
+-- | Detect RADIUS proxy routing loops by checking whether any inbound @Proxy-State@
+-- carries our own server-instance tag or whether the @Proxy-State@ hop count exceeds @maxHops@.
+detectProxyLoop :: Dictionary -> ByteString -> Int -> Packet -> Maybe Text
+detectProxyLoop dict instanceTag maxHops pkt =
+  let psCode =
+        case lookupByName "Proxy-State" dict of
+          Just AttrDef {adOid = StandardAttr w} -> w
+          _ -> 33
+      psVals = [avpValue a | a <- pktAvps pkt, avpType a == psCode]
+   in if any (instanceTag `BS.isPrefixOf`) psVals
+        then Just "Proxy loop detected: inbound Proxy-State matches local server instance tag"
+        else
+          if maxHops > 0 && length psVals > maxHops
+            then Just ("Proxy loop detected: Proxy-State hop count (" <> T.pack (show (length psVals)) <> ") exceeds max_proxy_hops (" <> T.pack (show maxHops) <> ")")
+            else Nothing

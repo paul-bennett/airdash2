@@ -10,6 +10,7 @@ module Airdash.Retransmit
   , clampToRemainingDuration
   , shouldContinueRetransmit
   , retransmitSchedulePure
+  , applyAcctDelayTime
   , sampleUnitJitter
   ) where
 
@@ -19,6 +20,9 @@ import Data.Bits (shiftL, (.|.))
 import Data.ByteString qualified as BS
 import Data.Word (Word32)
 import GHC.Generics (Generic)
+import Network.ProtoDict.Types (Dictionary)
+import Network.Radius'.Attribute (getAttrByName, setAttrByName)
+import Network.Radius'.Types (AttrValue (..), Packet (..), PacketCode (..))
 
 -- | RFC 5080 §2.2.1 RADIUS retransmission policy.
 --
@@ -26,7 +30,8 @@ import GHC.Generics (Generic)
 -- (@MRT@), maximum retransmission count (@MRC@, total transmissions including
 -- the initial send; @0@ = unlimited until @MRD@), maximum retransmission duration
 -- (@MRD@ in ms; @0@ = unlimited), exponential backoff multiplier (default @2.0@),
--- and randomized jitter fraction (default @0.1@ -> @RAND@ in @[-0.1, +0.1]@).
+-- randomized jitter fraction (default @0.1@ -> @RAND@ in @[-0.1, +0.1]@), and
+-- optional RFC 2866 §5.41 @Acct-Delay-Time@ increment on @Accounting-Request@ retries.
 data RetransmitPolicy = RetransmitPolicy
   { rpInitialTimeoutMs :: !Int
   -- ^ @IRT@: Initial retransmission timeout in milliseconds (RFC 5080 default: 2000).
@@ -40,6 +45,10 @@ data RetransmitPolicy = RetransmitPolicy
   -- ^ Multiplier per subsequent attempt (RFC 5080 default: @2.0@; set @1.0@ for constant interval).
   , rpJitterFraction :: !Double
   -- ^ Randomized jitter fraction around each interval (RFC 5080 default: @0.1@ -> ±10%).
+  , rpUpdateAcctDelayTime :: !Bool
+  -- ^ Per RFC 2866 §5.41 / RFC 5080 §2.2.1: when @True@, @Accounting-Request@ retransmits
+  -- increment @Acct-Delay-Time@ (Attr 41) by elapsed seconds, allocate a fresh @PacketId@,
+  -- and recompute the RFC 2866 Request Authenticator.
   }
   deriving stock (Eq, Show, Generic)
 
@@ -52,6 +61,7 @@ instance FromJSON RetransmitPolicy where
       <*> o .:? "max_duration_ms" .!= rpMaxDurationMs defaultRfc5080Policy
       <*> o .:? "backoff_factor" .!= rpBackoffFactor defaultRfc5080Policy
       <*> o .:? "jitter_fraction" .!= rpJitterFraction defaultRfc5080Policy
+      <*> o .:? "update_acct_delay_time" .!= rpUpdateAcctDelayTime defaultRfc5080Policy
 
 instance ToJSON RetransmitPolicy where
   toJSON rp =
@@ -62,6 +72,7 @@ instance ToJSON RetransmitPolicy where
       , "max_duration_ms" .= rpMaxDurationMs rp
       , "backoff_factor" .= rpBackoffFactor rp
       , "jitter_fraction" .= rpJitterFraction rp
+      , "update_acct_delay_time" .= rpUpdateAcctDelayTime rp
       ]
 
 -- | Standard RFC 5080 §2.2.1 defaults (@IRT=2s@, @MRT=16s@, @MRC=5@, @MRD=30s@,
@@ -75,6 +86,7 @@ defaultRfc5080Policy =
     , rpMaxDurationMs = 30000
     , rpBackoffFactor = 2.0
     , rpJitterFraction = 0.1
+    , rpUpdateAcctDelayTime = True
     }
 
 -- | Default policy for interactive CLI client usage (@IRT=2s@, 3 retries = 4 sends, @MRT=16s@, @MRD=30s@).
@@ -92,6 +104,7 @@ singleShotPolicy timeoutMs =
     , rpMaxDurationMs = 0
     , rpBackoffFactor = 1.0
     , rpJitterFraction = 0.0
+    , rpUpdateAcctDelayTime = False
     }
 
 -- | Derive an RFC 5080-compliant backoff policy from legacy @timeout_ms@ + @retries@ fields.
@@ -109,7 +122,21 @@ legacyRetriesPolicy timeoutMs retries
             , rpMaxDurationMs = 0
             , rpBackoffFactor = 2.0
             , rpJitterFraction = 0.1
+            , rpUpdateAcctDelayTime = True
             }
+
+-- | Increment @Acct-Delay-Time@ (Attr 41) on an @Accounting-Request@ by @deltaSec@
+-- per RFC 2866 §5.41. Leaves non-accounting packets or zero deltas untouched.
+applyAcctDelayTime :: Dictionary -> Word32 -> Packet -> Packet
+applyAcctDelayTime dict deltaSec pkt
+  | pktCode pkt /= AccountingRequest || deltaSec == 0 = pkt
+  | otherwise =
+      let existing =
+            case getAttrByName dict "Acct-Delay-Time" pkt of
+              Right (Just (ValWord32 w)) -> w
+              _ -> 0
+          updated = existing + deltaSec
+       in either (const pkt) id (setAttrByName dict "Acct-Delay-Time" (ValWord32 updated) pkt)
 
 -- | Compute the timeout in milliseconds for 1-based attempt @attemptNum@ per RFC 5080 §2.2.1:
 --

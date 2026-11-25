@@ -18,7 +18,8 @@ import Data.Maybe (isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
-import Data.Time (UTCTime (..), fromGregorian)
+import Data.Time (UTCTime (..), fromGregorian, getCurrentTime)
+import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import Data.Word (Word32)
 import Hedgehog
 import Hedgehog.Gen qualified as Gen
@@ -414,6 +415,7 @@ liveIntegrationTests dict =
                               ]
                           , cfgDedup = DedupConfig 16 30 1024
                           , cfgStatePin = StatePinConfig 16 60
+                          , cfgSecurity = defaultSecurityConfig
                           , cfgTelemetry =
                               TelemetryConfig
                                 { telServiceName = "airdash2-test"
@@ -592,6 +594,7 @@ liveIntegrationTests dict =
                     , cfgRoutes = []
                     , cfgDedup = defaultDedupConfig
                     , cfgStatePin = defaultStatePinConfig
+                    , cfgSecurity = defaultSecurityConfig
                     , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
                     }
                 -- Custom pure Haskell Policy using Pipeline combinators
@@ -620,6 +623,8 @@ liveIntegrationTests dict =
             stBytes @?= "pin-state-xyz"
 
             -- Round 2: follow-up request carrying State="pin-state-xyz" MUST pin directly to up-1 (up-2 NOT hit!)
+            threadDelay 30_000
+            h1Before <- readTVarIO hits1
             h2Before <- readTVarIO hits2
             let auth2 = Authenticator (BS.pack [87 .. 102])
                 req2 =
@@ -627,6 +632,8 @@ liveIntegrationTests dict =
                     Packet AccessRequest 2 auth2 [RawAvp 24 stBytes]
             resp2 <- sendUdpOnce inPort (encodePacket req2)
             pktCode resp2 @?= AccessChallenge
+            threadDelay 30_000
+            readTVarIO hits1 >>= (@?= h1Before + 1)
             readTVarIO hits2 >>= (@?= h2Before)
             stopServer srv
     , testCase "Telemetry bounded non-blocking queues drop safely when full and Sampler respects ratio" $ do
@@ -782,6 +789,7 @@ liveIntegrationTests dict =
                         ]
                     , cfgDedup = defaultDedupConfig
                     , cfgStatePin = defaultStatePinConfig
+                    , cfgSecurity = defaultSecurityConfig
                     , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True, telSampleRatio = 1.0}
                     }
             eSrv <- runServerFromConfig cfg
@@ -854,6 +862,7 @@ liveIntegrationTests dict =
                 , rpMaxDurationMs = 25000
                 , rpBackoffFactor = 2.0
                 , rpJitterFraction = 0.0
+                , rpUpdateAcctDelayTime = False
                 }
         retransmitSchedulePure p (repeat 0.0) @?= [2000, 4000, 8000, 10000, 1000]
         -- With ±10% jitter: attempt 1 at u=+1.0 -> 2200, u=-1.0 -> 1800
@@ -926,6 +935,7 @@ liveIntegrationTests dict =
                   , rpMaxDurationMs = 5000
                   , rpBackoffFactor = 1.5
                   , rpJitterFraction = 0.0
+                  , rpUpdateAcctDelayTime = False
                   }
               cfg =
                 AirdashConfig
@@ -957,6 +967,7 @@ liveIntegrationTests dict =
                       ]
                   , cfgDedup = defaultDedupConfig
                   , cfgStatePin = defaultStatePinConfig
+                    , cfgSecurity = defaultSecurityConfig
                   , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True, telSampleRatio = 1.0}
                   }
           eSrv <- runServerFromConfig cfg
@@ -999,7 +1010,7 @@ liveIntegrationTests dict =
           seenVar <- newTVarIO ([] :: [(PacketId, Authenticator)])
           bracket (startFlakyUdpUpstream dict sec 2 seenVar "client-retx-ok") (\(_, s, a) -> cancel a >> Sock.close s) $ \(flakyPort, _, _) -> do
             let target = ClientTarget "127.0.0.1" flakyPort sec TransportUDP Nothing
-                pol = RetransmitPolicy 60 300 4 5000 1.5 0.0
+                pol = RetransmitPolicy 60 300 4 5000 1.5 0.0 False
             eRes <- sendClientRequest dict target pol (Just 77) True AccessRequest [("User-Name", "flaky-user")] (\_ _ -> pure ())
             res <- either (assertFailure . T.unpack) pure eRes
             pktCode (cerResponse res) @?= AccessAccept
@@ -1031,6 +1042,7 @@ liveIntegrationTests dict =
                       ]
                   , cfgDedup = defaultDedupConfig
                   , cfgStatePin = defaultStatePinConfig
+                  , cfgSecurity = defaultSecurityConfig
                   , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
                   }
           eSrv <- runServerFromConfig cfg
@@ -1043,6 +1055,7 @@ liveIntegrationTests dict =
           Right rUdp <- sendClientRequest dict (ClientTarget "127.0.0.1" udpPort sec TransportUDP Nothing) pol Nothing True AccessRequest [("User-Name", "carol@client.example"), ("User-Password", "carol-pw")] (\_ _ -> pure ())
           pktCode (cerResponse rUdp) @?= AccessAccept
           cerResponseAuthValid rUdp @?= True
+          cerResponseCodeValid rUdp @?= True
           let jsonOut = formatResponseJson dict sec (pktAuthenticator (cerRequest rUdp)) rUdp
           assertBool "JSON output parses cleanly" (isJust (Aeson.decode (BL.fromStrict jsonOut) :: Maybe Aeson.Value))
 
@@ -1066,6 +1079,7 @@ liveIntegrationTests dict =
                 , cfgRoutes = []
                 , cfgDedup = defaultDedupConfig
                 , cfgStatePin = defaultStatePinConfig
+                , cfgSecurity = defaultSecurityConfig
                 , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
                 }
             ioHandler :: CustomDbEffect a -> IO a
@@ -1084,7 +1098,7 @@ liveIntegrationTests dict =
         eSrv <- runServerWithPolicyExt cfg ioHandler pol
         srv <- either (assertFailure . T.unpack) pure eSrv
         let port = serverBoundPorts srv Map.! "udp-ex"
-            retx = RetransmitPolicy 80 200 3 3000 1.0 0.0
+            retx = RetransmitPolicy 80 200 3 3000 1.0 0.0 False
         -- Attempt 1 throws -> server cancels DedupInFlight -> client retransmits identical 5-tuple -> attempt 2 succeeds!
         eRes <- sendClientRequest dict (ClientTarget "127.0.0.1" port sec TransportUDP Nothing) retx (Just 91) True AccessRequest [("User-Name", "retry-user")] (\_ _ -> pure ())
         res <- either (assertFailure . T.unpack) pure eRes
@@ -1092,6 +1106,193 @@ liveIntegrationTests dict =
         cerAttempts res @?= 2
         getAttrByName dict "Reply-Message" (cerResponse res) @?= Right (Just (ValText "ok-777"))
         stopServer srv
+    , testCase "Pure RFC hardening (role/code matrix, CoA Event-Timestamp window, proxy loop detection, IPv6 CIDR, Proxy-State echo, Acct-Delay-Time, 4096B cap)" $ do
+        -- 1. Listener role <-> packet code matrix
+        assertBool "RoleAuth allows AccessRequest" (isPacketAllowedForRole RoleAuth AccessRequest)
+        assertBool "RoleAuth allows StatusServer" (isPacketAllowedForRole RoleAuth StatusServer)
+        assertBool "RoleAuth rejects AccountingRequest" (not (isPacketAllowedForRole RoleAuth AccountingRequest))
+        assertBool "RoleAuth rejects AccessAccept" (not (isPacketAllowedForRole RoleAuth AccessAccept))
+        assertBool "RoleAcct allows AccountingRequest" (isPacketAllowedForRole RoleAcct AccountingRequest)
+        assertBool "RoleAcct rejects AccessRequest" (not (isPacketAllowedForRole RoleAcct AccessRequest))
+        assertBool "RoleCoA allows CoARequest & DisconnectRequest" (isPacketAllowedForRole RoleCoA CoARequest && isPacketAllowedForRole RoleCoA DisconnectRequest)
+        assertBool "RoleRadSec allows all request codes" (all (isPacketAllowedForRole RoleRadSec) [AccessRequest, AccountingRequest, StatusServer, CoARequest, DisconnectRequest])
+        assertBool "RoleRadSec rejects AccessAccept" (not (isPacketAllowedForRole RoleRadSec AccessAccept))
+
+        -- 2. RFC 5176 Event-Timestamp replay window
+        let nowSec = floor (utcTimeToPOSIXSeconds sampleTime) :: Word32
+            mkCoa ts = either (error . show) id (setAttrByName dict "Event-Timestamp" (ValTime ts) (Packet CoARequest 1 zeroAuthenticator []))
+        validateCoaEventTimestamp dict 300 sampleTime (mkCoa nowSec) @?= Right ()
+        validateCoaEventTimestamp dict 300 sampleTime (mkCoa (nowSec - 250)) @?= Right ()
+        assertBool "Stale CoA (>300s old) rejected" (either (const True) (const False) (validateCoaEventTimestamp dict 300 sampleTime (mkCoa (nowSec - 600))))
+        assertBool "Future CoA (>300s ahead) rejected" (either (const True) (const False) (validateCoaEventTimestamp dict 300 sampleTime (mkCoa (nowSec + 600))))
+
+        -- 3. Proxy loop detection (instance tag & max hops)
+        let instTag = "AD2:deadbeef:"
+            loopPkt = Packet AccessRequest 1 zeroAuthenticator [RawAvp 33 (instTag <> "abc")]
+            hopPkt = Packet AccessRequest 1 zeroAuthenticator (replicate 5 (RawAvp 33 "other-proxy"))
+        assertBool "Detects own instance tag" (isJust (detectProxyLoop dict instTag 16 loopPkt))
+        assertBool "Detects max_proxy_hops overflow" (isJust (detectProxyLoop dict instTag 4 hopPkt))
+        detectProxyLoop dict instTag 5 hopPkt @?= Nothing
+
+        -- 4. IPv6 CIDR & canonical IPv6 matching
+        assertBool "IPv6 ::/0 wildcard" (addressMatches "::/0" "2001:db8::42")
+        assertBool "Canonical IPv6 exact match" (addressMatches "2001:0db8::0001" "2001:db8::1")
+        assertBool "IPv6 /32 CIDR match" (addressMatches "2001:db8::/32" "2001:db8:abcd::1")
+        assertBool "IPv6 /32 CIDR non-match" (not (addressMatches "2001:db8::/32" "2001:db9::1"))
+        assertBool "IPv6 /128 exact CIDR" (addressMatches "::1/128" "0:0:0:0:0:0:0:1")
+
+        -- 5. Proxy-State echo on end-server replies (preserves order & idempotent)
+        let psReq = Packet AccessRequest 1 zeroAuthenticator [RawAvp 33 "hop-1", RawAvp 1 "u", RawAvp 33 "hop-2"]
+            echoed = echoInboundProxyState dict psReq [RawAvp 18 "ok"]
+        echoed @?= [RawAvp 18 "ok", RawAvp 33 "hop-1", RawAvp 33 "hop-2"]
+        echoInboundProxyState dict psReq echoed @?= echoed
+
+        -- 6. Acct-Delay-Time increment
+        let acct0 = Packet AccountingRequest 1 zeroAuthenticator []
+            acct1 = applyAcctDelayTime dict 3 acct0
+            acct2 = applyAcctDelayTime dict 5 acct1
+        getAttrByName dict "Acct-Delay-Time" acct1 @?= Right (Just (ValWord32 3))
+        getAttrByName dict "Acct-Delay-Time" acct2 @?= Right (Just (ValWord32 8))
+
+        -- 7. Outbound 4096-byte guard in buildClientRequest
+        let hugeAttrs = replicate 25 ("Reply-Message", T.replicate 200 "A")
+        assertBool "Oversized >4096B crafted packet rejected" (either (const True) (const False) (buildClientRequest dict (SharedSecret "s") AccessRequest 1 zeroAuthenticator False hugeAttrs))
+    , testCase "Live RFC Hardening (Blast-RADIUS, End-Server Proxy-State echo, CoA Replay NAK, Proxy Loop, Reject Delay, Acct-Delay-Time retry)" $ do
+        let sec = SharedSecret "hardened-sec"
+            cfg =
+              AirdashConfig
+                { cfgDictionaries = []
+                , cfgListeners =
+                    [ ListenerConfig "udp-auth-h" "127.0.0.1" 0 TransportUDP RoleAuth Nothing
+                    , ListenerConfig "udp-coa-h" "127.0.0.1" 0 TransportUDP RoleCoA Nothing
+                    ]
+                , cfgClients = [ClientDef (ClientId "c-h") "C Hardened" "127.0.0.1" sec]
+                , cfgUpstreams = []
+                , cfgBackends = []
+                , cfgRoutes =
+                    [ RouteConfig "accept-ok" (RouteMatchConfig (Just ["access-request"]) Nothing (Just "ok.example") Nothing [] Map.empty) [] (ActionAccept [AttrMutation "set" "Reply-Message" (Just "OK")])
+                    , RouteConfig "reject-bad" (RouteMatchConfig (Just ["access-request"]) Nothing (Just "bad.example") Nothing [] Map.empty) [] (ActionReject [AttrMutation "set" "Reply-Message" (Just "Denied")])
+                    , RouteConfig "coa-ok" (RouteMatchConfig (Just ["coa-request"]) Nothing Nothing Nothing [] Map.empty) [] (ActionAccept [])
+                    ]
+                , cfgDedup = defaultDedupConfig
+                , cfgStatePin = defaultStatePinConfig
+                , cfgSecurity =
+                    defaultSecurityConfig
+                      { secRequireMessageAuthenticator = True
+                      , secLimitProxyState = True
+                      , secCoaReplayWindowSec = 300
+                      , secRejectDelayMs = 60
+                      , secMaxProxyHops = 2
+                      }
+                , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                }
+        eSrv <- runServerFromConfig cfg
+        srv <- either (assertFailure . T.unpack) pure eSrv
+        let authPort = serverBoundPorts srv Map.! "udp-auth-h"
+            coaPort = serverBoundPorts srv Map.! "udp-coa-h"
+            pol = singleShotPolicy 2000
+
+        -- 1. End-server Access-Accept echoes inbound Proxy-State AVPs in exact order AND puts Message-Authenticator first (Blast-RADIUS)!
+        Right rOk <-
+          sendClientRequest
+            dict
+            (ClientTarget "127.0.0.1" authPort sec TransportUDP Nothing)
+            pol
+            (Just 10)
+            True
+            AccessRequest
+            [("User-Name", "u@ok.example"), ("Proxy-State", "0x686f7031"), ("Proxy-State", "0x686f7032")]
+            (\_ _ -> pure ())
+        pktCode (cerResponse rOk) @?= AccessAccept
+        assertBool "Response places Message-Authenticator first (Blast-RADIUS)" (isMessageAuthenticatorFirst dict (cerResponse rOk))
+        [avpValue a | a <- pktAvps (cerResponse rOk), avpType a == 33] @?= ["hop1", "hop2"]
+
+        -- 2. Blast-RADIUS: unsigned Access-Request rejected (times out since silently discarded)
+        eUnsigned <-
+          sendClientRequest
+            dict
+            (ClientTarget "127.0.0.1" authPort sec TransportUDP Nothing)
+            (singleShotPolicy 120)
+            (Just 11)
+            False
+            AccessRequest
+            [("User-Name", "u@ok.example")]
+            (\_ _ -> pure ())
+        assertBool "Unsigned Access-Request silently discarded when require_message_authenticator=true" (either (const True) (const False) eUnsigned)
+
+        -- 3. Proxy loop detection (3 Proxy-State AVPs > max_proxy_hops=2) returns Access-Reject with loop message
+        Right rLoop <-
+          sendClientRequest
+            dict
+            (ClientTarget "127.0.0.1" authPort sec TransportUDP Nothing)
+            pol
+            (Just 12)
+            True
+            AccessRequest
+            [("User-Name", "u@ok.example"), ("Proxy-State", "0x31"), ("Proxy-State", "0x32"), ("Proxy-State", "0x33")]
+            (\_ _ -> pure ())
+        pktCode (cerResponse rLoop) @?= AccessReject
+        getAttrByName dict "Reply-Message" (cerResponse rLoop) @?= Right (Just (ValText "RADIUS proxy loop detected"))
+
+        -- 4. Configurable Access-Reject delay (secRejectDelayMs = 60ms)
+        Right rRej <-
+          sendClientRequest
+            dict
+            (ClientTarget "127.0.0.1" authPort sec TransportUDP Nothing)
+            pol
+            (Just 13)
+            True
+            AccessRequest
+            [("User-Name", "u@bad.example")]
+            (\_ _ -> pure ())
+        pktCode (cerResponse rRej) @?= AccessReject
+        assertBool ("Expected Access-Reject delay >= 50ms, got " <> show (cerElapsedMs rRej)) (cerElapsedMs rRej >= 50.0)
+
+        -- 5. RFC 5176 CoA stale Event-Timestamp -> CoA-NAK with Error-Cause = 404 (Invalid-Request)
+        nowUtc <- getCurrentTime
+        let staleTs = T.pack (show ((floor (utcTimeToPOSIXSeconds nowUtc) :: Int) - 600))
+        Right rStaleCoa <-
+          sendClientRequest
+            dict
+            (ClientTarget "127.0.0.1" coaPort sec TransportUDP Nothing)
+            pol
+            (Just 14)
+            False
+            CoARequest
+            [("User-Name", "u@ok.example"), ("Event-Timestamp", staleTs)]
+            (\_ _ -> pure ())
+        pktCode (cerResponse rStaleCoa) @?= CoANak
+        getAttrByName dict "Error-Cause" (cerResponse rStaleCoa) @?= Right (Just (ValWord32 404))
+
+        stopServer srv
+
+        -- 6. RFC 2866 §5.41 Acct-Delay-Time update on Accounting-Request retransmit (fresh PacketId & valid RFC 2866 auth)
+        acctSeen <- newTVarIO ([] :: [Packet])
+        bracket (startFlakyAcctUpstream dict sec 1 acctSeen) (\(_, s, a) -> cancel a >> Sock.close s) $ \(acctPort, _, _) -> do
+          let acctPol = RetransmitPolicy 60 200 3 3000 1.0 0.0 True
+          Right rAcct <-
+            sendClientRequest
+              dict
+              (ClientTarget "127.0.0.1" acctPort sec TransportUDP Nothing)
+              acctPol
+              (Just 20)
+              False
+              AccountingRequest
+              [("Acct-Status-Type", "Start"), ("Acct-Session-Id", "sess-1")]
+              (\_ _ -> pure ())
+          pktCode (cerResponse rAcct) @?= AccountingResponse
+          cerAttempts rAcct @?= 2
+          arrivals <- readTVarIO acctSeen
+          case arrivals of
+            [p1, p2] -> do
+              pktId p1 @?= 20
+              pktId p2 @?= 21
+              assertBool "Retry Accounting-Request carries valid RFC 2866 Request Authenticator" (verifyRequestAuth sec p2)
+              assertBool "Retry Accounting-Request incremented Acct-Delay-Time >= 1" $
+                case getAttrByName dict "Acct-Delay-Time" p2 of
+                  Right (Just (ValWord32 d)) -> d >= 1
+                  _ -> False
+            other -> assertFailure ("Expected 2 accounting arrivals, got " <> show (length other))
     ]
 
 waitUntil :: Int -> IO Bool -> IO ()
@@ -1449,6 +1650,36 @@ startFlakyUdpUpstream dict secret dropFirstN seenVar msg = do
             pure (length next)
           when (cnt > dropFirstN) $
             SB.sendAllTo sock (encodePacket (mockReplyFor dict secret False msg req)) peer
+              `catch` (\(_ :: SomeException) -> pure ())
+        Left _ -> pure ()
+      loop sock
+
+startFlakyAcctUpstream ::
+  Dictionary ->
+  SharedSecret ->
+  Int ->
+  TVar [Packet] ->
+  IO (Int, Socket, Async ())
+startFlakyAcctUpstream dict secret dropFirstN seenVar = do
+  let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Datagram}
+  ai <- resolveAddrOne hints "127.0.0.1" "0"
+  sock <- Sock.openSocket ai
+  Sock.bind sock (addrAddress ai)
+  port <- fromIntegral <$> Sock.socketPort sock
+  worker <- async (loop sock)
+  pure (port, sock, worker)
+  where
+    loop sock = do
+      (raw, peer) <- SB.recvFrom sock 4096
+      case decodePacket raw of
+        Right req -> do
+          cnt <- atomically $ do
+            cur <- readTVar seenVar
+            let next = cur <> [req]
+            writeTVar seenVar next
+            pure (length next)
+          when (cnt > dropFirstN) $
+            SB.sendAllTo sock (encodePacket (mockReplyFor dict secret False "acct-ok" req)) peer
               `catch` (\(_ :: SomeException) -> pure ())
         Left _ -> pure ()
       loop sock
