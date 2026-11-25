@@ -1,0 +1,101 @@
+# Airdash2 Development Roadmap
+
+This roadmap organizes the open GitHub issues for [`paul-bennett/airdash2`](https://github.com/paul-bennett/airdash2/issues) into delivery phases aligned with Airdash2's core identity as a high-performance, functional-core multiplexing RADIUS proxy, RadSec edge gateway, and extensible AAA platform. It also explicitly documents issues evaluated as out of scope / not worth pursuing.
+
+```mermaid
+flowchart LR
+    P1["Phase 1: Production Proxy & Ops (#2, #3, #17, #22)"]
+    P2["Phase 2: Modern RadSec & RADIUS/1.1 (#7, #20, #8, #18, #19)"]
+    P3["Phase 3: Carrier Accounting & CoA (#14, #13, #21, #23)"]
+    P4["Phase 4: Roaming Federations (#6, #24, #5, #25)"]
+    P5["Phase 5: Local EAP IdP - Optional (#9, #10)"]
+
+    P1 --> P2
+    P2 --> P3
+    P2 --> P4
+    P2 -.-> P5
+```
+
+---
+
+## Completed Baseline
+
+Before Phase 1, Airdash2 already implements:
+- **Core RADIUS & Security:** RFC 2865, 2866, 2867, 2868, 2869, 2548 (`encrypt=2` re-keying), 3162, 3579 (proxy/MA/`EAP-Message`), 4291, 4372, 4675, 4818, 5080 (retransmit policy & 5-tuple sharded dedup), 5176 (proxy/fan-out/`Event-Timestamp` replay), 5580, 5997 (`Status-Server` inbound & outbound health state machine), 6613 (TCP), 6614 (RadSec TLS/TCP with X.509 mTLS CA chain validation & zero-downtime dynamic cert reload), 6911, 6929 (Extended/Long-Extended/EVS/nested TLV), 7268, 7542 (NAI), 8044, and Blast-RADIUS (CVE-2024-3596).
+- **Hardening & Operations:** Bounded global/per-connection concurrency, Slowloris/TLS handshake timeouts, per-client token-bucket rate limiting, salted `O(log N)` dedup & challenge-pinning caches, `ConnRegistry` graceful shutdown, native OTLP/HTTP JSON observability, and `airdash2-client`.
+
+---
+
+## Phase 1 — Production Proxy & Observability Essentials
+
+*Highest immediate ROI; makes Airdash2 drop-in ready for production proxy and gateway deployments.*
+
+| Issue | Scope | Rationale |
+|---|---|---|
+| [#2](https://github.com/paul-bennett/airdash2/issues/2) | Weighted & consistent-hash load-balancing `Policy` combinators | Core proxy primitive for sticky scale-out routing; pure `RadiusM` + YAML, low risk. |
+| [#3](https://github.com/paul-bennett/airdash2/issues/3) | Prometheus `/metrics` scrape endpoint & OTLP/gRPC exporter | Prometheus `/metrics` is table-stakes for Kubernetes/Grafana ops alongside existing OTLP/HTTP. |
+| [#17](https://github.com/paul-bennett/airdash2/issues/17) | Bundle additional standard RFC & vendor dictionaries (Cisco, Juniper, Aruba, 3GPP, Mikrotik, RFC 4849/5607/6519/6572/8045/8559/9445) | Zero runtime complexity; eliminates manual dictionary setup for common NAS hardware. |
+| [#22](https://github.com/paul-bennett/airdash2/issues/22) | `draft-ietf-radext-deprecating-radius` strict post-Blast-RADIUS hardening profile | Small incremental addition to `SecurityConfig` (strict MA on Acct/CoA, weak-secret warnings in `--check-config`, UDP-disable switch). |
+
+---
+
+## Phase 2 — Modern RadSec & Next-Gen Transport *(Flagship Differentiator)*
+
+*Positions Airdash2 ahead of legacy RADIUS servers on modern TLS, FIPS-140 compliance, and high-concurrency stream transport.*
+
+| Issue | Scope | Rationale |
+|---|---|---|
+| [#7](https://github.com/paul-bennett/airdash2/issues/7) | RadSec/TLS extensions: CRL/OCSP revocation, cert-based client identity (CN/SAN/fingerprint), ALPN, and RFC 9813 TLS-PSK | Foundational TLS plumbing required by `#18`, `#20`, and `#6`. |
+| [#20](https://github.com/paul-bennett/airdash2/issues/20) | `draft-ietf-radext-radiusdtls-bis` & RFC 9325 unified Standards-Track RadSec compliance | Standards-track RadSec readiness (RFC 5280 SAN checks, BCP 195 cipher audit, anti-downgrade). |
+| [#8](https://github.com/paul-bennett/airdash2/issues/8) | RFC 7930: Larger TCP/RadSec packets (>4096B) & `Protocol-Error` (Code 52) | Removes the 4 KiB ceiling for large certs and authorization payloads on stream transports. |
+| [#18](https://github.com/paul-bennett/airdash2/issues/18) | **RFC 9765 (RADIUS/1.1)** via ALPN `radius/1.1` over TLS 1.3 | Removes MD5 completely (FIPS-140 compliant) and upgrades 8-bit `PacketId` → 32-bit Token (up to $2^{32}$ in-flight per connection). |
+| [#19](https://github.com/paul-bennett/airdash2/issues/19) | **`draft-ietf-radext-reverse-coa`**: Reverse CoA/Disconnect over existing RadSec TLS connections | Fits naturally onto full-duplex `runStreamServerLoop` and solves NAT/firewall CoA traversal. |
+
+---
+
+## Phase 3 — Carrier / ISP Accounting & Dynamic Authorization
+
+*Adds stateful carrier/BNG operational workflows on top of the Phase 2 transport layer.*
+
+| Issue | Scope | Rationale |
+|---|---|---|
+| [#14](https://github.com/paul-bennett/airdash2/issues/14) | RFC 2866 durable disk-backed accounting detail log & store-and-forward queue | Prevents billing record loss during prolonged upstream/DB outages with `Acct-Delay-Time` replay. |
+| [#13](https://github.com/paul-bennett/airdash2/issues/13) | RFC 5176 accounting session tracking table & `Authorize-Only` CoA/Disconnect origination | Enables session-targeted CoA/Disconnect origination (pairing directly with `#19` Reverse CoA). |
+| [#21](https://github.com/paul-bennett/airdash2/issues/21) | RFC 8559 Dynamic Authorization Proxying (`Operator-NAS-Identifier`, multi-hop CoA routing) | Standardizes multi-hop CoA routing and error NAKs across proxy chains. |
+| [#23](https://github.com/paul-bennett/airdash2/issues/23) | RFC 9445 (DHCP-configured services) & RFC 8045 (CGNAT IP port reporting) | Typed codecs & helpers for ISP/BNG deployments (builds on `#17`). |
+
+---
+
+## Phase 4 — Roaming Federations (eduroam & WBA OpenRoaming)
+
+*Builds multi-organization roaming support once Phase 2 RadSec hardening is complete.*
+
+| Issue | Scope | Rationale |
+|---|---|---|
+| [#6](https://github.com/paul-bennett/airdash2/issues/6) | RFC 7585 Dynamic Peer Discovery (DNS NAPTR/SRV) | Depends on `#7`/`#20`/`#22` (SAN validation + realm filtering prior to DNS lookups). |
+| [#24](https://github.com/paul-bennett/airdash2/issues/24) | WBA OpenRoaming / Passpoint & eduroam federation policy profiles (RFC 4372 CUI, RFC 5580 `Operator-Name`) | Reusable federation policies & example configs on top of `#6` and RadSec. |
+| [#5](https://github.com/paul-bennett/airdash2/issues/5) | RFC 7360 RADIUS over DTLS | Needed for full `radiusdtls-bis` parity, though lower urgency than TLS/TCP + RADIUS/1.1 (requires evaluating Haskell DTLS library maturity). |
+| [#25](https://github.com/paul-bennett/airdash2/issues/25) | RADEXT `Status-Realm` & standardized multi-hop loop prevention | Defer until the IETF RADEXT working group draft stabilizes into an RFC. |
+
+---
+
+## Phase 5 — Full Standalone 802.1X / EAP Identity Server *(Optional Track)*
+
+*High implementation and maintenance cost — only pursue if Airdash2 is intended to replace FreeRADIUS/ISE as a standalone 802.1X EAP IdP rather than focusing on proxying, RadSec gatewaying, and PAP/CHAP/REST end-server authentication.*
+
+| Issue | Scope | Notes |
+|---|---|---|
+| [#9](https://github.com/paul-bennett/airdash2/issues/9) | Local EAP termination (RFC 9190 EAP-TLS 1.3, RFC 9930 TEAP v1, EAP-TTLS, PEAP) | Significant state-machine & TLS-tunneling complexity; prioritize EAP-TLS 1.3 & TEAP v1 if built. |
+| [#10](https://github.com/paul-bennett/airdash2/issues/10) | Local MS-CHAPv2 authentication & MPPE key derivation | Only worthwhile as an inner method for `#9` (PEAP/TTLS). **Skip MS-CHAPv1** (cryptographically broken). |
+
+---
+
+## Not Worth Considering *(Out of Scope / Recommended `wontfix`)*
+
+| Issue | Rationale |
+|---|---|
+| [#11](https://github.com/paul-bennett/airdash2/issues/11) — RFC 5090 (HTTP Digest Authentication over RADIUS) | Obsolete mid-2000s SIP/Kamailio spec with negligible modern usage; replaced by OAuth2/OIDC or direct SIP auth. |
+| [#12](https://github.com/paul-bennett/airdash2/issues/12) — RFC 7499 (Multi-Packet UDP Fragmentation) | Almost zero real-world NAS/server adoption, introduces stateful UDP reassembly DoS risk, and its problem is strictly better solved by **RFC 7930 (`#8`)** over TCP/RadSec. |
+| [#15](https://github.com/paul-bennett/airdash2/issues/15) — RFC 7055 (GSS-API / ABFAB / Moonshot) | Effectively abandoned academic federation experiment; superseded by OIDC/SAML and OpenRoaming. |
+| [#16](https://github.com/paul-bennett/airdash2/issues/16) — RFC 4668–4673 (RADIUS SNMP MIBs) | Legacy monitoring protocol; native OTLP + Prometheus `/metrics` (`#3`) cover modern observability cleanly, and external Prometheus/OTel-to-SNMP bridges exist if legacy SNMP polling is ever required. |
+| [#4](https://github.com/paul-bennett/airdash2/issues/4) — Non-RADIUS protocols in `proto-dict` (DIAMETER, TACACS+, DHCP) | Scope creep for this repository. `proto-dict` is already cleanly decoupled if reused externally, and RADIUS-carried DHCP options are already handled by `#17`/`#23`. |
