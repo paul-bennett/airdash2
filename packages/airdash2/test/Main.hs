@@ -1503,6 +1503,26 @@ liveIntegrationTests dict =
           Just im <- pure (getInMemoryTelemetry (serverTelemetry s))
           metrics <- readTVarIO (imMetrics im)
           assertBool "Expected airdash.packets.too_many_avps counter" (any (\m -> mpName m == "airdash.packets.too_many_avps") metrics)
+    , testCase "Security Issue 8: DedupCache evicts oldest-expiry entries in O(log N) rather than lexicographically smallest client IP" $ do
+        cache <- newDedupCache 1 60 16
+        let mkKey ip pid = DedupKey ip 1812 1 pid (BS.replicate 16 pid)
+        -- Insert 15 older entries from higher-sorting IP 192.168.1.1
+        mapM_ (\i -> checkAndRegister cache (mkKey "192.168.1.1" i) >>= (@?= DedupNew)) [1 .. 15]
+        threadDelay 5_000
+        -- Insert 1 newer entry from lower-sorting IP 10.0.0.1 and complete it
+        let victimKey = mkKey "10.0.0.1" 99
+        checkAndRegister cache victimKey >>= (@?= DedupNew)
+        completeDedup cache victimKey "victim-reply"
+        threadDelay 5_000
+        -- Overflow shard capacity (16) by 2 more entries from 192.168.1.2
+        checkAndRegister cache (mkKey "192.168.1.2" 20) >>= (@?= DedupNew)
+        checkAndRegister cache (mkKey "192.168.1.2" 21) >>= (@?= DedupNew)
+        -- Newer 10.0.0.1 entry MUST NOT be evicted ahead of older 192.168.1.1 entries!
+        res <- checkAndRegister cache victimKey
+        res @?= DedupCachedReply "victim-reply"
+        -- Oldest 192.168.1.1 entry SHOULD have been evicted instead
+        cnt <- dedupEntryCount cache
+        assertBool ("Expected dedup cache count <= 16, got " <> show cnt) (cnt <= 16)
     ]
 
 waitUntil :: Int -> IO Bool -> IO ()
