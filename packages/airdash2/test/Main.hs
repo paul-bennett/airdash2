@@ -6,7 +6,7 @@ module Main (main) where
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, async, cancel, mapConcurrently)
 import Control.Concurrent.STM
-import Control.Exception (SomeException, bracket, catch)
+import Control.Exception (SomeException, bracket, catch, try)
 import Control.Monad (when)
 import Data.Aeson qualified as Aeson
 import Data.ByteString (ByteString)
@@ -1826,6 +1826,185 @@ liveIntegrationTests dict =
                 metrics <- readTVarIO (imMetrics im)
                 assertBool "Expected airdash.tls.reloaded counter" (any (\m -> mpName m == "airdash.tls.reloaded") metrics)
                 assertBool "Expected airdash.tls.reload_failed counter from step 2" (any (\m -> mpName m == "airdash.tls.reload_failed") metrics)
+    , testCase "Issue #1: RadSec mTLS validates client certificate chain against tls.ca_file and supports live CA rotation" $
+        withSystemTempDirectory "airdash2-mtls-verify" $ \tmpDir -> do
+          let mkCa caCert caKey cn =
+                callProcess
+                  "openssl"
+                  [ "req"
+                  , "-x509"
+                  , "-newkey"
+                  , "rsa:2048"
+                  , "-nodes"
+                  , "-keyout"
+                  , caKey
+                  , "-out"
+                  , caCert
+                  , "-days"
+                  , "1"
+                  , "-subj"
+                  , "/CN=" <> cn
+                  , "-addext"
+                  , "basicConstraints=critical,CA:TRUE"
+                  , "-addext"
+                  , "keyUsage=critical,keyCertSign,cRLSign"
+                  ]
+              mkSignedClient caCert caKey cliCert cliKey cn = do
+                let csrPath = cliCert <> ".csr"
+                    extPath = cliCert <> ".ext"
+                BS8.writeFile extPath "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\n"
+                callProcess
+                  "openssl"
+                  [ "req"
+                  , "-new"
+                  , "-newkey"
+                  , "rsa:2048"
+                  , "-nodes"
+                  , "-keyout"
+                  , cliKey
+                  , "-out"
+                  , csrPath
+                  , "-subj"
+                  , "/CN=" <> cn
+                  ]
+                callProcess
+                  "openssl"
+                  [ "x509"
+                  , "-req"
+                  , "-in"
+                  , csrPath
+                  , "-CA"
+                  , caCert
+                  , "-CAkey"
+                  , caKey
+                  , "-CAcreateserial"
+                  , "-out"
+                  , cliCert
+                  , "-days"
+                  , "1"
+                  , "-extfile"
+                  , extPath
+                  ]
+              ca1Cert = tmpDir </> "ca1.crt"
+              ca1Key = tmpDir </> "ca1.key"
+              ca2Cert = tmpDir </> "ca2.crt"
+              ca2Key = tmpDir </> "ca2.key"
+              activeCa = tmpDir </> "active-ca.crt"
+              cli1Cert = tmpDir </> "cli1.crt"
+              cli1Key = tmpDir </> "cli1.key"
+              cli2Cert = tmpDir </> "cli2.crt"
+              cli2Key = tmpDir </> "cli2.key"
+              rogueCert = tmpDir </> "rogue.crt"
+              rogueKey = tmpDir </> "rogue.key"
+              srvCert = tmpDir </> "srv.crt"
+              srvKey = tmpDir </> "srv.key"
+
+          let mkSelfSignedLeaf leafCert leafKey cn =
+                callProcess
+                  "openssl"
+                  [ "req"
+                  , "-x509"
+                  , "-newkey"
+                  , "rsa:2048"
+                  , "-nodes"
+                  , "-keyout"
+                  , leafKey
+                  , "-out"
+                  , leafCert
+                  , "-days"
+                  , "1"
+                  , "-subj"
+                  , "/CN=" <> cn
+                  , "-addext"
+                  , "basicConstraints=CA:FALSE"
+                  , "-addext"
+                  , "keyUsage=digitalSignature,keyEncipherment"
+                  ]
+          mkCa ca1Cert ca1Key "Airdash Test CA 1"
+          mkCa ca2Cert ca2Key "Airdash Test CA 2"
+          mkSignedClient ca1Cert ca1Key cli1Cert cli1Key "client-1.local"
+          mkSignedClient ca2Cert ca2Key cli2Cert cli2Key "client-2.local"
+          mkSelfSignedLeaf rogueCert rogueKey "Rogue Self-Signed Client"
+          mkSelfSignedLeaf srvCert srvKey "127.0.0.1"
+          BS.readFile ca1Cert >>= BS.writeFile activeCa
+
+          let radsecSec = SharedSecret "radsec"
+              cfg =
+                AirdashConfig
+                  { cfgDictionaries = []
+                  , cfgListeners =
+                      [ ListenerConfig
+                          "radsec-mtls"
+                          "127.0.0.1"
+                          0
+                          TransportRadSec
+                          RoleRadSec
+                          (Just (TlsConfig (Just srvCert) (Just srvKey) (Just activeCa) True False Nothing))
+                      ]
+                  , cfgClients = [ClientDef (ClientId "mtls-cli") "mTLS Client" "127.0.0.1/32" radsecSec]
+                  , cfgUpstreams = []
+                  , cfgBackends = []
+                  , cfgRoutes = []
+                  , cfgDedup = defaultDedupConfig
+                  , cfgStatePin = defaultStatePinConfig
+                  , cfgSecurity = defaultSecurityConfig
+                  , cfgTelemetry = defaultTelemetryConfig
+                  }
+              tryRadSecRequest port mCliCertKey pid = do
+                let tlsCfg =
+                      case mCliCertKey of
+                        Just (c, k) -> TlsConfig (Just c) (Just k) Nothing False True (Just "127.0.0.1")
+                        Nothing -> TlsConfig Nothing Nothing Nothing False True (Just "127.0.0.1")
+                Right tlsParams <- buildClientTlsParams "127.0.0.1" port (Just tlsCfg)
+                let hints = Sock.defaultHints {addrSocketType = Stream}
+                ai <- resolveAddrOne hints "127.0.0.1" (show port)
+                try $ do
+                  sock <- Sock.openSocket ai
+                  bracket (pure sock) (\s -> Sock.close s `catch` (\(_ :: SomeException) -> pure ())) $ \_ -> do
+                    Sock.connect sock (addrAddress ai)
+                    bs <- connectRadSec tlsParams sock "127.0.0.1"
+                    let req = finalizeRequest dict radsecSec True (Packet AccessRequest pid (Authenticator (BS.replicate 16 pid)) [RawAvp 1 "mtls@test"])
+                    sendFramedRadius bs (encodePacket req)
+                    eRaw <- recvFramedRadius bs
+                    bsClose bs
+                    case eRaw of
+                      Left err -> ioError (userError (T.unpack err))
+                      Right raw -> either (ioError . userError . show) pure (decodePacket raw)
+
+          Right srv <- runServerWithPolicy cfg (\_ -> pure (DecisionAccept []))
+          bracket (pure srv) stopServer $ \s -> do
+            let port = serverBoundPorts s Map.! "radsec-mtls"
+            -- 1. Client cert signed by active CA #1 MUST succeed
+            eOk1 <- tryRadSecRequest port (Just (cli1Cert, cli1Key)) 1
+            case eOk1 of
+              Left (ex :: SomeException) -> assertFailure ("Expected CA1-signed client cert to succeed, got: " <> show ex)
+              Right pkt -> pktCode pkt @?= AccessAccept
+
+            -- 2. Rogue self-signed client cert MUST be rejected
+            eRogue <- tryRadSecRequest port (Just (rogueCert, rogueKey)) 2
+            assertBool ("Expected untrusted self-signed client cert to be rejected, got: " <> show (fmap pktCode eRogue)) (either (\(_ :: SomeException) -> True) (const False) eRogue)
+
+            -- 3. Missing client cert MUST be rejected
+            eNoCert <- tryRadSecRequest port Nothing 3
+            assertBool ("Expected missing client cert to be rejected, got: " <> show (fmap pktCode eNoCert)) (either (\(_ :: SomeException) -> True) (const False) eNoCert)
+
+            -- 4. Client cert signed by CA #2 (not trusted yet) MUST be rejected
+            eCa2Before <- tryRadSecRequest port (Just (cli2Cert, cli2Key)) 4
+            assertBool ("Expected CA2-signed client cert to be rejected before CA rotation, got: " <> show (fmap pktCode eCa2Before)) (either (\(_ :: SomeException) -> True) (const False) eCa2Before)
+
+            -- 5. Rotate active-ca.crt in place from CA #1 -> CA #2 via reloadTlsCertificates
+            BS.readFile ca2Cert >>= BS.writeFile activeCa
+            eReload <- reloadTlsCertificates s
+            eReload @?= Right 1
+
+            -- 6. Client cert #2 MUST now succeed, and client cert #1 MUST now be rejected
+            eCa2After <- tryRadSecRequest port (Just (cli2Cert, cli2Key)) 5
+            case eCa2After of
+              Left (ex :: SomeException) -> assertFailure ("Expected CA2-signed client cert to succeed after CA rotation, got: " <> show ex)
+              Right pkt -> pktCode pkt @?= AccessAccept
+
+            eCa1After <- tryRadSecRequest port (Just (cli1Cert, cli1Key)) 6
+            assertBool ("Expected old CA1-signed client cert to be rejected after CA rotation, got: " <> show (fmap pktCode eCa1After)) (either (\(_ :: SomeException) -> True) (const False) eCa1After)
     ]
 
 waitUntil :: Int -> IO Bool -> IO ()

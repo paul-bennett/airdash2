@@ -24,7 +24,9 @@ import Data.ByteString.Lazy qualified as BL
 import Data.Default (def)
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.X509 qualified as X509
 import Data.X509.CertificateStore (CertificateStore, readCertificateStore)
+import Data.X509.Validation qualified as X509V
 import Network.Socket (AddrInfo (..), Socket, SocketType (..))
 import Network.Socket qualified as Sock
 import Network.TLS qualified as TLS
@@ -43,6 +45,39 @@ loadOptionalCaStore (Just caPath) = do
     Right Nothing -> pure (Left ("Failed to parse CA certificate store: " <> T.pack caPath))
     Right (Just store) -> pure (Right (Just store))
 
+-- | Validate an mTLS client certificate chain against the configured CA trust
+-- store (checking signatures, CA constraints, and validity window; skipping
+-- server FQHN checks since client certificates identify peers, not hostnames).
+validateClientCertificate :: CertificateStore -> X509.CertificateChain -> IO TLS.CertificateUsage
+validateClientCertificate _ (X509.CertificateChain []) =
+  pure (TLS.CertificateUsageReject TLS.CertificateRejectAbsent)
+validateClientCertificate caStore chain = do
+  let checks =
+        X509V.defaultChecks
+          { X509V.checkFQHN = False
+          }
+  reasons <-
+    X509V.validate
+      X509.HashSHA256
+      X509V.defaultHooks
+      checks
+      caStore
+      X509V.defaultValidationCache
+      ("", "")
+      chain
+  pure $
+    case reasons of
+      [] -> TLS.CertificateUsageAccept
+      _
+        | X509V.Expired `elem` reasons || X509V.InFuture `elem` reasons ->
+            TLS.CertificateUsageReject TLS.CertificateRejectExpired
+        | X509V.UnknownCA `elem` reasons || X509V.SelfSigned `elem` reasons ->
+            TLS.CertificateUsageReject TLS.CertificateRejectUnknownCA
+        | X509V.EmptyChain `elem` reasons ->
+            TLS.CertificateUsageReject TLS.CertificateRejectAbsent
+        | otherwise ->
+            TLS.CertificateUsageReject (TLS.CertificateRejectOther (show reasons))
+
 buildServerTlsParams :: TlsConfig -> IO (Either Text TLS.ServerParams)
 buildServerTlsParams cfg =
   case (tlsCertFile cfg, tlsKeyFile cfg) of
@@ -58,10 +93,11 @@ buildServerTlsParams cfg =
           case eCaStore of
             Left err -> pure (Left err)
             Right mCaStore -> do
-              let shared =
+              let caStore = maybe mempty id mCaStore
+                  shared =
                     def
                       { TLS.sharedCredentials = TLS.Credentials [cred]
-                      , TLS.sharedCAStore = maybe mempty id mCaStore
+                      , TLS.sharedCAStore = caStore
                       }
                   supported =
                     def
@@ -70,7 +106,10 @@ buildServerTlsParams cfg =
                       }
                   hooks =
                     def
-                      { TLS.onClientCertificate = \_ -> pure TLS.CertificateUsageAccept
+                      { TLS.onClientCertificate =
+                          if tlsRequireClientCert cfg
+                            then validateClientCertificate caStore
+                            else \_ -> pure TLS.CertificateUsageAccept
                       }
                   params =
                     def
