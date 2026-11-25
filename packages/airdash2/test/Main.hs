@@ -1574,6 +1574,31 @@ liveIntegrationTests dict =
           Just im <- pure (getInMemoryTelemetry (serverTelemetry srv))
           metrics <- readTVarIO (imMetrics im)
           assertBool "Expected airdash.packets.rate_limited counter" (any (\m -> mpName m == "airdash.packets.rate_limited") metrics)
+    , testCase "Security Issue 10: stopServer cleanly terminates and closes all active client TCP connections" $ do
+        let cfg =
+              AirdashConfig
+                { cfgDictionaries = []
+                , cfgListeners = [ListenerConfig "tcp-stop" "127.0.0.1" 0 TransportTCP RoleAuth Nothing]
+                , cfgClients = [ClientDef (ClientId "local") "Local" "127.0.0.1/32" (SharedSecret "stop-sec")]
+                , cfgUpstreams = []
+                , cfgBackends = []
+                , cfgRoutes = []
+                , cfgDedup = defaultDedupConfig
+                , cfgStatePin = defaultStatePinConfig
+                , cfgSecurity = defaultSecurityConfig -- 30s read timeout
+                , cfgTelemetry = defaultTelemetryConfig
+                }
+        Right srv <- runServerFromConfig cfg
+        let port = serverBoundPorts srv Map.! "tcp-stop"
+            hints = Sock.defaultHints {addrSocketType = Stream}
+        ai <- resolveAddrOne hints "127.0.0.1" (show port)
+        bracket (Sock.openSocket ai) Sock.close $ \cSock -> do
+          Sock.connect cSock (addrAddress ai)
+          threadDelay 40_000
+          -- Shut down the server while the client still holds the TCP connection open
+          stopServer srv
+          mEof <- timeout 300_000 (SB.recv cSock 16)
+          assertBool ("Expected stopServer to close active client TCP connection immediately, got: " <> show mEof) (mEof == Just BS.empty)
     ]
 
 waitUntil :: Int -> IO Bool -> IO ()

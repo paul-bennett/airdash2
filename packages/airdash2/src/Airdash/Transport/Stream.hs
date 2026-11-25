@@ -13,6 +13,10 @@ module Airdash.Transport.Stream
     -- * Full-Duplex Server Loop (shared by RFC 6613 TCP & RFC 6614 RadSec)
   , StreamListenerLimits (..)
   , defaultStreamListenerLimits
+  , ConnRegistry
+  , newConnRegistry
+  , spawnTrackedConn
+  , closeAllTrackedConns
   , runStreamServerLoop
   , runStreamServerLoopWithTimeout
 
@@ -146,6 +150,49 @@ defaultStreamListenerLimits =
     , sllTlsHandshakeTimeoutMs = 10000
     , sllAllowPeer = \_ -> pure True
     }
+
+-- | Registry of accepted client stream sockets and worker asyncs so listener
+-- shutdown ('stopServer') cleanly closes every active peer connection.
+data ConnRegistry = ConnRegistry
+  { crNextId :: !(TVar Int)
+  , crActive :: !(TVar (IntMap (Socket, Async ())))
+  }
+
+newConnRegistry :: IO ConnRegistry
+newConnRegistry = ConnRegistry <$> newTVarIO 0 <*> newTVarIO IntMap.empty
+
+spawnTrackedConn :: ConnRegistry -> Socket -> IO () -> IO ()
+spawnTrackedConn reg sock action = do
+  cid <- atomically $ do
+    i <- readTVar (crNextId reg)
+    writeTVar (crNextId reg) (i + 1)
+    pure i
+  doneVar <- newTVarIO False
+  a <-
+    async $
+      action `finally` do
+        atomically $ do
+          writeTVar doneVar True
+          modifyTVar' (crActive reg) (IntMap.delete cid)
+        Sock.close sock `catch` (\(_ :: SomeException) -> pure ())
+  atomically $ do
+    finished <- readTVar doneVar
+    if finished
+      then pure ()
+      else modifyTVar' (crActive reg) (IntMap.insert cid (sock, a))
+
+closeAllTrackedConns :: ConnRegistry -> IO ()
+closeAllTrackedConns reg = do
+  conns <- atomically $ do
+    m <- readTVar (crActive reg)
+    writeTVar (crActive reg) IntMap.empty
+    pure (IntMap.elems m)
+  mapM_
+    ( \(s, a) -> do
+        Sock.close s `catch` (\(_ :: SomeException) -> pure ())
+        cancel a `catch` (\(_ :: SomeException) -> pure ())
+    )
+    conns
 
 -- | Maximum concurrent in-flight RADIUS requests per TCP / RadSec connection
 -- (matches the 256-slot RADIUS PacketId space per RFC 6613/6614).

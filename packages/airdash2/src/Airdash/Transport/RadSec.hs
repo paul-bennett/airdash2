@@ -176,18 +176,19 @@ startRadSecListenerWithLimits host port tlsCfg getLimits onPacket = do
           Sock.listen sock 128
           boundPort <- fromIntegral <$> Sock.socketPort sock
           activeConns <- newTVarIO (0 :: Int)
-          worker <- async (acceptLoop sock tlsParams activeConns)
+          connReg <- newConnRegistry
+          worker <- async (acceptLoop sock tlsParams activeConns connReg `finally` closeAllTrackedConns connReg)
           pure (Right (boundPort, sock, worker))
   where
     closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
 
-    acceptLoop :: Socket -> TLS.ServerParams -> TVar Int -> IO ()
-    acceptLoop sock tlsParams activeConns = do
+    acceptLoop :: Socket -> TLS.ServerParams -> TVar Int -> ConnRegistry -> IO ()
+    acceptLoop sock tlsParams activeConns connReg = do
       eConn <- try (Sock.accept sock)
       case eConn of
         Left (_ :: IOException) -> do
           threadDelay 50_000
-          acceptLoop sock tlsParams activeConns
+          acceptLoop sock tlsParams activeConns connReg
         Right (connSock, peerSa) -> do
           limits <- getLimits
           let peer = sockAddrToPeer peerSa
@@ -208,8 +209,8 @@ startRadSecListenerWithLimits host port tlsCfg getLimits onPacket = do
                         pure (True, True)
               if not admitted
                 then closeQuietly connSock
-                else do
-                  _ <- async $
+                else
+                  spawnTrackedConn connReg connSock $
                     ( do
                         Sock.setSocketOption connSock Sock.NoDelay 1
                         bs <-
@@ -222,8 +223,7 @@ startRadSecListenerWithLimits host port tlsCfg getLimits onPacket = do
                     )
                       `catch` (\(_ :: SomeException) -> closeQuietly connSock)
                       `finally` when didCount (atomically (modifyTVar' activeConns (\c -> max 0 (c - 1))))
-                  pure ()
-          acceptLoop sock tlsParams activeConns
+          acceptLoop sock tlsParams activeConns connReg
 
 -- | Create an auto-scaling RFC 6614 RadSec TLS/TCP upstream client pool.
 newRadSecClientPool :: String -> Int -> Int -> Maybe TlsConfig -> IO StreamClientPool

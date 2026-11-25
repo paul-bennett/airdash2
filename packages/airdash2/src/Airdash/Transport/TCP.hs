@@ -51,18 +51,19 @@ startTcpListenerWithLimits host port getLimits onPacket = do
       Sock.listen sock 128
       boundPort <- fromIntegral <$> Sock.socketPort sock
       activeConns <- newTVarIO (0 :: Int)
-      worker <- async (acceptLoop sock activeConns)
+      connReg <- newConnRegistry
+      worker <- async (acceptLoop sock activeConns connReg `finally` closeAllTrackedConns connReg)
       pure (boundPort, sock, worker)
   where
     closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
 
-    acceptLoop :: Socket -> TVar Int -> IO ()
-    acceptLoop sock activeConns = do
+    acceptLoop :: Socket -> TVar Int -> ConnRegistry -> IO ()
+    acceptLoop sock activeConns connReg = do
       eConn <- try (Sock.accept sock)
       case eConn of
         Left (_ :: IOException) -> do
           threadDelay 50_000
-          acceptLoop sock activeConns
+          acceptLoop sock activeConns connReg
         Right (connSock, peerSa) -> do
           limits <- getLimits
           let peer = sockAddrToPeer peerSa
@@ -83,8 +84,8 @@ startTcpListenerWithLimits host port getLimits onPacket = do
                         pure (True, True)
               if not admitted
                 then closeQuietly connSock
-                else do
-                  _ <- async $
+                else
+                  spawnTrackedConn connReg connSock $
                     ( do
                         Sock.setSocketOption connSock Sock.NoDelay 1
                         bs <- socketToByteStream connSock (paHost peer <> ":" <> T.pack (show (paPort peer)))
@@ -92,8 +93,7 @@ startTcpListenerWithLimits host port getLimits onPacket = do
                     )
                       `catch` (\(_ :: SomeException) -> closeQuietly connSock)
                       `finally` when didCount (atomically (modifyTVar' activeConns (\c -> max 0 (c - 1))))
-                  pure ()
-          acceptLoop sock activeConns
+          acceptLoop sock activeConns connReg
 
 -- | Open a connected TCP 'ByteStream' with @TCP_NODELAY@ for RFC 6613 upstreams.
 openTcpByteStream :: String -> Int -> IO (Either Text ByteStream)
