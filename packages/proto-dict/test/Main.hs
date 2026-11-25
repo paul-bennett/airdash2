@@ -34,7 +34,7 @@ main :: IO ()
 main =
   defaultMain $
     testGroup
-      "protocol-dictionary"
+      "proto-dict"
       [ unitTests
       , propertyTests
       ]

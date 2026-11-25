@@ -11,7 +11,7 @@ import Data.Text.IO qualified as TIO
 import Network.ProtoDict.Compile (compileTaggedDeclarations)
 import Network.ProtoDict.Parser (parseDictionaryText)
 import Network.ProtoDict.Types
-import Paths_protocol_dictionary (getDataFileName)
+import Paths_proto_dict (getDataFileName)
 import System.Directory (canonicalizePath, doesFileExist)
 import System.FilePath (isRelative, takeDirectory, (</>))
 

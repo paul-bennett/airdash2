@@ -2,7 +2,7 @@
 
 This document describes the internal design, invariants, concurrency model, and key engineering trade-offs of **Airdash2** and its reusable library suite:
 
-1. **`protocol-dictionary`** (`Network.ProtoDict.*`) — Protocol-agnostic FreeRADIUS-style dictionary parser, loader, compiler, and Template Haskell `Lift` layer.
+1. **`proto-dict`** (`Network.ProtoDict.*`) — Protocol-agnostic FreeRADIUS-style dictionary parser, loader, compiler, and Template Haskell `Lift` layer.
 2. **`radius-prime`** (`Network.Radius'.*`) — Pure, dictionary-driven RADIUS wire codec, RFC 6929 extended/TLV framing, RFC 7542 NAI engine, cryptography, and Template Haskell accessor codegen.
 3. **`airdash2`** (`Airdash.*`, `airdash2` CLI, `airdash2-bench`) — Library-first multiplexing RADIUS server with a pure operational policy monad, UDP/TCP/RadSec transports, RFC 5997 `Status-Server` health probing, sharded caches, and native OpenTelemetry OTLP/HTTP instrumentation.
 
@@ -20,7 +20,7 @@ All protocol logic and decision-making lives in pure, deterministic Haskell:
 The imperative shell (`Airdash.Server`, `Airdash.Transport.*`, `Airdash.Mux`, `Airdash.StatusServer`, `Airdash.Telemetry`) is strictly responsible for socket/TLS I/O, STM coordination, CSPRNG generation, monotonic clocks, and background batch export.
 
 ### No Hardcoded RADIUS Attribute Tables
-Standard RFC 2865–8044 attributes, `VALUE` enumerations, `has_tag`, `concat`, `encrypt=1/2/3`, fixed lengths (`octets[16]`), and vendor-specific formats (`format=t,l[,c]`) are defined exclusively in FreeRADIUS-format dictionary files shipped under `packages/protocol-dictionary/dictionaries/radius/`. Runtime code resolves attribute definitions from an immutable `Dictionary`, allowing operators to layer custom vendor dictionaries without modifying library code.
+Standard RFC 2865–8044 attributes, `VALUE` enumerations, `has_tag`, `concat`, `encrypt=1/2/3`, fixed lengths (`octets[16]`), and vendor-specific formats (`format=t,l[,c]`) are defined exclusively in FreeRADIUS-format dictionary files shipped under `packages/proto-dict/dictionaries/radius/`. Runtime code resolves attribute definitions from an immutable `Dictionary`, allowing operators to layer custom vendor dictionaries without modifying library code.
 
 ### System Overview
 
@@ -43,7 +43,7 @@ flowchart TD
 
     subgraph Libs["Reusable Libraries"]
         RP["radius-prime (Wire, Extended, NAI, Attribute, Crypto, TH)"]
-        PD["protocol-dictionary (Parser, Loader, Compile, Bundled RFC Dicts)"]
+        PD["proto-dict (Parser, Loader, Compile, Bundled RFC Dicts)"]
     end
 
     NAS <--> Listeners --> Auth
@@ -58,7 +58,7 @@ flowchart TD
 
 ---
 
-## 2. Package 1: `protocol-dictionary` (`Network.ProtoDict.*`)
+## 2. Package 1: `proto-dict` (`Network.ProtoDict.*`)
 
 ### Module Decomposition
 - `Network.ProtoDict.Types`: Protocol-agnostic OIDs (`AttrOid`), canonical RFC 8044 data types (`DataType`), `AttrFlags`, `VendorFormat`, `AttrDef`, `VendorDef`, `Dictionary`, `LoadedDictionary`, `DictError`, and `Lift` instances.
@@ -233,7 +233,7 @@ Key invariants enforced in `executeMux`:
 
 | Package | Test Suite Coverage | Verified Result |
 |---|---|---|
-| `protocol-dictionary` | Bundled 18-file RFC/Microsoft load, TH `Lift`, `$INCLUDE` cycle & optional `$INCLUDE-`, custom `format=2,1`, fixed lengths `[N]`, EVS/TLV nesting, `mergeDictionaries`, Hedgehog round-trip & encrypted-OID invariants | **9/9 PASS** |
+| `proto-dict` | Bundled 18-file RFC/Microsoft load, TH `Lift`, `$INCLUDE` cycle & optional `$INCLUDE-`, custom `format=2,1`, fixed lengths `[N]`, EVS/TLV nesting, `mergeDictionaries`, Hedgehog round-trip & encrypted-OID invariants | **9/9 PASS** |
 | `radius-prime` | RFC 2865 §7.1 vectors, RFC 2866/5176 authenticators, RFC 3579 EAP `concat` + MA, RFC 5997 MA, RFC 2868/2548 `encrypt=2`, pure PAP/CHAP/salted-SHA256 verification (`Network.Radius'.Auth`), cross-secret `rekeyRequestPure`/`rekeyResponsePure`, RFC 6929 fragmentation/EVS/nested TLV, RFC 7542 NAI, RFC 8044 codecs, bundled + custom vendor TH codegen, Hedgehog round-trips | **19/19 PASS** |
 | `airdash2` | Pure `RadiusM`/`runPolicyPure`/`runPolicyPureWith`, `authenticateLocally` + custom GADT `PolicyExt`, all 7 `ResponsePolicy` modes, YAML config compilation & atomic `TVar` hot-reload, sharded Dedup & ChallengePin, Hedgehog properties, live UDP + TCP + RadSec mixed fan-out, CoA fan-out, Proxy-State, live `Access-Challenge` pinning, live File & REST end-server auth + `runServerWithPolicyExt`, 300-concurrent >256-ID pool auto-scaling, RFC 5997 health death/revival, Telemetry non-blocking drop queue & live mock OTLP `/v1/traces`+`/v1/metrics`+`/v1/logs` collector | **15/15 PASS** |
 
@@ -241,7 +241,7 @@ Key invariants enforced in `executeMux`:
 
 ## 7. Future Extension Points
 
-- **Additional Protocols on `protocol-dictionary`**: `AttrOid`'s `CustomOid` and protocol-agnostic `DataType`/`Dictionary` allow reusing `protocol-dictionary` for DIAMETER AVPs, TACACS+, or DHCP options without modifying its core.
+- **Additional Protocols on `proto-dict`**: `AttrOid`'s `CustomOid` and protocol-agnostic `DataType`/`Dictionary` allow reusing `proto-dict` for DIAMETER AVPs, TACACS+, or DHCP options without modifying its core.
 - **Weighted / Consistent-Hash Load Balancing**: Can be implemented as pure `Policy` combinators over `RadiusM` using deterministic hashing of `User-Name` or `Calling-Station-Id` without altering `Airdash.Mux`.
 - **Dynamic TLS Certificate Reload**: Extending `ConfigStore` reload hooks to refresh `TLS.ServerParams` / `TLS.ClientParams` enables zero-downtime RadSec certificate rotation.
 - **Additional Telemetry Exporters**: `TelemetryHandle` can be extended with OTLP/gRPC (protobuf) or a `/metrics` Prometheus scrape endpoint alongside the existing native OTLP/HTTP JSON exporter.

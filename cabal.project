@@ -1,12 +1,12 @@
 packages:
-  packages/protocol-dictionary/protocol-dictionary.cabal
+  packages/proto-dict/proto-dict.cabal
   packages/radius-prime/radius-prime.cabal
   packages/airdash2/airdash2.cabal
 
 tests: True
 benchmarks: True
 
-package protocol-dictionary
+package proto-dict
   ghc-options: -Wall -Wcompat -Widentities -Wincomplete-record-updates -Wincomplete-uni-patterns -Wpartial-fields -Wredundant-constraints -O2
 
 package radius-prime

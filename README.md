@@ -6,7 +6,7 @@ A flexible, scalable (>= 1,000 pps), fully instrumented multiplexing RADIUS serv
 
 Airdash2 is structured as a multi-package Cabal project (`cabal.project`) consisting of three cleanly separated packages:
 
-### 1. `protocol-dictionary` (`packages/protocol-dictionary/`, `Network.ProtoDict.*`)
+### 1. `proto-dict` (`packages/proto-dict/`, `Network.ProtoDict.*`)
 - Protocol-agnostic FreeRADIUS-style dictionary parser (`megaparsec`) supporting `VENDOR` (including `format=t,l[,c]`), `BEGIN-VENDOR` / `END-VENDOR` (including `parent=`), `BEGIN-TLV` / `END-TLV`, `ATTRIBUTE` (dotted OIDs, fixed length `[N]`, `has_tag`, `concat`, `encrypt=1..3`), `VALUE`, `DEFINE`, `$INCLUDE`, and optional `$INCLUDE-`.
 - Recursive `$INCLUDE` loader (`Network.ProtoDict.Loader`) with canonical-path cycle detection and source-file tracking (`LoadedDictionary`).
 - Pure compiler (`Network.ProtoDict.Compile`) producing an immutable `Dictionary` with O(log n) lookups by OID, name, vendor, and `VALUE`, plus precomputed `dictEncryptedOids` and `dictConcatOids`.

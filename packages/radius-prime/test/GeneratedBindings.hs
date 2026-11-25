@@ -5,4 +5,4 @@ module GeneratedBindings where
 
 import Network.Radius'.TH
 
-$(generateDictionaryBindings "../protocol-dictionary/dictionaries/radius/dictionary")
+$(generateDictionaryBindings "../proto-dict/dictionaries/radius/dictionary")

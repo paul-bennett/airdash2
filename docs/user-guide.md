@@ -1,6 +1,6 @@
 # Airdash2 — User Guide
 
-This guide covers installing, configuring, operating, benchmarking, and programming with **Airdash2** and its Haskell libraries (`protocol-dictionary`, `radius-prime`, and `airdash2`).
+This guide covers installing, configuring, operating, benchmarking, and programming with **Airdash2** and its Haskell libraries (`proto-dict`, `radius-prime`, and `airdash2`).
 
 ---
 
@@ -285,7 +285,7 @@ telemetry:
 
 ## 4. Using Airdash2 Libraries in Haskell
 
-### 4.1 `protocol-dictionary` (`Network.ProtoDict`)
+### 4.1 `proto-dict` (`Network.ProtoDict`)
 
 Load the bundled RADIUS dictionary or merge custom vendor dictionaries:
 
