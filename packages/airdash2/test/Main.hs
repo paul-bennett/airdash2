@@ -1346,6 +1346,76 @@ liveIntegrationTests dict =
         assertBool ("Expected runStreamServerLoop to disconnect stalled slow-reader within 400ms, got mDone=" <> show mDone) (isJust mDone)
         assertBool ("Expected per-connection in-flight handlers <= 256, got peak=" <> show peak) (peak <= 256)
         readTVarIO closedVar >>= (@?= True)
+    , testCase "Security Issue 3: TCP/RadSec enforces pre-handshake IP allowlist, Slowloris read timeout, and max_tcp_connections" $ do
+        -- Part A: Unauthorized peer MUST be closed immediately on TCP accept before any frame/TLS handshake
+        let yamlUnauth =
+              BS8.unlines
+                [ "dictionaries: []"
+                , "listeners:"
+                , "  - name: tcp-unauth"
+                , "    transport: tcp"
+                , "    host: 127.0.0.1"
+                , "    port: 0"
+                , "    role: auth"
+                , "clients:"
+                , "  - id: other-only"
+                , "    address: 198.51.100.1/32"
+                , "    secret: testing123"
+                , "upstreams: []"
+                , "routes: []"
+                ]
+        Right cfgUnauth <- pure (parseConfigYaml yamlUnauth)
+        Right srvUnauth <- runServerFromConfig cfgUnauth
+        bracket (pure srvUnauth) stopServer $ \srv -> do
+          let tcpPort = serverBoundPorts srv Map.! "tcp-unauth"
+              hints = Sock.defaultHints {addrSocketType = Stream}
+          ai <- resolveAddrOne hints "127.0.0.1" (show tcpPort)
+          bracket (Sock.openSocket ai) Sock.close $ \cSock -> do
+            Sock.connect cSock (addrAddress ai)
+            mEof <- timeout 300_000 (SB.recv cSock 16)
+            assertBool ("Expected unauthorized TCP peer to be closed immediately, got: " <> show mEof) (mEof == Just BS.empty)
+
+        -- Part B: Authorized Slowloris partial-frame peer times out, and max_tcp_connections=2 rejects 3rd peer
+        let yamlLimits =
+              BS8.unlines
+                [ "dictionaries: []"
+                , "security:"
+                , "  max_tcp_connections: 2"
+                , "  stream_read_timeout_ms: 150"
+                , "  tls_handshake_timeout_ms: 150"
+                , "listeners:"
+                , "  - name: tcp-lim"
+                , "    transport: tcp"
+                , "    host: 127.0.0.1"
+                , "    port: 0"
+                , "    role: auth"
+                , "clients:"
+                , "  - id: local"
+                , "    address: 127.0.0.1/32"
+                , "    secret: testing123"
+                , "upstreams: []"
+                , "routes: []"
+                ]
+        Right cfgLim <- pure (parseConfigYaml yamlLimits)
+        Right srvLim <- runServerFromConfig cfgLim
+        bracket (pure srvLim) stopServer $ \srv -> do
+          let tcpPort = serverBoundPorts srv Map.! "tcp-lim"
+              hints = Sock.defaultHints {addrSocketType = Stream}
+          ai <- resolveAddrOne hints "127.0.0.1" (show tcpPort)
+          bracket (Sock.openSocket ai) Sock.close $ \s1 ->
+            bracket (Sock.openSocket ai) Sock.close $ \s2 ->
+              bracket (Sock.openSocket ai) Sock.close $ \s3 -> do
+                Sock.connect s1 (addrAddress ai)
+                Sock.connect s2 (addrAddress ai)
+                threadDelay 40_000
+                -- 3rd connection exceeds max_tcp_connections=2 and must be closed immediately
+                Sock.connect s3 (addrAddress ai)
+                mThird <- timeout 250_000 (SB.recv s3 16)
+                assertBool ("Expected 3rd connection over max_tcp_connections=2 to be closed immediately, got: " <> show mThird) (mThird == Just BS.empty)
+                -- Send only 2 partial bytes on s1 (Slowloris) and expect timeout disconnect within 500ms
+                SB.sendAll s1 "\x01\x01"
+                mSlow <- timeout 500_000 (SB.recv s1 16)
+                assertBool ("Expected Slowloris partial-frame peer to be disconnected by read timeout, got: " <> show mSlow) (mSlow == Just BS.empty)
     ]
 
 waitUntil :: Int -> IO Bool -> IO ()

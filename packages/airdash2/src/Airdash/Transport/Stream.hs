@@ -11,7 +11,10 @@ module Airdash.Transport.Stream
   , sendFramedRadius
 
     -- * Full-Duplex Server Loop (shared by RFC 6613 TCP & RFC 6614 RadSec)
+  , StreamListenerLimits (..)
+  , defaultStreamListenerLimits
   , runStreamServerLoop
+  , runStreamServerLoopWithTimeout
 
     -- * Auto-Scaling Multiplexed Stream Client Pool
   , IdMask256 (..)
@@ -46,6 +49,7 @@ import Network.Socket qualified as Sock
 import Network.Socket.ByteString qualified as SB
 import System.Timeout (timeout)
 import Airdash.Retransmit
+import Airdash.Types (PeerAddr)
 
 -- | Abstract stream transport for RFC 6613 (TCP) and RFC 6614 (RadSec TLS).
 data ByteStream = ByteStream
@@ -126,17 +130,39 @@ recvFramedRadius bs = do
 sendFramedRadius :: ByteStream -> ByteString -> IO ()
 sendFramedRadius = bsWriteAll
 
+-- | Resource & DoS limits for TCP (RFC 6613) and RadSec (RFC 6614) listeners.
+data StreamListenerLimits = StreamListenerLimits
+  { sllMaxConnections :: !Int
+  , sllReadTimeoutMs :: !Int
+  , sllTlsHandshakeTimeoutMs :: !Int
+  , sllAllowPeer :: PeerAddr -> IO Bool
+  }
+
+defaultStreamListenerLimits :: StreamListenerLimits
+defaultStreamListenerLimits =
+  StreamListenerLimits
+    { sllMaxConnections = 512
+    , sllReadTimeoutMs = 30000
+    , sllTlsHandshakeTimeoutMs = 10000
+    , sllAllowPeer = \_ -> pure True
+    }
+
 -- | Maximum concurrent in-flight RADIUS requests per TCP / RadSec connection
 -- (matches the 256-slot RADIUS PacketId space per RFC 6613/6614).
 maxStreamInFlightPerConn :: Int
 maxStreamInFlightPerConn = 256
 
 -- | Full-duplex server loop shared by TCP (RFC 6613) and RadSec (RFC 6614) listeners.
--- Bounds per-connection in-flight handlers (applying TCP back-pressure above 256)
--- and disconnects slow-reading peers if the outbound queue saturates instead of
--- blocking handler threads indefinitely.
+-- Uses a 30-second default frame read timeout.
 runStreamServerLoop :: ByteStream -> (ByteString -> IO (Maybe ByteString)) -> IO ()
-runStreamServerLoop stream handlePacket = do
+runStreamServerLoop = runStreamServerLoopWithTimeout 30000
+
+-- | Full-duplex server loop with an explicit per-frame read timeout (in ms; @0@ = disabled).
+-- Bounds per-connection in-flight handlers (applying TCP back-pressure above 256),
+-- disconnects Slowloris peers on read timeout, and disconnects slow-reading peers
+-- if the outbound queue saturates instead of blocking handler threads indefinitely.
+runStreamServerLoopWithTimeout :: Int -> ByteStream -> (ByteString -> IO (Maybe ByteString)) -> IO ()
+runStreamServerLoopWithTimeout readTimeoutMs stream handlePacket = do
   writeQ <- newTBQueueIO 1024
   inFlightVar <- newTVarIO (0 :: Int)
   stalledVar <- newTVarIO False
@@ -151,12 +177,20 @@ runStreamServerLoop stream handlePacket = do
       stalled <- readTVarIO stalledVar
       if stalled then pure () else writerLoop writeQ stalledVar
 
+    readOneFrame =
+      let act = recvFramedRadius stream `catch` (\(ex :: SomeException) -> pure (Left (T.pack (show ex))))
+       in if readTimeoutMs <= 0
+            then act
+            else do
+              mRes <- timeout (readTimeoutMs * 1000) act
+              pure (maybe (Left "Stream frame read timeout") id mRes)
+
     readerLoop writeQ inFlightVar stalledVar = do
       stalled <- readTVarIO stalledVar
       if stalled
         then pure ()
         else do
-          ePkt <- recvFramedRadius stream `catch` (\(ex :: SomeException) -> pure (Left (T.pack (show ex))))
+          ePkt <- readOneFrame
           case ePkt of
             Left _ -> pure ()
             Right raw -> do

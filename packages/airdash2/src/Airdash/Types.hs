@@ -165,6 +165,12 @@ data SecurityConfig = SecurityConfig
   -- ^ Maximum @Proxy-State@ attributes permitted on inbound requests before rejecting as a proxy loop (@0@ = unlimited; default @16@).
   , secMaxInFlightRequests :: !Int
   -- ^ Global cap on concurrent in-flight packet handlers across all listeners (@0@ = unlimited; default @2048@).
+  , secMaxTcpConnections :: !Int
+  -- ^ Maximum concurrent TCP / RadSec client connections per listener (@0@ = unlimited; default @512@).
+  , secStreamReadTimeoutMs :: !Int
+  -- ^ Slowloris / idle frame read timeout in milliseconds for TCP and RadSec connections (@0@ = disabled; default @30000@).
+  , secTlsHandshakeTimeoutMs :: !Int
+  -- ^ Maximum time in milliseconds allowed to complete a RadSec TLS handshake (@0@ = disabled; default @10000@).
   }
   deriving stock (Eq, Show, Generic)
 
@@ -177,6 +183,9 @@ defaultSecurityConfig =
     , secRejectDelayMs = 0
     , secMaxProxyHops = 16
     , secMaxInFlightRequests = 2048
+    , secMaxTcpConnections = 512
+    , secStreamReadTimeoutMs = 30000
+    , secTlsHandshakeTimeoutMs = 10000
     }
 
 instance FromJSON SecurityConfig where
@@ -188,6 +197,9 @@ instance FromJSON SecurityConfig where
       <*> o .:? "reject_delay_ms" .!= secRejectDelayMs defaultSecurityConfig
       <*> o .:? "max_proxy_hops" .!= secMaxProxyHops defaultSecurityConfig
       <*> o .:? "max_inflight_requests" .!= secMaxInFlightRequests defaultSecurityConfig
+      <*> o .:? "max_tcp_connections" .!= secMaxTcpConnections defaultSecurityConfig
+      <*> o .:? "stream_read_timeout_ms" .!= secStreamReadTimeoutMs defaultSecurityConfig
+      <*> o .:? "tls_handshake_timeout_ms" .!= secTlsHandshakeTimeoutMs defaultSecurityConfig
 
 instance ToJSON SecurityConfig where
   toJSON sc =
@@ -198,6 +210,9 @@ instance ToJSON SecurityConfig where
       , "reject_delay_ms" .= secRejectDelayMs sc
       , "max_proxy_hops" .= secMaxProxyHops sc
       , "max_inflight_requests" .= secMaxInFlightRequests sc
+      , "max_tcp_connections" .= secMaxTcpConnections sc
+      , "stream_read_timeout_ms" .= secStreamReadTimeoutMs sc
+      , "tls_handshake_timeout_ms" .= secTlsHandshakeTimeoutMs sc
       ]
 
 data ClientDef = ClientDef

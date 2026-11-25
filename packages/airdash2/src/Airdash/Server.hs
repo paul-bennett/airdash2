@@ -45,6 +45,7 @@ import Network.Radius'.Types
 import Network.Radius'.Wire (decodePacket, encodePacket)
 import Network.Socket (Socket)
 import Network.Socket qualified as Sock
+import Data.Maybe (isJust)
 import Airdash.Auth.Backend
 import Airdash.Config
 import Airdash.Mux
@@ -55,8 +56,9 @@ import Airdash.StatusServer
 import Airdash.Telemetry
 import Airdash.Telemetry.Types (SpanContext, SpanKind (..))
 import Airdash.Transport
-import Airdash.Transport.RadSec (startRadSecListener)
-import Airdash.Transport.TCP (startTcpListener)
+import Airdash.Transport.RadSec (startRadSecListenerWithLimits)
+import Airdash.Transport.Stream (StreamListenerLimits (..))
+import Airdash.Transport.TCP (startTcpListenerWithLimits)
 import Airdash.Transport.UDP (startUdpListener)
 import Airdash.Types
 
@@ -285,13 +287,27 @@ startOneListener ::
   IO (Either Text (Int, Socket, Async ()))
 startOneListener store dedup muxRt reg tel inFlightVar runner lc =
   let handler peer raw = handleRawPacket store dedup muxRt reg tel inFlightVar runner (lcTransport lc) (lcRole lc) peer raw
+      getLimits = do
+        rcfg <- readConfigStore store
+        let sec = cfgSecurity (rcfgRaw rcfg)
+            clients = cfgClients (rcfgRaw rcfg)
+        pure
+          StreamListenerLimits
+            { sllMaxConnections = secMaxTcpConnections sec
+            , sllReadTimeoutMs = secStreamReadTimeoutMs sec
+            , sllTlsHandshakeTimeoutMs = secTlsHandshakeTimeoutMs sec
+            , sllAllowPeer = \peer -> do
+                let ok = isJust (matchClient clients peer (lcTransport lc) (lcRole lc))
+                when (not ok) $ recordCounter tel "airdash.connections.unauthorized" 1 []
+                pure ok
+            }
    in case lcTransport lc of
         TransportUDP -> Right <$> startUdpListener (lcHost lc) (lcPort lc) handler
-        TransportTCP -> Right <$> startTcpListener (lcHost lc) (lcPort lc) handler
+        TransportTCP -> Right <$> startTcpListenerWithLimits (lcHost lc) (lcPort lc) getLimits handler
         TransportRadSec ->
           case lcTls lc of
             Nothing -> pure (Left ("RadSec listener " <> lcName lc <> " missing tls configuration"))
-            Just tlsCfg -> startRadSecListener (lcHost lc) (lcPort lc) tlsCfg handler
+            Just tlsCfg -> startRadSecListenerWithLimits (lcHost lc) (lcPort lc) tlsCfg getLimits handler
 
 -- | Shared hot-path packet pipeline for UDP, TCP (RFC 6613), and RadSec (RFC 6614).
 handleRawPacket ::

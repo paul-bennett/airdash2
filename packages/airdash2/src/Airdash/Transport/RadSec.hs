@@ -4,13 +4,18 @@ module Airdash.Transport.RadSec
   ( buildServerTlsParams
   , buildClientTlsParams
   , acceptRadSec
+  , acceptRadSecWithTimeout
   , connectRadSec
   , startRadSecListener
+  , startRadSecListenerWithLimits
   , newRadSecClientPool
   ) where
 
+import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, async)
-import Control.Exception (SomeException, catch, try)
+import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, writeTVar)
+import Control.Exception (IOException, SomeException, catch, finally, try)
+import Control.Monad (when)
 import Data.ByteString (ByteString)
 import Data.ByteString.Lazy qualified as BL
 import Data.Default (def)
@@ -21,6 +26,7 @@ import Network.Socket (AddrInfo (..), Socket, SocketType (..))
 import Network.Socket qualified as Sock
 import Network.TLS qualified as TLS
 import Network.TLS.Extra.Cipher qualified as TLSCipher
+import System.Timeout (timeout)
 import Airdash.Transport.Stream
 import Airdash.Transport.UDP (sockAddrToPeer)
 import Airdash.Types (PeerAddr (..), TlsConfig (..))
@@ -100,9 +106,21 @@ buildClientTlsParams host _port mCfg = do
             }
 
 acceptRadSec :: TLS.ServerParams -> Socket -> Text -> IO ByteStream
-acceptRadSec params sock peer = do
+acceptRadSec = acceptRadSecWithTimeout 10000
+
+acceptRadSecWithTimeout :: Int -> TLS.ServerParams -> Socket -> Text -> IO ByteStream
+acceptRadSecWithTimeout hsTimeoutMs params sock peer = do
   ctx <- TLS.contextNew sock params
-  TLS.handshake ctx
+  if hsTimeoutMs <= 0
+    then TLS.handshake ctx
+    else do
+      mDone <- timeout (hsTimeoutMs * 1000) (TLS.handshake ctx)
+      case mDone of
+        Just () -> pure ()
+        Nothing -> do
+          TLS.contextClose ctx `catch` (\(_ :: SomeException) -> pure ())
+          Sock.close sock `catch` (\(_ :: SomeException) -> pure ())
+          ioError (userError "RadSec TLS handshake timed out")
   tlsToByteStream ctx sock peer
 
 connectRadSec :: TLS.ClientParams -> Socket -> Text -> IO ByteStream
@@ -122,14 +140,27 @@ tlsToByteStream ctx sock peer =
     )
     peer
 
--- | Start an RFC 6614 RadSec (TLS over TCP) listener sharing 'runStreamServerLoop'.
+-- | Start an RFC 6614 RadSec (TLS over TCP) listener using 'defaultStreamListenerLimits'.
 startRadSecListener ::
   String ->
   Int ->
   TlsConfig ->
   (PeerAddr -> ByteString -> IO (Maybe ByteString)) ->
   IO (Either Text (Int, Socket, Async ()))
-startRadSecListener host port tlsCfg onPacket = do
+startRadSecListener host port tlsCfg =
+  startRadSecListenerWithLimits host port tlsCfg (pure defaultStreamListenerLimits)
+
+-- | Start an RFC 6614 RadSec (TLS over TCP) listener enforcing dynamic 'StreamListenerLimits'
+-- (pre-TLS peer IP allowlist check, max concurrent connections, TLS handshake timeout,
+-- Slowloris per-frame read timeout, and resilient accept error recovery).
+startRadSecListenerWithLimits ::
+  String ->
+  Int ->
+  TlsConfig ->
+  IO StreamListenerLimits ->
+  (PeerAddr -> ByteString -> IO (Maybe ByteString)) ->
+  IO (Either Text (Int, Socket, Async ()))
+startRadSecListenerWithLimits host port tlsCfg getLimits onPacket = do
   eParams <- buildServerTlsParams tlsCfg
   case eParams of
     Left err -> pure (Left err)
@@ -144,20 +175,55 @@ startRadSecListener host port tlsCfg onPacket = do
           Sock.bind sock (addrAddress ai)
           Sock.listen sock 128
           boundPort <- fromIntegral <$> Sock.socketPort sock
-          worker <- async (acceptLoop sock tlsParams)
+          activeConns <- newTVarIO (0 :: Int)
+          worker <- async (acceptLoop sock tlsParams activeConns)
           pure (Right (boundPort, sock, worker))
   where
-    acceptLoop sock tlsParams = do
-      (connSock, peerSa) <- Sock.accept sock
-      _ <- async $
-        ( do
-            Sock.setSocketOption connSock Sock.NoDelay 1
-            let peer = sockAddrToPeer peerSa
-            bs <- acceptRadSec tlsParams connSock (paHost peer <> ":" <> T.pack (show (paPort peer)))
-            runStreamServerLoop bs (onPacket peer)
-        )
-          `catch` (\(_ :: SomeException) -> Sock.close connSock `catch` (\(_ :: SomeException) -> pure ()))
-      acceptLoop sock tlsParams
+    closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
+
+    acceptLoop :: Socket -> TLS.ServerParams -> TVar Int -> IO ()
+    acceptLoop sock tlsParams activeConns = do
+      eConn <- try (Sock.accept sock)
+      case eConn of
+        Left (_ :: IOException) -> do
+          threadDelay 50_000
+          acceptLoop sock tlsParams activeConns
+        Right (connSock, peerSa) -> do
+          limits <- getLimits
+          let peer = sockAddrToPeer peerSa
+          allowed <- sllAllowPeer limits peer `catch` (\(_ :: SomeException) -> pure False)
+          if not allowed
+            then closeQuietly connSock
+            else do
+              let maxConns = sllMaxConnections limits
+              (admitted, didCount) <-
+                if maxConns <= 0
+                  then pure (True, False)
+                  else atomically $ do
+                    cur <- readTVar activeConns
+                    if cur >= maxConns
+                      then pure (False, False)
+                      else do
+                        writeTVar activeConns (cur + 1)
+                        pure (True, True)
+              if not admitted
+                then closeQuietly connSock
+                else do
+                  _ <- async $
+                    ( do
+                        Sock.setSocketOption connSock Sock.NoDelay 1
+                        bs <-
+                          acceptRadSecWithTimeout
+                            (sllTlsHandshakeTimeoutMs limits)
+                            tlsParams
+                            connSock
+                            (paHost peer <> ":" <> T.pack (show (paPort peer)))
+                        runStreamServerLoopWithTimeout (sllReadTimeoutMs limits) bs (onPacket peer)
+                    )
+                      `catch` (\(_ :: SomeException) -> closeQuietly connSock)
+                      `finally` when didCount (atomically (modifyTVar' activeConns (\c -> max 0 (c - 1))))
+                  pure ()
+          acceptLoop sock tlsParams activeConns
 
 -- | Create an auto-scaling RFC 6614 RadSec TLS/TCP upstream client pool.
 newRadSecClientPool :: String -> Int -> Int -> Maybe TlsConfig -> IO StreamClientPool

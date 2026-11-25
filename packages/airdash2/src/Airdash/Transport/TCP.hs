@@ -2,12 +2,16 @@
 
 module Airdash.Transport.TCP
   ( startTcpListener
+  , startTcpListenerWithLimits
   , openTcpByteStream
   , newTcpClientPool
   ) where
 
+import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, async)
-import Control.Exception (SomeException, catch, try)
+import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, writeTVar)
+import Control.Exception (IOException, SomeException, catch, finally, try)
+import Control.Monad (when)
 import Data.ByteString (ByteString)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -17,13 +21,25 @@ import Airdash.Transport.Stream
 import Airdash.Transport.UDP (sockAddrToPeer)
 import Airdash.Types (PeerAddr (..))
 
--- | Start an RFC 6613 RADIUS-over-TCP listener sharing 'runStreamServerLoop'.
+-- | Start an RFC 6613 RADIUS-over-TCP listener using 'defaultStreamListenerLimits'.
 startTcpListener ::
   String ->
   Int ->
   (PeerAddr -> ByteString -> IO (Maybe ByteString)) ->
   IO (Int, Socket, Async ())
-startTcpListener host port onPacket = do
+startTcpListener host port =
+  startTcpListenerWithLimits host port (pure defaultStreamListenerLimits)
+
+-- | Start an RFC 6613 RADIUS-over-TCP listener enforcing dynamic 'StreamListenerLimits'
+-- (pre-read peer allowlist, max concurrent connections, per-frame Slowloris timeout,
+-- and resilient accept error recovery).
+startTcpListenerWithLimits ::
+  String ->
+  Int ->
+  IO StreamListenerLimits ->
+  (PeerAddr -> ByteString -> IO (Maybe ByteString)) ->
+  IO (Int, Socket, Async ())
+startTcpListenerWithLimits host port getLimits onPacket = do
   let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Stream}
   addrs <- Sock.getAddrInfo (Just hints) (Just host) (Just (show port))
   case addrs of
@@ -34,20 +50,50 @@ startTcpListener host port onPacket = do
       Sock.bind sock (addrAddress ai)
       Sock.listen sock 128
       boundPort <- fromIntegral <$> Sock.socketPort sock
-      worker <- async (acceptLoop sock)
+      activeConns <- newTVarIO (0 :: Int)
+      worker <- async (acceptLoop sock activeConns)
       pure (boundPort, sock, worker)
   where
-    acceptLoop sock = do
-      (connSock, peerSa) <- Sock.accept sock
-      _ <- async $
-        ( do
-            Sock.setSocketOption connSock Sock.NoDelay 1
-            let peer = sockAddrToPeer peerSa
-            bs <- socketToByteStream connSock (paHost peer <> ":" <> T.pack (show (paPort peer)))
-            runStreamServerLoop bs (onPacket peer)
-        )
-          `catch` (\(_ :: SomeException) -> Sock.close connSock `catch` (\(_ :: SomeException) -> pure ()))
-      acceptLoop sock
+    closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
+
+    acceptLoop :: Socket -> TVar Int -> IO ()
+    acceptLoop sock activeConns = do
+      eConn <- try (Sock.accept sock)
+      case eConn of
+        Left (_ :: IOException) -> do
+          threadDelay 50_000
+          acceptLoop sock activeConns
+        Right (connSock, peerSa) -> do
+          limits <- getLimits
+          let peer = sockAddrToPeer peerSa
+          allowed <- sllAllowPeer limits peer `catch` (\(_ :: SomeException) -> pure False)
+          if not allowed
+            then closeQuietly connSock
+            else do
+              let maxConns = sllMaxConnections limits
+              (admitted, didCount) <-
+                if maxConns <= 0
+                  then pure (True, False)
+                  else atomically $ do
+                    cur <- readTVar activeConns
+                    if cur >= maxConns
+                      then pure (False, False)
+                      else do
+                        writeTVar activeConns (cur + 1)
+                        pure (True, True)
+              if not admitted
+                then closeQuietly connSock
+                else do
+                  _ <- async $
+                    ( do
+                        Sock.setSocketOption connSock Sock.NoDelay 1
+                        bs <- socketToByteStream connSock (paHost peer <> ":" <> T.pack (show (paPort peer)))
+                        runStreamServerLoopWithTimeout (sllReadTimeoutMs limits) bs (onPacket peer)
+                    )
+                      `catch` (\(_ :: SomeException) -> closeQuietly connSock)
+                      `finally` when didCount (atomically (modifyTVar' activeConns (\c -> max 0 (c - 1))))
+                  pure ()
+          acceptLoop sock activeConns
 
 -- | Open a connected TCP 'ByteStream' with @TCP_NODELAY@ for RFC 6613 upstreams.
 openTcpByteStream :: String -> Int -> IO (Either Text ByteStream)
