@@ -26,7 +26,7 @@ Before Phase 1, Airdash2 already implements:
 
 ---
 
-## Phase 1 — Production Proxy & Observability Essentials
+## [Phase 1 — Production Proxy & Observability](https://github.com/paul-bennett/airdash2/milestone/1)
 
 *Highest immediate ROI; makes Airdash2 drop-in ready for production proxy and gateway deployments.*
 
@@ -39,7 +39,7 @@ Before Phase 1, Airdash2 already implements:
 
 ---
 
-## Phase 2 — Modern RadSec & Next-Gen Transport *(Flagship Differentiator)*
+## [Phase 2 — Modern RadSec & Next-Gen Transport](https://github.com/paul-bennett/airdash2/milestone/2) *(Flagship Differentiator)*
 
 *Positions Airdash2 ahead of legacy RADIUS servers on modern TLS, FIPS-140 compliance, and high-concurrency stream transport.*
 
@@ -53,7 +53,7 @@ Before Phase 1, Airdash2 already implements:
 
 ---
 
-## Phase 3 — Carrier / ISP Accounting & Dynamic Authorization
+## [Phase 3 — Carrier / ISP Accounting & Dynamic Authorization](https://github.com/paul-bennett/airdash2/milestone/3)
 
 *Adds stateful carrier/BNG operational workflows on top of the Phase 2 transport layer.*
 
@@ -66,9 +66,9 @@ Before Phase 1, Airdash2 already implements:
 
 ---
 
-## Phase 4 — Roaming Federations (eduroam & WBA OpenRoaming)
+## [Phase 4 — Roaming Federations](https://github.com/paul-bennett/airdash2/milestone/4)
 
-*Builds multi-organization roaming support once Phase 2 RadSec hardening is complete.*
+*Builds multi-organization roaming support (eduroam & WBA OpenRoaming) once Phase 2 RadSec hardening is complete.*
 
 | Issue | Scope | Rationale |
 |---|---|---|
@@ -79,7 +79,7 @@ Before Phase 1, Airdash2 already implements:
 
 ---
 
-## Phase 5 — Full Standalone 802.1X / EAP Identity Server *(Optional Track)*
+## [Phase 5 — Local EAP Identity Server (Optional)](https://github.com/paul-bennett/airdash2/milestone/5)
 
 *High implementation and maintenance cost — only pursue if Airdash2 is intended to replace FreeRADIUS/ISE as a standalone 802.1X EAP IdP rather than focusing on proxying, RadSec gatewaying, and PAP/CHAP/REST end-server authentication.*
 
@@ -90,12 +90,21 @@ Before Phase 1, Airdash2 already implements:
 
 ---
 
-## Not Worth Considering *(Out of Scope / Recommended `wontfix`)*
+## [Backlog — Optional / Low-Priority](https://github.com/paul-bennett/airdash2/milestone/6)
+
+*Retained open for optional future consideration, below Phases 1–5 in priority.*
+
+| Issue | Notes |
+|---|---|
+| [#12](https://github.com/paul-bennett/airdash2/issues/12) — RFC 7499 (Multi-Packet UDP Fragmentation) | Low NAS adoption; prefer **RFC 7930 (`#8`)** over TCP/RadSec where possible. |
+| [#16](https://github.com/paul-bennett/airdash2/issues/16) — RFC 4668–4673 (RADIUS SNMP MIBs) | Legacy NMS compatibility; prefer native OTLP + Prometheus `/metrics` (`#3`). |
+
+---
+
+## Closed as Out of Scope (`wontfix`)
 
 | Issue | Rationale |
 |---|---|
 | [#11](https://github.com/paul-bennett/airdash2/issues/11) — RFC 5090 (HTTP Digest Authentication over RADIUS) | Obsolete mid-2000s SIP/Kamailio spec with negligible modern usage; replaced by OAuth2/OIDC or direct SIP auth. |
-| [#12](https://github.com/paul-bennett/airdash2/issues/12) — RFC 7499 (Multi-Packet UDP Fragmentation) | Almost zero real-world NAS/server adoption, introduces stateful UDP reassembly DoS risk, and its problem is strictly better solved by **RFC 7930 (`#8`)** over TCP/RadSec. |
 | [#15](https://github.com/paul-bennett/airdash2/issues/15) — RFC 7055 (GSS-API / ABFAB / Moonshot) | Effectively abandoned academic federation experiment; superseded by OIDC/SAML and OpenRoaming. |
-| [#16](https://github.com/paul-bennett/airdash2/issues/16) — RFC 4668–4673 (RADIUS SNMP MIBs) | Legacy monitoring protocol; native OTLP + Prometheus `/metrics` (`#3`) cover modern observability cleanly, and external Prometheus/OTel-to-SNMP bridges exist if legacy SNMP polling is ever required. |
 | [#4](https://github.com/paul-bennett/airdash2/issues/4) — Non-RADIUS protocols in `proto-dict` (DIAMETER, TACACS+, DHCP) | Scope creep for this repository. `proto-dict` is already cleanly decoupled if reused externally, and RADIUS-carried DHCP options are already handled by `#17`/`#23`. |
