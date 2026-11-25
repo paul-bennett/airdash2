@@ -415,7 +415,7 @@ liveIntegrationTests dict =
                                   }
                               ]
                           , cfgDedup = DedupConfig 16 30 1024
-                          , cfgStatePin = StatePinConfig 16 60
+                          , cfgStatePin = defaultStatePinConfig
                           , cfgSecurity = defaultSecurityConfig
                           , cfgTelemetry =
                               TelemetryConfig
@@ -1416,6 +1416,15 @@ liveIntegrationTests dict =
                 SB.sendAll s1 "\x01\x01"
                 mSlow <- timeout 500_000 (SB.recv s1 16)
                 assertBool ("Expected Slowloris partial-frame peer to be disconnected by read timeout, got: " <> show mSlow) (mSlow == Just BS.empty)
+    , testCase "Security Issue 4: ChallengePinCache enforces bounded per-shard entry cap to prevent OOM" $ do
+        cache <- newChallengePinCache 1 60
+        let keys = [BS8.pack ("state-flood-" <> show i) | i <- [1 :: Int .. 5000]]
+        mapM_ (\k -> insertChallengePinCache cache k (TargetId "up-1")) keys
+        retained <- length . filter isJust <$> mapM (lookupChallengePinCache cache) keys
+        assertBool ("Expected ChallengePinCache single shard to cap entries <= 4096, got retained=" <> show retained) (retained <= 4096)
+        -- Most recent entry MUST still be retained after evicting older entries
+        mNewest <- lookupChallengePinCache cache (BS8.pack "state-flood-5000")
+        mNewest @?= Just (TargetId "up-1")
     ]
 
 waitUntil :: Int -> IO Bool -> IO ()

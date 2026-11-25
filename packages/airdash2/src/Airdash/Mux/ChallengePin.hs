@@ -3,16 +3,22 @@
 module Airdash.Mux.ChallengePin
   ( ChallengePinCache
   , newChallengePinCache
+  , newChallengePinCacheBounded
   , lookupChallengePinCache
   , insertChallengePinCache
   , sweepChallengePinCache
   ) where
 
 import Control.Concurrent.STM
+import Crypto.Random (getRandomBytes)
+import Data.Bits (shiftL, (.|.))
 import Data.ByteString (ByteString)
-import Data.Hashable (hash)
+import Data.ByteString qualified as BS
+import Data.Hashable (hashWithSalt)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Set (Set)
+import Data.Set qualified as Set
 import Data.Vector (Vector)
 import Data.Vector qualified as V
 import Data.Word (Word64)
@@ -25,32 +31,55 @@ data PinEntry = PinEntry
   }
   deriving stock (Eq, Show)
 
-data ChallengePinCache = ChallengePinCache
-  { cpShardsVec :: !(Vector (TVar (Map ByteString PinEntry)))
-  , cpTtlNs :: !Word64
+data PinShard = PinShard
+  { psByKey :: !(Map ByteString PinEntry)
+  , psByExpiry :: !(Set (Word64, ByteString))
   }
 
+emptyPinShard :: PinShard
+emptyPinShard = PinShard Map.empty Set.empty
+
+data ChallengePinCache = ChallengePinCache
+  { cpShardsVec :: !(Vector (TVar PinShard))
+  , cpTtlNs :: !Word64
+  , cpMaxPerShard :: !Int
+  , cpHashSalt :: !Int
+  }
+
+defaultMaxPinEntriesPerShard :: Int
+defaultMaxPinEntriesPerShard = 4096
+
 newChallengePinCache :: Int -> Int -> IO ChallengePinCache
-newChallengePinCache numShards ttlSec = do
+newChallengePinCache numShards ttlSec =
+  newChallengePinCacheBounded numShards ttlSec defaultMaxPinEntriesPerShard
+
+newChallengePinCacheBounded :: Int -> Int -> Int -> IO ChallengePinCache
+newChallengePinCacheBounded numShards ttlSec maxPerShard = do
   let n = max 1 numShards
       ttlNs = fromIntegral (max 1 ttlSec) * 1_000_000_000
-  shards <- V.replicateM n (newTVarIO Map.empty)
-  pure ChallengePinCache {cpShardsVec = shards, cpTtlNs = ttlNs}
+      cap = max 1 maxPerShard
+  saltBytes <- getRandomBytes 8 :: IO ByteString
+  let salt64 = BS.foldl' (\acc b -> (acc `shiftL` 8) .|. fromIntegral b) (0 :: Word64) saltBytes
+      salt = fromIntegral salt64 :: Int
+  shards <- V.replicateM n (newTVarIO emptyPinShard)
+  pure ChallengePinCache {cpShardsVec = shards, cpTtlNs = ttlNs, cpMaxPerShard = cap, cpHashSalt = salt}
 
-shardFor :: ChallengePinCache -> ByteString -> TVar (Map ByteString PinEntry)
+shardFor :: ChallengePinCache -> ByteString -> TVar PinShard
 shardFor cache st =
-  cpShardsVec cache V.! (abs (hash st) `mod` V.length (cpShardsVec cache))
+  let h = hashWithSalt (cpHashSalt cache) st
+      idx = (h `mod` V.length (cpShardsVec cache) + V.length (cpShardsVec cache)) `mod` V.length (cpShardsVec cache)
+   in cpShardsVec cache V.! idx
 
 lookupChallengePinCache :: ChallengePinCache -> ByteString -> IO (Maybe TargetId)
 lookupChallengePinCache cache st = do
   now <- getMonotonicTimeNSec
   let var = shardFor cache st
   atomically $ do
-    m <- readTVar var
-    case Map.lookup st m of
+    sh <- readTVar var
+    case Map.lookup st (psByKey sh) of
       Just (PinEntry tid e) | e > now -> pure (Just tid)
-      Just _ -> do
-        writeTVar var (Map.delete st m)
+      Just (PinEntry _ e) -> do
+        writeTVar var PinShard {psByKey = Map.delete st (psByKey sh), psByExpiry = Set.delete (e, st) (psByExpiry sh)}
         pure Nothing
       Nothing -> pure Nothing
 
@@ -58,7 +87,35 @@ insertChallengePinCache :: ChallengePinCache -> ByteString -> TargetId -> IO ()
 insertChallengePinCache cache st tid = do
   now <- getMonotonicTimeNSec
   let expAt = now + cpTtlNs cache
-  atomically $ modifyTVar' (shardFor cache st) (Map.insert st (PinEntry tid expAt))
+      cap = cpMaxPerShard cache
+  atomically $ modifyTVar' (shardFor cache st) $ \sh0 ->
+    let -- Remove previous entry + expiry index if updating an existing key
+        sh1 =
+          case Map.lookup st (psByKey sh0) of
+            Nothing -> sh0
+            Just old ->
+              PinShard
+                { psByKey = Map.delete st (psByKey sh0)
+                , psByExpiry = Set.delete (peExpiryNs old, st) (psByExpiry sh0)
+                }
+        -- Drop expired entries at head of expiry queue, then evict oldest if still at cap
+        sh2 = evictForInsert now cap sh1
+     in PinShard
+          { psByKey = Map.insert st (PinEntry tid expAt) (psByKey sh2)
+          , psByExpiry = Set.insert (expAt, st) (psByExpiry sh2)
+          }
+  where
+    evictForInsert now cap sh
+      | Map.size (psByKey sh) < cap =
+          case Set.minView (psByExpiry sh) of
+            Just ((e, k), rest) | e <= now ->
+              evictForInsert now cap PinShard {psByKey = Map.delete k (psByKey sh), psByExpiry = rest}
+            _ -> sh
+      | otherwise =
+          case Set.minView (psByExpiry sh) of
+            Nothing -> sh
+            Just ((_, k), rest) ->
+              evictForInsert now cap PinShard {psByKey = Map.delete k (psByKey sh), psByExpiry = rest}
 
 sweepChallengePinCache :: ChallengePinCache -> IO Int
 sweepChallengePinCache cache = do
@@ -67,8 +124,9 @@ sweepChallengePinCache cache = do
   where
     sweepShard now acc var = do
       removed <- atomically $ do
-        m <- readTVar var
-        let m' = Map.filter (\e -> peExpiryNs e > now) m
-        writeTVar var m'
-        pure (Map.size m - Map.size m')
+        sh <- readTVar var
+        let (expiredSet, liveSet) = Set.spanAntitone (\(e, _) -> e <= now) (psByExpiry sh)
+            liveMap = foldl' (\m (_, k) -> Map.delete k m) (psByKey sh) expiredSet
+        writeTVar var PinShard {psByKey = liveMap, psByExpiry = liveSet}
+        pure (Set.size expiredSet)
       pure (acc + removed)

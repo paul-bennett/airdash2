@@ -93,7 +93,7 @@ main = do
                     }
                 ]
             , cfgDedup = DedupConfig 16 30 8192
-            , cfgStatePin = StatePinConfig 16 60
+            , cfgStatePin = defaultStatePinConfig
             , cfgSecurity = defaultSecurityConfig
             , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0, telQueueCapacity = 8192}
             }

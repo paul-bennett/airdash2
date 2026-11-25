@@ -177,7 +177,7 @@ startServerWithDict dict cfg mCustomPolicy runner = do
     Right () -> do
       store <- newConfigStore dict cfg mCustomPolicy
       dedup <- newDedupCache (dcShards (cfgDedup cfg)) (dcTtlSeconds (cfgDedup cfg)) (dcMaxEntriesPerShard (cfgDedup cfg))
-      pinCache <- newChallengePinCache (spShards (cfgStatePin cfg)) (spTtlSeconds (cfgStatePin cfg))
+      pinCache <- newChallengePinCacheBounded (spShards (cfgStatePin cfg)) (spTtlSeconds (cfgStatePin cfg)) (spMaxEntriesPerShard (cfgStatePin cfg))
       tel <- startTelemetry (cfgTelemetry cfg)
       poolMgr <- newUpstreamPoolManager (cfgUpstreams cfg)
       health <- startHealthTracker dict poolMgr tel (cfgUpstreams cfg)

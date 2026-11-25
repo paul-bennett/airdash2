@@ -326,17 +326,19 @@ instance FromJSON DedupConfig where
 data StatePinConfig = StatePinConfig
   { spShards :: !Int
   , spTtlSeconds :: !Int
+  , spMaxEntriesPerShard :: !Int
   }
   deriving stock (Eq, Show, Generic)
 
 defaultStatePinConfig :: StatePinConfig
-defaultStatePinConfig = StatePinConfig 16 60
+defaultStatePinConfig = StatePinConfig 16 60 4096
 
 instance FromJSON StatePinConfig where
   parseJSON = withObject "StatePinConfig" $ \o ->
     StatePinConfig
       <$> o .:? "shards" .!= 16
       <*> o .:? "ttl_seconds" .!= 60
+      <*> o .:? "max_entries_per_shard" .!= 4096
 
 parseConfigYaml :: ByteString -> Either Text AirdashConfig
 parseConfigYaml bs =
