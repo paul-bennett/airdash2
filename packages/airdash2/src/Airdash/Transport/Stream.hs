@@ -22,6 +22,7 @@ module Airdash.Transport.Stream
   , newStreamClientPool
   , closeStreamClientPool
   , sendViaStreamPool
+  , sendViaStreamPoolWithRetransmit
   , streamPoolSlotCount
   ) where
 
@@ -37,12 +38,14 @@ import Data.IntMap.Strict qualified as IntMap
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Word (Word64, Word8)
+import GHC.Clock (getMonotonicTimeNSec)
 import Network.Radius'.Types (Packet (..), PacketId)
 import Network.Radius'.Wire (decodePacket, encodePacket, maxPacketLength, minPacketLength, peekPacketLength)
 import Network.Socket (Socket)
 import Network.Socket qualified as Sock
 import Network.Socket.ByteString qualified as SB
 import System.Timeout (timeout)
+import Airdash.Retransmit
 
 -- | Abstract stream transport for RFC 6613 (TCP) and RFC 6614 (RadSec TLS).
 data ByteStream = ByteStream
@@ -262,6 +265,37 @@ sendViaStreamPool pool timeoutMs buildPkt = do
             case mResp of
               Nothing -> pure (Left "Stream upstream timed out")
               Just res -> pure res
+
+-- | Send a request over a pooled TCP / RadSec stream following 'RetransmitPolicy'.
+-- On reliable stream transports (RFC 6613 / RFC 6614), TCP handles segment loss;
+-- retries occur only on connection failure or response timeout within @MRC@/@MRD@.
+sendViaStreamPoolWithRetransmit ::
+  StreamClientPool ->
+  RetransmitPolicy ->
+  (Int -> Int -> IO ()) ->
+  (PacketId -> IO Packet) ->
+  IO (Either Text (Packet, Int))
+sendViaStreamPoolWithRetransmit pool policy onAttempt buildPkt = do
+  startNs <- getMonotonicTimeNSec
+  loop startNs 1 0 Nothing
+  where
+    loop startNs attempt prevDelay mLastErr = do
+      nowNs <- getMonotonicTimeNSec
+      let elapsedMs :: Int
+          elapsedMs = if nowNs >= startNs then fromIntegral ((nowNs - startNs) `div` 1_000_000) else 0
+      if not (shouldContinueRetransmit policy attempt elapsedMs)
+        then pure (Left (maybe "Stream upstream timed out" id mLastErr))
+        else do
+          u <- sampleUnitJitter
+          let plannedMs = nextRetransmitDelayMs policy attempt prevDelay u
+          case clampToRemainingDuration policy elapsedMs plannedMs of
+            Nothing -> pure (Left (maybe "Stream upstream reached MRD" id mLastErr))
+            Just waitMs -> do
+              onAttempt attempt waitMs
+              eRes <- sendViaStreamPool pool waitMs buildPkt
+              case eRes of
+                Right pkt -> pure (Right (pkt, attempt - 1))
+                Left err -> loop startNs (attempt + 1) plannedMs (Just err)
 
 acquireSlotAndId ::
   StreamClientPool ->

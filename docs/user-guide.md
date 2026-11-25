@@ -57,6 +57,32 @@ cabal run exe:airdash2 -- --config examples/airdash2.yaml
 kill -HUP <airdash2-pid>
 ```
 
+### Sending Test Requests with `airdash2-client`
+`airdash2-client` is a built-in RADIUS client CLI supporting UDP, TCP (RFC 6613), and RadSec (RFC 6614), automatic dictionary-driven attribute encryption (`User-Password`, `Tunnel-Password`, `MS-MPPE-*`), cleartext `CHAP-Password` convenience, RFC 5080 exponential-backoff retransmissions, and response verification.
+
+```bash
+# 1. Supply comma-separated attributes on the command line (-a)
+cabal run airdash2-client -- \
+  -H 127.0.0.1 -P 1812 -s testing123 -m -v \
+  -a 'User-Name = "alice@corp.example", User-Password = "secret", Service-Type = Framed-User'
+
+# 2. Pipe single or blank-line-separated multi-packet batches via stdin
+printf 'User-Name = alice@corp.example\nUser-Password = secret\n\nPacket-Type = status-server\n' | \
+  cabal run airdash2-client -- -H 127.0.0.1 -P 1812 -s testing123 --json
+
+# 3. Customize RFC 5080 retransmission timers (IRT, MRT, retries, MRD, backoff, jitter)
+cabal run airdash2-client -- \
+  -H 127.0.0.1 -P 1812 -s testing123 -c status-server \
+  --timeout 1000 --max-timeout 8000 --retries 4 --max-duration 20000 --backoff 2.0 --jitter 0.1 -v
+
+# 4. Send over RadSec TLS/TCP (RFC 6614; defaults to port 2083 & secret "radsec")
+cabal run airdash2-client -- \
+  -H idp.partner.example -T radsec --ca-file /etc/airdash2/ca.crt \
+  -a 'User-Name = "alice@partner.example", User-Password = "secret"'
+```
+
+Exit codes: `0` on positive reply (`Access-Accept` / `Accounting-Response` / `CoA-ACK` / `Disconnect-ACK`), `1` on reject/NAK, `2` on `Access-Challenge`, `3` on timeout, error, or invalid response authenticator.
+
 ---
 
 ## 3. Configuration Reference (YAML)
@@ -132,7 +158,7 @@ clients:
 ```
 
 ### 3.4 `upstreams`
-Define next-hop RADIUS servers. Each upstream can independently use UDP, TCP, or RadSec—even when combined inside a single fan-out route:
+Define next-hop RADIUS servers. Each upstream can independently use UDP, TCP, or RadSec—even when combined inside a single fan-out route—and uses an RFC 5080 §2.2.1 retransmission policy (preserving `PacketId` & `Request Authenticator` across UDP retransmissions; automatically derived from `timeout_ms`/`retries` if `retransmit:` is omitted):
 
 ```yaml
 upstreams:
@@ -145,6 +171,13 @@ upstreams:
     retries: 1
     min_pool_size: 2
     max_pool_size: 16       # Auto-scales up to 16 * 256 = 4,096 concurrent in-flight IDs
+    retransmit:             # Optional explicit RFC 5080 §2.2.1 policy
+      initial_timeout_ms: 2000   # IRT
+      max_timeout_ms: 16000      # MRT (0 = uncapped)
+      max_count: 5               # MRC total attempts (0 = unlimited until MRD)
+      max_duration_ms: 30000     # MRD total budget in ms (0 = uncapped)
+      backoff_factor: 2.0
+      jitter_fraction: 0.1       # ±10% RAND jitter
     status_server_probe:
       enabled: true
       interval_ms: 5000

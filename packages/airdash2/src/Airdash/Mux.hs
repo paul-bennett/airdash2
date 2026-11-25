@@ -41,7 +41,7 @@ import Airdash.Policy
 import Airdash.StatusServer (HealthTracker, getTargetHealth)
 import Airdash.Telemetry
 import Airdash.Telemetry.Types (SpanContext, SpanKind (..))
-import Airdash.Transport (UpstreamPoolManager, sendToUpstream)
+import Airdash.Transport (UpstreamPoolManager, sendToUpstreamWithRetransmit)
 import Airdash.Types
 
 -- | Pure streaming reducer for 'ResponsePolicy'.
@@ -411,19 +411,22 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
         [ ("radius.target", unTargetId tid)
         , ("radius.transport", T.pack (show (udTransport ud)))
         ]
-        $ \_spanCtx _attrsVar -> do
+        $ \_spanCtx attrsVar -> do
           t0 <- getMonotonicTimeNSec
           let upSec = upstreamSecret ud
               clientSec = cdSecret (rcClient ctx)
               clientReqAuth = pktAuthenticator reqPkt
-          res <- attemptRetries (max 0 (udRetries ud)) ud upSec clientSec clientReqAuth reqPkt
+              retxPolicy = effectiveRetransmitPolicy ud
+          res <- dispatchWithPolicy attrsVar retxPolicy ud upSec clientSec clientReqAuth reqPkt
           t1 <- getMonotonicTimeNSec
           let durMs = fromIntegral (t1 - t0) / 1_000_000.0
           case res of
             Left err -> do
               recordCounter (mrTelemetry mr) "airdash.upstream.errors" 1 [("target", unTargetId tid)]
               pure (OutcomeErr tid err)
-            Right clientResp -> do
+            Right (clientResp, retxCount) -> do
+              when (retxCount > 0) $
+                atomically (modifyTVar' attrsVar (("radius.retransmits", T.pack (show retxCount)) :))
               recordHistogram (mrTelemetry mr) "airdash.upstream.latency_ms" durMs [("target", unTargetId tid)]
               when (pktCode clientResp == AccessChallenge) $
                 case getAttrByName dict "State" clientResp of
@@ -437,7 +440,7 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
         Just AttrDef {adOid = StandardAttr w} -> w
         _ -> 33
 
-    attemptRetries retriesLeft ud upSec clientSec clientReqAuth pkt = do
+    dispatchWithPolicy _attrsVar retxPolicy _ud upSec clientSec clientReqAuth pkt = do
       upReqAuth <- generateRequestAuthenticator
       sentAuthVar <- newTVarIO upReqAuth
       let proxyTag = proxyStateTagPrefix <> unAuthenticator clientReqAuth
@@ -445,7 +448,10 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
             if addProxyState
               then pkt {pktAvps = pktAvps pkt <> [RawAvp proxyStateCode proxyTag]}
               else pkt
-      eResp <- sendToUpstream (mrPoolMgr mr) tid (udTimeoutMs ud) $ \pid -> do
+          onAttempt attempt _waitMs =
+            when (attempt > 1) $
+              recordCounter (mrTelemetry mr) "airdash.upstream.retransmits" 1 [("target", unTargetId tid)]
+      eResp <- sendToUpstreamWithRetransmit (mrPoolMgr mr) tid retxPolicy onAttempt $ \pid -> do
         eRekeyed <- rekeyRequest dict clientSec clientReqAuth upSec upReqAuth (pktWithProxy {pktId = pid})
         case eRekeyed of
           Left err -> ioError (userError ("Re-key request failed: " <> show err))
@@ -453,11 +459,8 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
             atomically (writeTVar sentAuthVar (pktAuthenticator rekeyed))
             pure rekeyed
       case eResp of
-        Left err
-          | retriesLeft > 0 ->
-              attemptRetries (retriesLeft - 1) ud upSec clientSec clientReqAuth pkt
-          | otherwise -> pure (Left err)
-        Right upResp -> do
+        Left err -> pure (Left err)
+        Right (upResp, retxCount) -> do
           actualUpAuth <- readTVarIO sentAuthVar
           let authOk = verifyResponseAuth upSec actualUpAuth upResp
               maOk =
@@ -475,7 +478,7 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
               eCliResp <- rekeyResponse dict upSec actualUpAuth clientSec clientReqAuth respWithClientId
               case eCliResp of
                 Left err -> pure (Left ("Re-key response failed: " <> T.pack (show err)))
-                Right cliResp -> pure (Right cliResp)
+                Right cliResp -> pure (Right (cliResp, retxCount))
 
 -- | Strip only our own appended Proxy-State tag, preserving any downstream NAS Proxy-State attributes.
 stripOurProxyState :: Word8 -> ByteString -> [RawAvp] -> [RawAvp]

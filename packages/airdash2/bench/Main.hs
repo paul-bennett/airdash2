@@ -62,6 +62,7 @@ main = do
               , udMaxPoolSize = 8
               , udTls = Nothing
               , udStatusServerProbe = defaultHealthCheckConfig
+              , udRetransmit = Nothing
               }
           | (i, (port, _, _)) <- zip ([1 ..] :: [Int]) upstreams
           ]

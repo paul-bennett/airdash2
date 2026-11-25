@@ -10,6 +10,7 @@ module Airdash.Transport.UDP
   , newUdpClientPool
   , closeUdpClientPool
   , sendViaUdpPool
+  , sendViaUdpPoolWithRetransmit
   , udpPoolSlotCount
   ) where
 
@@ -22,12 +23,14 @@ import Data.IntMap.Strict (IntMap)
 import Data.IntMap.Strict qualified as IntMap
 import Data.Text (Text)
 import Data.Text qualified as T
+import GHC.Clock (getMonotonicTimeNSec)
 import Network.Radius'.Types (Packet (..), PacketId)
 import Network.Radius'.Wire (decodePacket, encodePacket)
 import Network.Socket (AddrInfo (..), SockAddr (..), Socket, SocketType (..))
 import Network.Socket qualified as Sock
 import Network.Socket.ByteString qualified as SB
 import System.Timeout (timeout)
+import Airdash.Retransmit
 import Airdash.Transport.Stream (IdMask256, allocIdFromMask, freeIdInMask, fullIdMask)
 import Airdash.Types (PeerAddr (..))
 
@@ -132,7 +135,23 @@ sendViaUdpPool ::
   Int ->
   (PacketId -> IO Packet) ->
   IO (Either Text Packet)
-sendViaUdpPool pool timeoutMs buildPkt = do
+sendViaUdpPool pool timeoutMs buildPkt =
+  fmap fst <$> sendViaUdpPoolWithRetransmit pool (singleShotPolicy timeoutMs) (\_ _ -> pure ()) buildPkt
+
+-- | Send a request over a pooled UDP socket following an RFC 5080 'RetransmitPolicy'.
+-- Holds a single @(slot, PacketId, respVar)@ lease across all retransmissions so:
+--
+--   1. Retransmissions carry the exact same 'PacketId' and 'Authenticator' (RFC 5080 §2.2.1).
+--   2. A delayed response to an earlier transmission is accepted immediately even during a later wait window.
+--
+-- Returns @(responsePacket, retransmitCount)@ where @retransmitCount == 0@ on first-try success.
+sendViaUdpPoolWithRetransmit ::
+  UdpClientPool ->
+  RetransmitPolicy ->
+  (Int -> Int -> IO ()) ->
+  (PacketId -> IO Packet) ->
+  IO (Either Text (Packet, Int))
+sendViaUdpPoolWithRetransmit pool policy onAttempt buildPkt = do
   eLease <- acquireSlotAndId pool
   case eLease of
     Left err -> pure (Left err)
@@ -140,16 +159,34 @@ sendViaUdpPool pool timeoutMs buildPkt = do
       bracket (pure ()) (\_ -> releaseSlotId slot pid) $ \_ -> do
         pkt <- buildPkt pid
         let wire = encodePacket pkt
-        eSend <- try (SB.sendAll (usSock slot) wire)
-        case eSend of
-          Left (ex :: SomeException) -> do
-            markUdpSlotDead pool slot
-            pure (Left ("UDP send error: " <> T.pack (show ex)))
-          Right () -> do
-            mResp <- timeout (max 50 timeoutMs * 1000) (atomically (takeTMVar respVar))
-            case mResp of
-              Nothing -> pure (Left "UDP upstream timed out")
-              Just res -> pure res
+        startNs <- getMonotonicTimeNSec
+        loop slot respVar wire startNs 1 0
+  where
+    loop slot respVar wire startNs attempt prevDelay = do
+      nowNs <- getMonotonicTimeNSec
+      let elapsedMs :: Int
+          elapsedMs = if nowNs >= startNs then fromIntegral ((nowNs - startNs) `div` 1_000_000) else 0
+      if not (shouldContinueRetransmit policy attempt elapsedMs)
+        then pure (Left ("UDP upstream timed out after " <> T.pack (show (attempt - 1)) <> " attempt(s)"))
+        else do
+          u <- sampleUnitJitter
+          let plannedMs = nextRetransmitDelayMs policy attempt prevDelay u
+          case clampToRemainingDuration policy elapsedMs plannedMs of
+            Nothing ->
+              pure (Left ("UDP upstream reached MRD after " <> T.pack (show (attempt - 1)) <> " attempt(s)"))
+            Just waitMs -> do
+              onAttempt attempt waitMs
+              eSend <- try (SB.sendAll (usSock slot) wire)
+              case eSend of
+                Left (ex :: SomeException) -> do
+                  markUdpSlotDead pool slot
+                  pure (Left ("UDP send error: " <> T.pack (show ex)))
+                Right () -> do
+                  mResp <- timeout (waitMs * 1000) (atomically (takeTMVar respVar))
+                  case mResp of
+                    Just (Right resp) -> pure (Right (resp, attempt - 1))
+                    Just (Left err) -> pure (Left err)
+                    Nothing -> loop slot respVar wire startNs (attempt + 1) plannedMs
 
 acquireSlotAndId ::
   UdpClientPool ->

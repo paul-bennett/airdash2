@@ -13,6 +13,7 @@ module Airdash.Types
   , ClientDef (..)
   , UpstreamDef (..)
   , upstreamSecret
+  , effectiveRetransmitPolicy
   , UserRecord (..)
   , ExternalAuthCheck (..)
   , AuthOutcome (..)
@@ -42,6 +43,7 @@ import Data.Text.Encoding qualified as TE
 import Data.Word (Word8)
 import GHC.Generics (Generic)
 import Network.Radius'.Types
+import Airdash.Retransmit (RetransmitPolicy (..), legacyRetriesPolicy)
 
 newtype TargetId = TargetId {unTargetId :: Text}
   deriving stock (Eq, Ord, Show, Generic)
@@ -176,6 +178,8 @@ data UpstreamDef = UpstreamDef
   , udMaxPoolSize :: !Int
   , udTls :: !(Maybe TlsConfig)
   , udStatusServerProbe :: !HealthCheckConfig
+  , udRetransmit :: !(Maybe RetransmitPolicy)
+  -- ^ Optional explicit RFC 5080 retransmission policy (overrides @timeout_ms@/@retries@ when present).
   }
   deriving stock (Eq, Show, Generic)
 
@@ -197,6 +201,7 @@ instance FromJSON UpstreamDef where
       <*> o .:? "max_pool_size" .!= 8
       <*> o .:? "tls"
       <*> pure hc
+      <*> o .:? "retransmit"
 
 upstreamSecret :: UpstreamDef -> SharedSecret
 upstreamSecret ud =
@@ -204,6 +209,15 @@ upstreamSecret ud =
     (Just s, _) -> s
     (Nothing, TransportRadSec) -> SharedSecret "radsec"
     (Nothing, _) -> SharedSecret ""
+
+-- | Effective RFC 5080 retransmission policy for an upstream: uses explicit
+-- 'udRetransmit' when configured, or derives an RFC 5080 backoff policy from
+-- 'udTimeoutMs' and 'udRetries'.
+effectiveRetransmitPolicy :: UpstreamDef -> RetransmitPolicy
+effectiveRetransmitPolicy ud =
+  case udRetransmit ud of
+    Just rp -> rp
+    Nothing -> legacyRetriesPolicy (udTimeoutMs ud) (udRetries ud)
 
 data IncomingRequest = IncomingRequest
   { irPeer :: !PeerAddr

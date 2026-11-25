@@ -35,12 +35,14 @@ import Test.Tasty
 import Test.Tasty.Hedgehog (testProperty)
 import Test.Tasty.HUnit
 import Airdash.Auth.Backend
+import Airdash.Client
 import Airdash.Config
 import Airdash.Mux
 import Airdash.Mux.ChallengePin
 import Airdash.Mux.Dedup
 import Airdash.Pipeline
 import Airdash.Policy
+import Airdash.Retransmit
 import Airdash.Server
 import Airdash.StatusServer
 import Airdash.Telemetry
@@ -353,8 +355,8 @@ liveIntegrationTests dict =
                               [ ClientDef (ClientId "test-cli") "Test Client" "127.0.0.1" clientSecret
                               ]
                           , cfgUpstreams =
-                              [ UpstreamDef (TargetId "up-udp") "127.0.0.1" udpPort TransportUDP (Just udpSecret) 3000 0 1 4 Nothing defaultHealthCheckConfig
-                              , UpstreamDef (TargetId "up-tcp") "127.0.0.1" tcpPort TransportTCP (Just tcpSecret) 3000 0 1 4 Nothing defaultHealthCheckConfig
+                              [ UpstreamDef (TargetId "up-udp") "127.0.0.1" udpPort TransportUDP (Just udpSecret) 3000 0 1 4 Nothing defaultHealthCheckConfig Nothing
+                              , UpstreamDef (TargetId "up-tcp") "127.0.0.1" tcpPort TransportTCP (Just tcpSecret) 3000 0 1 4 Nothing defaultHealthCheckConfig Nothing
                               , UpstreamDef
                                   (TargetId "up-radsec")
                                   "127.0.0.1"
@@ -367,6 +369,7 @@ liveIntegrationTests dict =
                                   4
                                   (Just (TlsConfig Nothing Nothing Nothing False True (Just "127.0.0.1")))
                                   defaultHealthCheckConfig
+                                  Nothing
                               ]
                           , cfgBackends = []
                           , cfgRoutes =
@@ -510,7 +513,7 @@ liveIntegrationTests dict =
     , testCase "Auto-scaling multi-socket UDP pool handles >256 (300) concurrent in-flight IDs" $ do
         hits <- newTVarIO (0 :: Int)
         bracket (startMockUdpUpstream dict (SharedSecret "pool-sec") hits False 150_000 "ok") (\(_, s, a) -> cancel a >> Sock.close s) $ \(upPort, _, _) -> do
-          let ud = UpstreamDef (TargetId "scale-up") "127.0.0.1" upPort TransportUDP (Just (SharedSecret "pool-sec")) 5000 0 1 4 Nothing defaultHealthCheckConfig
+          let ud = UpstreamDef (TargetId "scale-up") "127.0.0.1" upPort TransportUDP (Just (SharedSecret "pool-sec")) 5000 0 1 4 Nothing defaultHealthCheckConfig Nothing
           mgr <- newUpstreamPoolManager [ud]
           results <-
             mapConcurrently
@@ -541,6 +544,7 @@ liveIntegrationTests dict =
                   2
                   Nothing
                   (HealthCheckConfig True 60 80 2 2)
+                  Nothing
           tel <- newNoopTelemetry
           mgr <- newUpstreamPoolManager [ud]
           ht <- startHealthTracker dict mgr tel [ud]
@@ -565,8 +569,8 @@ liveIntegrationTests dict =
                     , cfgListeners = [ListenerConfig "udp-pin" "127.0.0.1" 0 TransportUDP RoleAuth Nothing]
                     , cfgClients = [ClientDef (ClientId "c1") "C1" "127.0.0.1" cliSec]
                     , cfgUpstreams =
-                        [ UpstreamDef (TargetId "up-1") "127.0.0.1" p1 TransportUDP (Just (SharedSecret "up1-sec")) 3000 0 1 2 Nothing defaultHealthCheckConfig
-                        , UpstreamDef (TargetId "up-2") "127.0.0.1" p2 TransportUDP (Just (SharedSecret "up2-sec")) 3000 0 1 2 Nothing defaultHealthCheckConfig
+                        [ UpstreamDef (TargetId "up-1") "127.0.0.1" p1 TransportUDP (Just (SharedSecret "up1-sec")) 3000 0 1 2 Nothing defaultHealthCheckConfig Nothing
+                        , UpstreamDef (TargetId "up-2") "127.0.0.1" p2 TransportUDP (Just (SharedSecret "up2-sec")) 3000 0 1 2 Nothing defaultHealthCheckConfig Nothing
                         ]
                     , cfgBackends = []
                     , cfgRoutes = []
@@ -824,6 +828,215 @@ liveIntegrationTests dict =
             pktCode rExt @?= AccessAccept
             getAttrByName dict "Reply-Message" rExt @?= Right (Just (ValText "ext-vlan-404"))
             stopServer extSrv
+    , testCase "Pure RFC 5080 RetransmitPolicy schedule & Airdash.Client AVP parser/crafter" $ do
+        -- Exact RFC 5080 exponential backoff schedule (jitter=0 for deterministic check):
+        let p =
+              RetransmitPolicy
+                { rpInitialTimeoutMs = 2000
+                , rpMaxTimeoutMs = 10000
+                , rpMaxCount = 5
+                , rpMaxDurationMs = 25000
+                , rpBackoffFactor = 2.0
+                , rpJitterFraction = 0.0
+                }
+        retransmitSchedulePure p (repeat 0.0) @?= [2000, 4000, 8000, 10000, 1000]
+        -- With ±10% jitter: attempt 1 at u=+1.0 -> 2200, u=-1.0 -> 1800
+        let pJit = defaultRfc5080Policy
+        nextRetransmitDelayMs pJit 1 0 1.0 @?= 2200
+        nextRetransmitDelayMs pJit 1 0 (-1.0) @?= 1800
+
+        -- Comma-separated + quoted comma + := / += operators + comments
+        parseAttrPairs "User-Name = \"alice, jr\"@corp.example, User-Password := \"s3cr,et\", Service-Type += Framed-User # trailing"
+          @?= Right
+            [ ("User-Name", "\"alice, jr\"@corp.example")
+            , ("User-Password", "s3cr,et")
+            , ("Service-Type", "Framed-User")
+            ]
+        -- Multi-packet batch via blank lines
+        parsePacketBatch "# comment\nUser-Name = u1\nUser-Password = p1\n\nUser-Name = u2, NAS-Port = 7\n"
+          @?= Right
+            [ [("User-Name", "u1"), ("User-Password", "p1")]
+            , [("User-Name", "u2"), ("NAS-Port", "7")]
+            ]
+
+        -- Build signed PAP request with automatic User-Password encryption & VALUE lookup
+        let sec = SharedSecret "cli-test-secret"
+            ra = Authenticator (BS.pack [1 .. 16])
+        Right papPkt <-
+          pure $
+            buildClientRequest
+              dict
+              sec
+              AccessRequest
+              42
+              ra
+              False
+              [ ("User-Name", "alice@corp.example")
+              , ("User-Password", "hunter2")
+              , ("Service-Type", "Framed-User")
+              ]
+        pktCode papPkt @?= AccessRequest
+        pktId papPkt @?= 42
+        extractPapPassword dict sec papPkt @?= Right (Just "hunter2")
+        getAttrByName dict "Service-Type" papPkt @?= Right (Just (ValWord32 2))
+
+        -- Build CHAP request using cleartext CHAP-Password convenience
+        Right chapPkt <-
+          pure $
+            buildClientRequest
+              dict
+              sec
+              AccessRequest
+              9
+              ra
+              False
+              [("User-Name", "bob"), ("CHAP-Password", "chap-pass")]
+        assertBool "CHAP-Password verifies cleanly" (verifyChap dict chapPkt "chap-pass")
+
+        -- Status-Server automatically adds Message-Authenticator
+        Right stPkt <- pure (buildClientRequest dict sec StatusServer 7 ra False [])
+        assertBool "Status-Server includes valid Message-Authenticator" (verifyMessageAuthenticator dict sec ra stPkt)
+    , testCase "Live Server RFC 5080 Retransmission Policy preserves PacketId & Authenticator across UDP drops + OTel metric" $ do
+        seenVar <- newTVarIO ([] :: [(PacketId, Authenticator)])
+        let upSec = SharedSecret "flaky-up-sec"
+            cliSec = SharedSecret "flaky-cli-sec"
+        -- Flaky upstream drops first 2 packets and replies Access-Accept on the 3rd!
+        bracket (startFlakyUdpUpstream dict upSec 2 seenVar "recovered-after-retx") (\(_, s, a) -> cancel a >> Sock.close s) $ \(flakyPort, _, _) -> do
+          let retx =
+                RetransmitPolicy
+                  { rpInitialTimeoutMs = 80
+                  , rpMaxTimeoutMs = 400
+                  , rpMaxCount = 4
+                  , rpMaxDurationMs = 5000
+                  , rpBackoffFactor = 1.5
+                  , rpJitterFraction = 0.0
+                  }
+              cfg =
+                AirdashConfig
+                  { cfgDictionaries = []
+                  , cfgListeners = [ListenerConfig "udp-retx" "127.0.0.1" 0 TransportUDP RoleAuth Nothing]
+                  , cfgClients = [ClientDef (ClientId "c-retx") "C Retx" "127.0.0.1" cliSec]
+                  , cfgUpstreams =
+                      [ UpstreamDef
+                          (TargetId "flaky-up")
+                          "127.0.0.1"
+                          flakyPort
+                          TransportUDP
+                          (Just upSec)
+                          500
+                          0
+                          1
+                          2
+                          Nothing
+                          defaultHealthCheckConfig
+                          (Just retx)
+                      ]
+                  , cfgBackends = []
+                  , cfgRoutes =
+                      [ RouteConfig
+                          "proxy-flaky"
+                          (RouteMatchConfig (Just ["access-request"]) Nothing Nothing Nothing [] Map.empty)
+                          []
+                          (ActionForward (ForwardActionConfig [TargetId "flaky-up"] (RpcPrimaryOnly Nothing) AmcFromPrimary PdcCancelRemaining False False False))
+                      ]
+                  , cfgDedup = defaultDedupConfig
+                  , cfgStatePin = defaultStatePinConfig
+                  , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True, telSampleRatio = 1.0}
+                  }
+          eSrv <- runServerFromConfig cfg
+          srv <- either (assertFailure . T.unpack) pure eSrv
+          let srvPort = serverBoundPorts srv Map.! "udp-retx"
+              reqAuth = Authenticator (BS.pack [21 .. 36])
+              req = finalizeRequest dict cliSec True (Packet AccessRequest 55 reqAuth [RawAvp 1 "user@flaky.example"])
+          resp <- sendUdpOnce srvPort (encodePacket req)
+          pktCode resp @?= AccessAccept
+          getAttrByName dict "Reply-Message" resp @?= Right (Just (ValText "recovered-after-retx"))
+
+          seen <- readTVarIO seenVar
+          length seen @?= 3
+          -- RFC 5080 §2.2.1 invariant: all 3 attempts MUST share identical PacketId & Request Authenticator!
+          case seen of
+            (firstPair : rest) -> assertBool ("All UDP retransmits must keep same (PacketId, Authenticator): " <> show seen) (all (== firstPair) rest)
+            [] -> assertFailure "Expected 3 upstream arrivals"
+
+          flushTelemetry (serverTelemetry srv)
+          Just im <- pure (getInMemoryTelemetry (serverTelemetry srv))
+          metrics <- readTVarIO (imMetrics im)
+          assertBool "Expected airdash.upstream.retransmits counter" (any (\m -> mpName m == "airdash.upstream.retransmits") metrics)
+          stopServer srv
+    , testCase "Live Airdash.Client (UDP with packet-loss retransmits, TCP, and end-server auth)" $
+        withSystemTempDirectory "airdash2-client-test" $ \tmpDir -> do
+          let sec = SharedSecret "client-live-sec"
+              usersYaml = tmpDir </> "users.yaml"
+          BS8.writeFile
+            usersYaml
+            ( BS8.unlines
+                [ "users:"
+                , "  carol@client.example:"
+                , "    password: \"carol-pw\""
+                , "    enabled: true"
+                , "    reply_attrs:"
+                , "      Reply-Message: \"Client-Auth-OK\""
+                ]
+            )
+          -- 1. Client UDP retransmission test against flaky server dropping first 2 datagrams
+          seenVar <- newTVarIO ([] :: [(PacketId, Authenticator)])
+          bracket (startFlakyUdpUpstream dict sec 2 seenVar "client-retx-ok") (\(_, s, a) -> cancel a >> Sock.close s) $ \(flakyPort, _, _) -> do
+            let target = ClientTarget "127.0.0.1" flakyPort sec TransportUDP Nothing
+                pol = RetransmitPolicy 60 300 4 5000 1.5 0.0
+            eRes <- sendClientRequest dict target pol (Just 77) True AccessRequest [("User-Name", "flaky-user")] (\_ _ -> pure ())
+            res <- either (assertFailure . T.unpack) pure eRes
+            pktCode (cerResponse res) @?= AccessAccept
+            cerAttempts res @?= 3
+            cerRetransmits res @?= 2
+            cerResponseAuthValid res @?= True
+            cerMessageAuthValid res @?= Just True
+            seen <- readTVarIO seenVar
+            length seen @?= 3
+            assertBool "Client preserved PacketId=77 and identical Authenticator on retransmits" (all (\(pid, auth) -> pid == 77 && auth == pktAuthenticator (cerRequest res)) seen)
+
+          -- 2. Client against live Airdash2 server (UDP + TCP + Status-Server + JSON formatting)
+          let cfg =
+                AirdashConfig
+                  { cfgDictionaries = []
+                  , cfgListeners =
+                      [ ListenerConfig "udp-cli" "127.0.0.1" 0 TransportUDP RoleAuth Nothing
+                      , ListenerConfig "tcp-cli" "127.0.0.1" 0 TransportTCP RoleAuth Nothing
+                      ]
+                  , cfgClients = [ClientDef (ClientId "cli") "CLI" "127.0.0.1" sec]
+                  , cfgUpstreams = []
+                  , cfgBackends = [BackendFile (BackendId "cli-users") usersYaml]
+                  , cfgRoutes =
+                      [ RouteConfig
+                          "cli-auth"
+                          (RouteMatchConfig (Just ["access-request"]) Nothing (Just "client.example") Nothing [] Map.empty)
+                          []
+                          (ActionAuthenticate (BackendId "cli-users") AuthModeLookup [])
+                      ]
+                  , cfgDedup = defaultDedupConfig
+                  , cfgStatePin = defaultStatePinConfig
+                  , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                  }
+          eSrv <- runServerFromConfig cfg
+          srv <- either (assertFailure . T.unpack) pure eSrv
+          let udpPort = serverBoundPorts srv Map.! "udp-cli"
+              tcpPort = serverBoundPorts srv Map.! "tcp-cli"
+              pol = singleShotPolicy 2000
+
+          -- UDP PAP Accept
+          Right rUdp <- sendClientRequest dict (ClientTarget "127.0.0.1" udpPort sec TransportUDP Nothing) pol Nothing True AccessRequest [("User-Name", "carol@client.example"), ("User-Password", "carol-pw")] (\_ _ -> pure ())
+          pktCode (cerResponse rUdp) @?= AccessAccept
+          cerResponseAuthValid rUdp @?= True
+          let jsonOut = formatResponseJson dict sec (pktAuthenticator (cerRequest rUdp)) rUdp
+          assertBool "JSON output parses cleanly" (isJust (Aeson.decode (BL.fromStrict jsonOut) :: Maybe Aeson.Value))
+
+          -- TCP PAP Accept + Status-Server
+          Right rTcp <- sendClientRequest dict (ClientTarget "127.0.0.1" tcpPort sec TransportTCP Nothing) pol Nothing True AccessRequest [("User-Name", "carol@client.example"), ("User-Password", "carol-pw")] (\_ _ -> pure ())
+          pktCode (cerResponse rTcp) @?= AccessAccept
+          Right rStatus <- sendClientRequest dict (ClientTarget "127.0.0.1" udpPort sec TransportUDP Nothing) pol Nothing False StatusServer [] (\_ _ -> pure ())
+          pktCode (cerResponse rStatus) @?= AccessAccept
+
+          stopServer srv
     ]
 
 waitUntil :: Int -> IO Bool -> IO ()
@@ -1153,3 +1366,34 @@ startMockRestAuthServer = do
     toLowerAscii c
       | c >= 'A' && c <= 'Z' = toEnum (fromEnum c + 32)
       | otherwise = c
+
+startFlakyUdpUpstream ::
+  Dictionary ->
+  SharedSecret ->
+  Int ->
+  TVar [(PacketId, Authenticator)] ->
+  Text ->
+  IO (Int, Socket, Async ())
+startFlakyUdpUpstream dict secret dropFirstN seenVar msg = do
+  let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Datagram}
+  ai <- resolveAddrOne hints "127.0.0.1" "0"
+  sock <- Sock.openSocket ai
+  Sock.bind sock (addrAddress ai)
+  port <- fromIntegral <$> Sock.socketPort sock
+  worker <- async (loop sock)
+  pure (port, sock, worker)
+  where
+    loop sock = do
+      (raw, peer) <- SB.recvFrom sock 4096
+      case decodePacket raw of
+        Right req -> do
+          cnt <- atomically $ do
+            cur <- readTVar seenVar
+            let next = cur <> [(pktId req, pktAuthenticator req)]
+            writeTVar seenVar next
+            pure (length next)
+          when (cnt > dropFirstN) $
+            SB.sendAllTo sock (encodePacket (mockReplyFor dict secret False msg req)) peer
+              `catch` (\(_ :: SomeException) -> pure ())
+        Left _ -> pure ()
+      loop sock

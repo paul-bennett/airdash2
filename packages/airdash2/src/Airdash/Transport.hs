@@ -7,6 +7,7 @@ module Airdash.Transport
   , closeUpstreamPoolManager
   , syncUpstreamPools
   , sendToUpstream
+  , sendToUpstreamWithRetransmit
   , upstreamPoolSlotCount
   ) where
 
@@ -15,6 +16,7 @@ import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Network.Radius'.Types (Packet, PacketId)
+import Airdash.Retransmit (RetransmitPolicy)
 import Airdash.Transport.RadSec (newRadSecClientPool)
 import Airdash.Transport.Stream
 import Airdash.Transport.TCP (newTcpClientPool)
@@ -90,6 +92,25 @@ sendToUpstream (UpstreamPoolManager var) tid timeoutMs buildPkt = do
     Just (PoolUDP _ p) -> sendViaUdpPool p timeoutMs buildPkt
     Just (PoolTCP _ p) -> sendViaStreamPool p timeoutMs buildPkt
     Just (PoolRadSec _ p) -> sendViaStreamPool p timeoutMs buildPkt
+
+-- | Send a request to an upstream using an RFC 5080 'RetransmitPolicy'.
+-- On UDP, preserves the exact 'PacketId' and 'Authenticator' across retransmits
+-- on the same socket slot so upstream RFC 5080 dedup caches recognize retries.
+-- Returns @(responsePacket, retransmitCount)@.
+sendToUpstreamWithRetransmit ::
+  UpstreamPoolManager ->
+  TargetId ->
+  RetransmitPolicy ->
+  (Int -> Int -> IO ()) ->
+  (PacketId -> IO Packet) ->
+  IO (Either Text (Packet, Int))
+sendToUpstreamWithRetransmit (UpstreamPoolManager var) tid policy onAttempt buildPkt = do
+  mPool <- Map.lookup tid <$> readTVarIO var
+  case mPool of
+    Nothing -> pure (Left ("Unknown upstream target: " <> unTargetId tid))
+    Just (PoolUDP _ p) -> sendViaUdpPoolWithRetransmit p policy onAttempt buildPkt
+    Just (PoolTCP _ p) -> sendViaStreamPoolWithRetransmit p policy onAttempt buildPkt
+    Just (PoolRadSec _ p) -> sendViaStreamPoolWithRetransmit p policy onAttempt buildPkt
 
 upstreamPoolSlotCount :: UpstreamPoolManager -> TargetId -> IO Int
 upstreamPoolSlotCount (UpstreamPoolManager var) tid = do

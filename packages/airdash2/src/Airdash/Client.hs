@@ -1,0 +1,594 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+module Airdash.Client
+  ( -- * Client Target & Exchange Result
+    ClientTarget (..)
+  , ClientExchangeResult (..)
+  , defaultPortFor
+
+    -- * Pure Packet Code & Attribute/Value Parsing
+  , parsePacketCode
+  , parseAttrPairs
+  , parsePacketBatch
+  , extractPacketTypeOverride
+  , buildClientRequest
+
+    -- * Response Formatting (Text & JSON)
+  , formatResponseText
+  , formatResponseJson
+
+    -- * Live Request Execution (UDP, TCP, RadSec with RFC 5080 Retransmits)
+  , sendClientRequest
+  ) where
+
+import Control.Exception (SomeException, bracket, catch, try)
+import Data.Aeson (encode, object, (.=))
+import Data.Bits ((.|.))
+import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
+import Data.ByteString.Lazy qualified as BL
+import Data.List (foldl')
+import Data.Maybe (fromMaybe)
+import Data.Text (Text)
+import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
+import Data.Word (Word64, Word8)
+import GHC.Clock (getMonotonicTimeNSec)
+import Network.ProtoDict
+import Network.Radius'
+import Network.Socket (AddrInfo (..), Socket, SocketType (..))
+import Network.Socket qualified as Sock
+import Network.Socket.ByteString qualified as SB
+import System.Timeout (timeout)
+import Text.Printf (printf)
+import Text.Read (readMaybe)
+import Airdash.Retransmit
+import Airdash.Transport.RadSec (buildClientTlsParams, connectRadSec)
+import Airdash.Transport.Stream (ByteStream (..), recvFramedRadius, sendFramedRadius, socketToByteStream)
+import Airdash.Types (TlsConfig (..), TransportKind (..))
+
+data ClientTarget = ClientTarget
+  { ctHost :: !String
+  , ctPort :: !Int
+  , ctSecret :: !SharedSecret
+  , ctTransport :: !TransportKind
+  , ctTls :: !(Maybe TlsConfig)
+  }
+  deriving stock (Eq, Show)
+
+data ClientExchangeResult = ClientExchangeResult
+  { cerRequest :: !Packet
+  , cerResponse :: !Packet
+  , cerAttempts :: !Int
+  , cerRetransmits :: !Int
+  , cerElapsedMs :: !Double
+  , cerResponseAuthValid :: !Bool
+  , cerMessageAuthValid :: !(Maybe Bool)
+  -- ^ @Nothing@ if response carried no @Message-Authenticator@; @Just True/False@ otherwise.
+  }
+  deriving stock (Eq, Show)
+
+-- | Standard default port for a given transport & packet code.
+defaultPortFor :: TransportKind -> PacketCode -> Int
+defaultPortFor TransportRadSec _ = 2083
+defaultPortFor _ AccountingRequest = 1813
+defaultPortFor _ CoARequest = 3799
+defaultPortFor _ DisconnectRequest = 3799
+defaultPortFor _ _ = 1812
+
+-- | Parse a RADIUS packet code by name, short alias, or numeric wire code (1..255).
+parsePacketCode :: Text -> Either Text PacketCode
+parsePacketCode raw =
+  let norm = T.toLower (T.strip raw)
+   in case norm of
+        "access-request" -> Right AccessRequest
+        "auth" -> Right AccessRequest
+        "access" -> Right AccessRequest
+        "access-accept" -> Right AccessAccept
+        "access-reject" -> Right AccessReject
+        "accounting-request" -> Right AccountingRequest
+        "acct" -> Right AccountingRequest
+        "accounting" -> Right AccountingRequest
+        "accounting-response" -> Right AccountingResponse
+        "access-challenge" -> Right AccessChallenge
+        "status-server" -> Right StatusServer
+        "status" -> Right StatusServer
+        "disconnect-request" -> Right DisconnectRequest
+        "disconnect" -> Right DisconnectRequest
+        "dm" -> Right DisconnectRequest
+        "disconnect-ack" -> Right DisconnectAck
+        "disconnect-nak" -> Right DisconnectNak
+        "coa-request" -> Right CoARequest
+        "coa" -> Right CoARequest
+        "coa-ack" -> Right CoAAck
+        "coa-nak" -> Right CoANak
+        _ ->
+          case readMaybe (T.unpack norm) :: Maybe Int of
+            Just n | n >= 1 && n <= 255 -> Right (word8ToCode (fromIntegral n))
+            _ -> Left ("Unknown RADIUS packet code: " <> raw)
+
+-- | Parse a concatenated string of @Attribute = Value@ pairs separated by commas
+-- and/or newlines. Supports single- and double-quoted strings (allowing commas,
+-- spaces, @=@, and @#@ inside quotes), @=@ / @:=@ / @+=@ operators, and @#@ comments.
+parseAttrPairs :: Text -> Either Text [(Text, Text)]
+parseAttrPairs input = do
+  entries <- splitEntries input
+  traverse parseOneEntry entries
+
+-- | Parse one or more packet specs from stdin/file input.
+-- Packets may be separated by blank lines (just like FreeRADIUS @radclient@);
+-- each packet block may use comma-separated, newline-separated, or mixed @Attr = Val@ pairs.
+parsePacketBatch :: Text -> Either Text [[(Text, Text)]]
+parsePacketBatch input =
+  let blocks = splitBlankLineBlocks (T.lines input)
+   in case blocks of
+        [] -> Right [[]]
+        _ -> traverse (parseAttrPairs . T.unlines) blocks
+  where
+    splitBlankLineBlocks :: [Text] -> [[Text]]
+    splitBlankLineBlocks = go [] []
+      where
+        go acc cur [] =
+          reverse (if null cur then acc else reverse cur : acc)
+        go acc cur (l : ls)
+          | T.null (T.strip l) =
+              if null cur
+                then go acc [] ls
+                else go (reverse cur : acc) [] ls
+          | "#" `T.isPrefixOf` T.stripStart l =
+              go acc cur ls
+          | otherwise =
+              go acc (l : cur) ls
+
+-- | Allow an inline @Packet-Type = ...@ pseudo-attribute to override the packet code.
+extractPacketTypeOverride :: PacketCode -> [(Text, Text)] -> Either Text (PacketCode, [(Text, Text)])
+extractPacketTypeOverride defaultCode pairs =
+  case partitionPacketType pairs of
+    ([], rest) -> Right (defaultCode, rest)
+    (codes, rest) ->
+      case reverse codes of
+        (lastCode : _) -> do
+          c <- parsePacketCode lastCode
+          Right (c, rest)
+        [] -> Right (defaultCode, rest)
+  where
+    partitionPacketType =
+      foldr
+        ( \(k, v) (cs, rs) ->
+            if T.toLower k == "packet-type"
+              then (v : cs, rs)
+              else (cs, (k, v) : rs)
+        )
+        ([], [])
+
+splitEntries :: Text -> Either Text [Text]
+splitEntries txt = go Nothing False [] [] (T.unpack txt)
+  where
+    emit cur acc =
+      let s = T.strip (T.pack (reverse cur))
+       in if T.null s then acc else s : acc
+
+    go (Just q) _ _ _ [] =
+      Left ("Unterminated quoted string (" <> T.singleton q <> ") in attributes")
+    go Nothing _ cur acc [] =
+      Right (reverse (emit cur acc))
+    go (Just q) True cur acc (c : cs) =
+      go (Just q) False (c : '\\' : cur) acc cs
+    go (Just q) False cur acc (c : cs)
+      | c == '\\' = go (Just q) True cur acc cs
+      | c == q = go Nothing False (c : cur) acc cs
+      | otherwise = go (Just q) False (c : cur) acc cs
+    go Nothing _ cur acc (c : cs)
+      | c == '"' || c == '\'' = go (Just c) False (c : cur) acc cs
+      | c == '#' =
+          let rest = dropWhile (/= '\n') cs
+           in go Nothing False [] (emit cur acc) rest
+      | c == ',' || c == '\n' || c == '\r' =
+          go Nothing False [] (emit cur acc) cs
+      | otherwise = go Nothing False (c : cur) acc cs
+
+parseOneEntry :: Text -> Either Text (Text, Text)
+parseOneEntry entry =
+  case breakOperator (T.unpack entry) of
+    Nothing -> Left ("Expected 'Attribute = Value', got: " <> entry)
+    Just (lhs, rhs) -> do
+      let k = T.strip (T.pack lhs)
+      v <- unquoteValue (T.strip (T.pack rhs))
+      if T.null k
+        then Left ("Empty attribute name in: " <> entry)
+        else Right (k, v)
+  where
+    breakOperator :: String -> Maybe (String, String)
+    breakOperator = go []
+      where
+        go _ [] = Nothing
+        go acc (':' : '=' : rest) = Just (reverse acc, rest)
+        go acc ('+' : '=' : rest) = Just (reverse acc, rest)
+        go acc ('=' : rest) = Just (reverse acc, rest)
+        go acc (c : cs) = go (c : acc) cs
+
+unquoteValue :: Text -> Either Text Text
+unquoteValue t
+  | T.length t >= 2 && T.head t == '"' && T.last t == '"' =
+      unescape (T.unpack (T.drop 1 (T.dropEnd 1 t)))
+  | T.length t >= 2 && T.head t == '\'' && T.last t == '\'' =
+      unescape (T.unpack (T.drop 1 (T.dropEnd 1 t)))
+  | otherwise = Right t
+  where
+    unescape = go []
+    go acc [] = Right (T.pack (reverse acc))
+    go acc ['\\'] = Right (T.pack (reverse ('\\' : acc)))
+    go acc ('\\' : c : cs) =
+      let ch =
+            case c of
+              'n' -> '\n'
+              'r' -> '\r'
+              't' -> '\t'
+              '"' -> '"'
+              '\'' -> '\''
+              '\\' -> '\\'
+              other -> other
+       in go (ch : acc) cs
+    go acc (c : cs) = go (c : acc) cs
+
+-- | Purely construct and finalize a signed RADIUS request packet from dictionary-resolved
+-- @(AttributeName, ValueText)@ pairs. Automatically encrypts @encrypt=1/2/3@ attributes
+-- (e.g., @User-Password@, @Tunnel-Password@, @MS-MPPE-*@) and supports cleartext
+-- @CHAP-Password@ convenience hashing per RFC 2865 §5.3.
+buildClientRequest ::
+  Dictionary ->
+  SharedSecret ->
+  PacketCode ->
+  PacketId ->
+  Authenticator ->
+  Bool ->
+  [(Text, Text)] ->
+  Either Text Packet
+buildClientRequest dict secret code pid reqAuth forceMa rawPairs = do
+  (finalCode, pairs) <- extractPacketTypeOverride code rawPairs
+  let chapChal = findChapChallenge pairs (unAuthenticator reqAuth)
+  pktWithAvps <- foldMWithIdx (addOneAttr chapChal) (Packet finalCode pid reqAuth []) pairs
+  let needMa = forceMa || finalCode == StatusServer || hasEapMessage dict pktWithAvps
+  Right (finalizeRequest dict secret needMa pktWithAvps)
+  where
+    foldMWithIdx f z xs = go 0 z xs
+      where
+        go _ acc [] = Right acc
+        go i acc (y : ys) = f i acc y >>= \acc' -> go (i + 1) acc' ys
+
+    findChapChallenge :: [(Text, Text)] -> ByteString -> ByteString
+    findChapChallenge pairs fallback =
+      case [v | (k, v) <- pairs, T.toLower k == "chap-challenge"] of
+        (v : _) ->
+          case parseAttrValueText dict "CHAP-Challenge" v of
+            Just (ValOctets bs) -> bs
+            _ -> TE.encodeUtf8 v
+        [] -> fallback
+
+    addOneAttr :: ByteString -> Int -> Packet -> (Text, Text) -> Either Text Packet
+    addOneAttr chapChal idx pkt (attrName, valTxt) =
+      case lookupByName attrName dict of
+        Nothing -> Left ("Unknown RADIUS attribute in dictionary: " <> attrName)
+        Just ad ->
+          case flagEncrypt (adFlags ad) of
+            EncryptNone
+              | T.toLower (adName ad) == "chap-password"
+                  && not ("0x" `T.isPrefixOf` T.toLower valTxt) ->
+                  let resp16 = computeChapResponse pid (TE.encodeUtf8 valTxt) chapChal
+                      chapBytes = BS.cons pid resp16
+                   in mapLeft (T.pack . show) (addAttrByName dict (adName ad) (ValOctets chapBytes) pkt)
+              | otherwise ->
+                  case parseAttrValueText dict (adName ad) valTxt of
+                    Nothing ->
+                      Left ("Invalid value '" <> valTxt <> "' for attribute " <> adName ad <> " (" <> T.pack (show (adType ad)) <> ")")
+                    Just av ->
+                      mapLeft (T.pack . show) (addAttrByName dict (adName ad) av pkt)
+            _ ->
+              let (mTag, plainTxt) =
+                    if flagHasTag (adFlags ad)
+                      then splitTagPrefix valTxt
+                      else (Nothing, valTxt)
+                  -- Deterministic per-attribute salt derived from Request Authenticator + index (MSB set per RFC 2868 §3.5)
+                  ra = unAuthenticator reqAuth
+                  s0 = (if BS.length ra > 0 then BS.index ra (idx `mod` BS.length ra) else 0x80) .|. 0x80
+                  s1 = fromIntegral ((idx * 37 + fromIntegral pid) `mod` 256) :: Word8
+                  salt = BS.pack [s0, s1]
+               in mapLeft (T.pack . show) (setEncryptedAttr dict (adOid ad) secret reqAuth salt mTag (TE.encodeUtf8 plainTxt) pkt)
+
+    splitTagPrefix :: Text -> (Maybe Word8, Text)
+    splitTagPrefix txt =
+      case T.breakOn ":" txt of
+        (tagPart, rest)
+          | not (T.null rest) ->
+              case readMaybe (T.unpack tagPart) :: Maybe Int of
+                Just n | n >= 1 && n <= 31 -> (Just (fromIntegral n), T.drop 1 rest)
+                _ -> (Nothing, txt)
+        _ -> (Nothing, txt)
+
+    mapLeft :: (a -> b) -> Either a c -> Either b c
+    mapLeft f (Left e) = Left (f e)
+    mapLeft _ (Right x) = Right x
+
+-- | Send a crafted RADIUS request to a server over UDP, TCP (RFC 6613), or RadSec (RFC 6614),
+-- applying an RFC 5080 'RetransmitPolicy' (with preserved 'PacketId' & 'Authenticator' across
+-- UDP retransmissions), and verify the server's Response Authenticator and Message-Authenticator.
+sendClientRequest ::
+  Dictionary ->
+  ClientTarget ->
+  RetransmitPolicy ->
+  Maybe PacketId ->
+  Bool ->
+  PacketCode ->
+  [(Text, Text)] ->
+  (Int -> Int -> IO ()) ->
+  IO (Either Text ClientExchangeResult)
+sendClientRequest dict target policy mFixedId forceMa code pairs onAttempt = do
+  reqAuth <- generateRequestAuthenticator
+  let pid = fromMaybe (if BS.null (unAuthenticator reqAuth) then 1 else BS.index (unAuthenticator reqAuth) 0) mFixedId
+  case buildClientRequest dict (ctSecret target) code pid reqAuth forceMa pairs of
+    Left err -> pure (Left err)
+    Right reqPkt -> do
+      t0 <- getMonotonicTimeNSec
+      eRes <-
+        case ctTransport target of
+          TransportUDP -> sendUdpClient target policy reqPkt onAttempt
+          TransportTCP -> sendStreamClient target policy reqPkt onAttempt openTcpStream
+          TransportRadSec -> sendStreamClient target policy reqPkt onAttempt openRadSecStream
+      t1 <- getMonotonicTimeNSec
+      let elapsedMs = if t1 >= t0 then fromIntegral (t1 - t0) / 1_000_000.0 else 0.0
+      case eRes of
+        Left err -> pure (Left err)
+        Right (respPkt, retxCount) -> do
+          let respAuthOk = verifyResponseAuth (ctSecret target) (pktAuthenticator reqPkt) respPkt
+              maValid =
+                if hasMessageAuthenticator dict respPkt
+                  then Just (verifyMessageAuthenticator dict (ctSecret target) (pktAuthenticator reqPkt) respPkt)
+                  else Nothing
+          pure $
+            Right
+              ClientExchangeResult
+                { cerRequest = reqPkt
+                , cerResponse = respPkt
+                , cerAttempts = retxCount + 1
+                , cerRetransmits = retxCount
+                , cerElapsedMs = elapsedMs
+                , cerResponseAuthValid = respAuthOk
+                , cerMessageAuthValid = maValid
+                }
+
+sendUdpClient ::
+  ClientTarget ->
+  RetransmitPolicy ->
+  Packet ->
+  (Int -> Int -> IO ()) ->
+  IO (Either Text (Packet, Int))
+sendUdpClient target policy reqPkt onAttempt = do
+  let hints = Sock.defaultHints {addrSocketType = Datagram}
+  eAddrs <- try (Sock.getAddrInfo (Just hints) (Just (ctHost target)) (Just (show (ctPort target))))
+  case eAddrs of
+    Left (ex :: SomeException) -> pure (Left ("Failed to resolve " <> T.pack (ctHost target) <> ": " <> T.pack (show ex)))
+    Right [] -> pure (Left ("No address resolved for " <> T.pack (ctHost target)))
+    Right (ai : _) ->
+      bracket (Sock.openSocket ai) (\s -> Sock.close s `catch` (\(_ :: SomeException) -> pure ())) $ \sock -> do
+        eConn <- try (Sock.connect sock (addrAddress ai))
+        case eConn of
+          Left (ex :: SomeException) -> pure (Left ("UDP connect failed: " <> T.pack (show ex)))
+          Right () -> do
+            let wire = encodePacket reqPkt
+            startNs <- getMonotonicTimeNSec
+            loop sock wire startNs 1 0
+  where
+    expectedId = pktId reqPkt
+
+    loop sock wire startNs attempt prevDelay = do
+      nowNs <- getMonotonicTimeNSec
+      let elapsedMs :: Int
+          elapsedMs = if nowNs >= startNs then fromIntegral ((nowNs - startNs) `div` 1_000_000) else 0
+      if not (shouldContinueRetransmit policy attempt elapsedMs)
+        then pure (Left ("No response from " <> T.pack (ctHost target) <> ":" <> T.pack (show (ctPort target)) <> " after " <> T.pack (show (attempt - 1)) <> " attempt(s)"))
+        else do
+          u <- sampleUnitJitter
+          let plannedMs = nextRetransmitDelayMs policy attempt prevDelay u
+          case clampToRemainingDuration policy elapsedMs plannedMs of
+            Nothing ->
+              pure (Left ("Reached max duration (MRD=" <> T.pack (show (rpMaxDurationMs policy)) <> "ms) after " <> T.pack (show (attempt - 1)) <> " attempt(s)"))
+            Just waitMs -> do
+              onAttempt attempt waitMs
+              eSend <- try (SB.sendAll sock wire)
+              case eSend of
+                Left (ex :: SomeException) -> pure (Left ("UDP send failed: " <> T.pack (show ex)))
+                Right () -> do
+                  deadlineNs <- (+ (fromIntegral waitMs * 1_000_000)) <$> getMonotonicTimeNSec
+                  mResp <- recvMatchingUdp sock expectedId deadlineNs
+                  case mResp of
+                    Right (Just resp) -> pure (Right (resp, attempt - 1))
+                    Right Nothing -> loop sock wire startNs (attempt + 1) plannedMs
+                    Left err -> pure (Left err)
+
+recvMatchingUdp :: Socket -> PacketId -> Word64 -> IO (Either Text (Maybe Packet))
+recvMatchingUdp sock expectedId deadlineNs = go
+  where
+    go = do
+      nowNs <- getMonotonicTimeNSec
+      if nowNs >= deadlineNs
+        then pure (Right Nothing)
+        else do
+          let remUs = fromIntegral ((deadlineNs - nowNs) `div` 1000) :: Int
+          eRecv <- try (timeout (max 1000 remUs) (SB.recv sock 4096))
+          case eRecv of
+            Left (ex :: SomeException) -> pure (Left ("UDP recv failed: " <> T.pack (show ex)))
+            Right Nothing -> pure (Right Nothing)
+            Right (Just raw) ->
+              case decodePacket raw of
+                Right pkt | pktId pkt == expectedId -> pure (Right (Just pkt))
+                _ -> go
+
+openTcpStream :: ClientTarget -> IO (Either Text ByteStream)
+openTcpStream target = do
+  let hints = Sock.defaultHints {addrSocketType = Stream}
+  eRes <- try $ do
+    addrs <- Sock.getAddrInfo (Just hints) (Just (ctHost target)) (Just (show (ctPort target)))
+    case addrs of
+      [] -> ioError (userError ("No address resolved for " <> ctHost target))
+      (ai : _) -> do
+        sock <- Sock.openSocket ai
+        Sock.setSocketOption sock Sock.NoDelay 1 `catch` (\(_ :: SomeException) -> pure ())
+        Sock.connect sock (addrAddress ai)
+        socketToByteStream sock (T.pack (ctHost target))
+  pure $ case eRes of
+    Left (ex :: SomeException) -> Left ("TCP connect failed: " <> T.pack (show ex))
+    Right bs -> Right bs
+
+openRadSecStream :: ClientTarget -> IO (Either Text ByteStream)
+openRadSecStream target = do
+  eParams <- buildClientTlsParams (ctHost target) (ctPort target) (ctTls target)
+  case eParams of
+    Left err -> pure (Left err)
+    Right tlsParams -> do
+      let hints = Sock.defaultHints {addrSocketType = Stream}
+      eRes <- try $ do
+        addrs <- Sock.getAddrInfo (Just hints) (Just (ctHost target)) (Just (show (ctPort target)))
+        case addrs of
+          [] -> ioError (userError ("No address resolved for " <> ctHost target))
+          (ai : _) -> do
+            sock <- Sock.openSocket ai
+            Sock.setSocketOption sock Sock.NoDelay 1 `catch` (\(_ :: SomeException) -> pure ())
+            Sock.connect sock (addrAddress ai)
+            connectRadSec tlsParams sock (T.pack (ctHost target))
+      pure $ case eRes of
+        Left (ex :: SomeException) -> Left ("RadSec connect failed: " <> T.pack (show ex))
+        Right bs -> Right bs
+
+sendStreamClient ::
+  ClientTarget ->
+  RetransmitPolicy ->
+  Packet ->
+  (Int -> Int -> IO ()) ->
+  (ClientTarget -> IO (Either Text ByteStream)) ->
+  IO (Either Text (Packet, Int))
+sendStreamClient target policy reqPkt onAttempt openFn = do
+  startNs <- getMonotonicTimeNSec
+  loop startNs 1 0 Nothing
+  where
+    wire = encodePacket reqPkt
+
+    loop startNs attempt prevDelay mLastErr = do
+      nowNs <- getMonotonicTimeNSec
+      let elapsedMs :: Int
+          elapsedMs = if nowNs >= startNs then fromIntegral ((nowNs - startNs) `div` 1_000_000) else 0
+      if not (shouldContinueRetransmit policy attempt elapsedMs)
+        then pure (Left (fromMaybe "Stream request timed out" mLastErr))
+        else do
+          u <- sampleUnitJitter
+          let plannedMs = nextRetransmitDelayMs policy attempt prevDelay u
+          case clampToRemainingDuration policy elapsedMs plannedMs of
+            Nothing -> pure (Left (fromMaybe "Stream request reached MRD" mLastErr))
+            Just waitMs -> do
+              onAttempt attempt waitMs
+              eOne <- tryOnce waitMs
+              case eOne of
+                Right pkt -> pure (Right (pkt, attempt - 1))
+                Left err -> loop startNs (attempt + 1) plannedMs (Just err)
+
+    tryOnce waitMs = do
+      eConn <- openFn target
+      case eConn of
+        Left err -> pure (Left err)
+        Right bs ->
+          bracket (pure bs) (\s -> bsClose s `catch` (\(_ :: SomeException) -> pure ())) $ \s -> do
+            mRes <- timeout (waitMs * 1000) $ do
+              sendFramedRadius s wire
+              eRaw <- recvFramedRadius s
+              case eRaw of
+                Left err -> pure (Left err)
+                Right raw ->
+                  case decodePacket raw of
+                    Left err -> pure (Left ("Invalid RADIUS response: " <> T.pack (show err)))
+                    Right pkt -> pure (Right pkt)
+            pure $ case mRes of
+              Nothing -> Left "Stream response timed out"
+              Just res -> res
+
+-- | Pretty-print a RADIUS response packet, verification status, RTT, and decoded AVPs.
+formatResponseText ::
+  Dictionary ->
+  SharedSecret ->
+  Authenticator ->
+  ClientExchangeResult ->
+  Text
+formatResponseText dict secret reqAuth res =
+  let resp = cerResponse res
+      authStatus = if cerResponseAuthValid res then "valid" else "INVALID"
+      maStatus =
+        case cerMessageAuthValid res of
+          Nothing -> "absent"
+          Just True -> "valid"
+          Just False -> "INVALID"
+      header =
+        T.pack $
+          printf
+            "Received %s (Id %d, %d bytes, %.2f ms, attempts=%d, retransmits=%d, resp-auth=%s, msg-auth=%s)"
+            (show (pktCode resp))
+            (fromIntegral (pktId resp) :: Int)
+            (BS.length (encodePacket resp))
+            (cerElapsedMs res)
+            (cerAttempts res)
+            (cerRetransmits res)
+            (authStatus :: String)
+            (maStatus :: String)
+      attrLines = map formatOneAvp (decodeResponseAvps dict secret reqAuth resp)
+   in T.unlines (header : attrLines)
+  where
+    formatOneAvp (name, val) = "  " <> name <> " = " <> val
+
+-- | Format a RADIUS exchange result as compact JSON for automation/scripting.
+formatResponseJson ::
+  Dictionary ->
+  SharedSecret ->
+  Authenticator ->
+  ClientExchangeResult ->
+  ByteString
+formatResponseJson dict secret reqAuth res =
+  let resp = cerResponse res
+      attrs = decodeResponseAvps dict secret reqAuth resp
+   in BL.toStrict $
+        encode $
+          object
+            [ "code" .= show (pktCode resp)
+            , "code_num" .= codeToWord8 (pktCode resp)
+            , "id" .= pktId resp
+            , "attempts" .= cerAttempts res
+            , "retransmits" .= cerRetransmits res
+            , "elapsed_ms" .= cerElapsedMs res
+            , "response_auth_valid" .= cerResponseAuthValid res
+            , "message_auth_valid" .= cerMessageAuthValid res
+            , "attributes" .= [object ["name" .= k, "value" .= v] | (k, v) <- attrs]
+            ]
+
+decodeResponseAvps :: Dictionary -> SharedSecret -> Authenticator -> Packet -> [(Text, Text)]
+decodeResponseAvps dict secret reqAuth resp =
+  let decoded = decodeAllAttrs dict resp
+   in foldl' (\acc d -> acc <> [renderDecoded d]) [] decoded
+  where
+    renderValue aName av =
+      case av of
+        ValOctets bs -> "0x" <> bytesToHex bs
+        ValTagged t (ValOctets bs) -> T.pack (show t) <> ":0x" <> bytesToHex bs
+        _ -> formatAttrValue dict aName av
+
+    renderDecoded (DecodedKnown ad av) =
+      case flagEncrypt (adFlags ad) of
+        EncryptNone -> (adName ad, renderValue (adName ad) av)
+        _ ->
+          case getDecryptedAttr dict (adOid ad) secret reqAuth resp of
+            Right (Just (Just tag, plain)) -> (adName ad, T.pack (show tag) <> ":" <> TE.decodeUtf8Lenient plain)
+            Right (Just (Nothing, plain)) -> (adName ad, TE.decodeUtf8Lenient plain)
+            _ -> (adName ad, renderValue (adName ad) av)
+    renderDecoded (DecodedUnknown (RawAvp t v)) =
+      ("Attr-" <> T.pack (show t), "0x" <> bytesToHex v)
+
+bytesToHex :: ByteString -> Text
+bytesToHex = T.pack . concatMap hexByte . BS.unpack
+  where
+    hexByte :: Word8 -> String
+    hexByte = printf "%02x"
