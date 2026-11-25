@@ -122,6 +122,7 @@ test-suite airdash2-test
         async >= 2.2,
         bytestring >= 0.11,
         containers >= 0.6,
+        crypton-x509 >= 1.7,
         filepath >= 1.4,
         hedgehog >= 1.2,
         http-types >= 0.12,

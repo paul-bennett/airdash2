@@ -6,6 +6,8 @@ module Airdash.Transport
   , newUpstreamPoolManager
   , closeUpstreamPoolManager
   , syncUpstreamPools
+  , buildUpstreamTlsMap
+  , syncUpstreamPoolsWithTls
   , sendToUpstream
   , sendToUpstreamWithRetransmit
   , upstreamPoolSlotCount
@@ -16,8 +18,9 @@ import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Network.Radius'.Types (Packet, PacketId)
+import Network.TLS qualified as TLS
 import Airdash.Retransmit (RetransmitPolicy)
-import Airdash.Transport.RadSec (newRadSecClientPool)
+import Airdash.Transport.RadSec (buildClientTlsParams, newRadSecClientPoolDynamic)
 import Airdash.Transport.Stream
 import Airdash.Transport.TCP (newTcpClientPool)
 import Airdash.Transport.UDP
@@ -26,31 +29,53 @@ import Airdash.Types
 data UpstreamPool
   = PoolUDP !UpstreamDef !UdpClientPool
   | PoolTCP !UpstreamDef !StreamClientPool
-  | PoolRadSec !UpstreamDef !StreamClientPool
+  | PoolRadSec !UpstreamDef !(TVar (Either Text TLS.ClientParams)) !StreamClientPool
 
 poolDef :: UpstreamPool -> UpstreamDef
 poolDef (PoolUDP d _) = d
 poolDef (PoolTCP d _) = d
-poolDef (PoolRadSec d _) = d
+poolDef (PoolRadSec d _ _) = d
 
 newtype UpstreamPoolManager = UpstreamPoolManager (TVar (Map TargetId UpstreamPool))
 
 newUpstreamPoolManager :: [UpstreamDef] -> IO UpstreamPoolManager
 newUpstreamPoolManager defs = do
-  pairs <- traverse (\d -> (udId d,) <$> openPool d) defs
+  pairs <- traverse (\d -> (udId d,) <$> openPoolWithTls Map.empty d) defs
   UpstreamPoolManager <$> newTVarIO (Map.fromList pairs)
 
-openPool :: UpstreamDef -> IO UpstreamPool
-openPool ud =
+-- | Eagerly build and validate 'TLS.ClientParams' for all RadSec upstreams.
+-- Returns @Left err@ on the first invalid/missing certificate, key, or CA store
+-- so hot-reloads fail atomically before mutating live pools.
+buildUpstreamTlsMap :: [UpstreamDef] -> IO (Either Text (Map TargetId TLS.ClientParams))
+buildUpstreamTlsMap = go Map.empty
+  where
+    go acc [] = pure (Right acc)
+    go acc (ud : rest)
+      | udTransport ud /= TransportRadSec = go acc rest
+      | otherwise = do
+          eParams <- buildClientTlsParams (udHost ud) (udPort ud) (udTls ud)
+          case eParams of
+            Left err -> pure (Left ("RadSec upstream " <> unTargetId (udId ud) <> ": " <> err))
+            Right params -> go (Map.insert (udId ud) params acc) rest
+
+openPoolWithTls :: Map TargetId TLS.ClientParams -> UpstreamDef -> IO UpstreamPool
+openPoolWithTls tlsMap ud =
   case udTransport ud of
     TransportUDP -> PoolUDP ud <$> newUdpClientPool (udHost ud) (udPort ud) (udMaxPoolSize ud)
     TransportTCP -> PoolTCP ud <$> newTcpClientPool (udHost ud) (udPort ud) (udMaxPoolSize ud)
-    TransportRadSec -> PoolRadSec ud <$> newRadSecClientPool (udHost ud) (udPort ud) (udMaxPoolSize ud) (udTls ud)
+    TransportRadSec -> do
+      eParams <-
+        case Map.lookup (udId ud) tlsMap of
+          Just p -> pure (Right p)
+          Nothing -> buildClientTlsParams (udHost ud) (udPort ud) (udTls ud)
+      tlsVar <- newTVarIO eParams
+      pool <- newRadSecClientPoolDynamic (udHost ud) (udPort ud) (udMaxPoolSize ud) tlsVar
+      pure (PoolRadSec ud tlsVar pool)
 
 closePool :: UpstreamPool -> IO ()
 closePool (PoolUDP _ p) = closeUdpClientPool p
 closePool (PoolTCP _ p) = closeStreamClientPool p
-closePool (PoolRadSec _ p) = closeStreamClientPool p
+closePool (PoolRadSec _ _ p) = closeStreamClientPool p
 
 closeUpstreamPoolManager :: UpstreamPoolManager -> IO ()
 closeUpstreamPoolManager (UpstreamPoolManager var) = do
@@ -61,7 +86,19 @@ closeUpstreamPoolManager (UpstreamPoolManager var) = do
   mapM_ closePool pools
 
 syncUpstreamPools :: UpstreamPoolManager -> [UpstreamDef] -> IO ()
-syncUpstreamPools (UpstreamPoolManager var) newDefs = do
+syncUpstreamPools mgr newDefs = syncUpstreamPoolsWithTls mgr newDefs Map.empty
+
+-- | Synchronize upstream pools with a reloaded configuration and freshly built
+-- RadSec 'TLS.ClientParams'. For existing RadSec upstreams at the same endpoint,
+-- swaps their 'TVar TLS.ClientParams' in place and gracefully retires existing
+-- slots so new connections immediately present rotated client certificates and
+-- updated CA stores while in-flight requests drain with zero downtime.
+syncUpstreamPoolsWithTls ::
+  UpstreamPoolManager ->
+  [UpstreamDef] ->
+  Map TargetId TLS.ClientParams ->
+  IO ()
+syncUpstreamPoolsWithTls (UpstreamPoolManager var) newDefs tlsMap = do
   oldMap <- readTVarIO var
   let newDefMap = Map.fromList [(udId d, d) | d <- newDefs]
       removed = Map.elems (Map.difference oldMap newDefMap)
@@ -69,11 +106,22 @@ syncUpstreamPools (UpstreamPoolManager var) newDefs = do
     traverse
       ( \d ->
           case Map.lookup (udId d) oldMap of
+            Just (PoolRadSec oldD tlsVar pool)
+              | udTransport d == TransportRadSec
+                  && udHost oldD == udHost d
+                  && udPort oldD == udPort d
+                  && udMaxPoolSize oldD == udMaxPoolSize d -> do
+                  case Map.lookup (udId d) tlsMap of
+                    Just newParams -> do
+                      atomically (writeTVar tlsVar (Right newParams))
+                      retireStreamPoolSlots pool
+                    Nothing -> pure ()
+                  pure (udId d, PoolRadSec d tlsVar pool)
             Just existing | poolDef existing == d -> pure (udId d, existing)
             Just existing -> do
               closePool existing
-              (udId d,) <$> openPool d
-            Nothing -> (udId d,) <$> openPool d
+              (udId d,) <$> openPoolWithTls tlsMap d
+            Nothing -> (udId d,) <$> openPoolWithTls tlsMap d
       )
       newDefs
   atomically $ writeTVar var (Map.fromList rebuilt)
@@ -91,7 +139,7 @@ sendToUpstream (UpstreamPoolManager var) tid timeoutMs buildPkt = do
     Nothing -> pure (Left ("Unknown upstream target: " <> unTargetId tid))
     Just (PoolUDP _ p) -> sendViaUdpPool p timeoutMs buildPkt
     Just (PoolTCP _ p) -> sendViaStreamPool p timeoutMs buildPkt
-    Just (PoolRadSec _ p) -> sendViaStreamPool p timeoutMs buildPkt
+    Just (PoolRadSec _ _ p) -> sendViaStreamPool p timeoutMs buildPkt
 
 -- | Send a request to an upstream using an RFC 5080 'RetransmitPolicy'.
 -- On UDP, preserves the exact 'PacketId' and 'Authenticator' across retransmits
@@ -110,7 +158,7 @@ sendToUpstreamWithRetransmit (UpstreamPoolManager var) tid policy onAttempt buil
     Nothing -> pure (Left ("Unknown upstream target: " <> unTargetId tid))
     Just (PoolUDP _ p) -> sendViaUdpPoolWithRetransmit p policy onAttempt buildPkt
     Just (PoolTCP _ p) -> sendViaStreamPoolWithRetransmit p policy onAttempt buildPkt
-    Just (PoolRadSec _ p) -> sendViaStreamPoolWithRetransmit p policy onAttempt buildPkt
+    Just (PoolRadSec _ _ p) -> sendViaStreamPoolWithRetransmit p policy onAttempt buildPkt
 
 upstreamPoolSlotCount :: UpstreamPoolManager -> TargetId -> IO Int
 upstreamPoolSlotCount (UpstreamPoolManager var) tid = do
@@ -119,4 +167,4 @@ upstreamPoolSlotCount (UpstreamPoolManager var) tid = do
     Nothing -> pure 0
     Just (PoolUDP _ p) -> udpPoolSlotCount p
     Just (PoolTCP _ p) -> streamPoolSlotCount p
-    Just (PoolRadSec _ p) -> streamPoolSlotCount p
+    Just (PoolRadSec _ _ p) -> streamPoolSlotCount p

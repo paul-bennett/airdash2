@@ -49,12 +49,14 @@ cabal run exe:airdash2 -- --dump-dictionary examples/airdash2.yaml | head -n 40
 cabal run exe:airdash2 -- --config examples/airdash2.yaml
 ```
 
-### Hot-Reloading & Graceful Shutdown
-- **`SIGHUP`**: Atomically re-reads, validates, and compiles the YAML config file, swaps the active `Policy`, client table, and upstream map via STM (`TVar`), and synchronizes upstream transport pools without dropping in-flight packets. If the modified YAML is invalid, the error is logged to `stderr` and the previous valid configuration remains active.
-- **`SIGINT` / `SIGTERM`**: Stops listeners, cancels health probers, closes upstream pools, and flushes pending OpenTelemetry spans, metrics, and logs before exiting.
+### Hot-Reloading, Dynamic TLS Certificate Rotation & Graceful Shutdown
+- **`SIGHUP`**: Atomically re-reads, validates, and compiles the YAML config file, eagerly loads and validates all RadSec listener `TLS.ServerParams` and outbound RadSec upstream `TLS.ClientParams`, swaps the active `Policy`, client table, TLS credentials, and upstream map via STM (`TVar`), and gracefully retires old RadSec upstream slots so new connections immediately use rotated certificates without dropping in-flight packets. If the modified YAML or any certificate/key/CA file is invalid, the error is logged to `stderr` (`airdash.tls.reload_failed`) and the previous valid configuration and TLS contexts remain active untouched.
+- **`SIGUSR1`** (or programmatic `reloadTlsCertificates`): Re-reads PEM certificates, private keys, and CA trust stores from disk for the currently active configuration (ideal for in-place Certbot / Vault Agent / ACME renewals) and atomically swaps all inbound and outbound RadSec TLS contexts with zero downtime (`airdash.tls.reloaded`).
+- **`SIGINT` / `SIGTERM`**: Stops listeners (closing all tracked client TCP/RadSec connections), cancels health probers, closes upstream pools, and flushes pending OpenTelemetry spans, metrics, and logs before exiting.
 
 ```bash
-kill -HUP <airdash2-pid>
+kill -HUP  <airdash2-pid>   # Full config + TLS certificate hot-reload
+kill -USR1 <airdash2-pid>   # Zero-downtime TLS certificate-only reload
 ```
 
 ### Sending Test Requests with `airdash2-client`

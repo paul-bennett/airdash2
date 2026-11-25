@@ -21,6 +21,7 @@ import Data.Text.Encoding qualified as TE
 import Data.Time (UTCTime (..), fromGregorian, getCurrentTime)
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import Data.Word (Word32)
+import Data.X509 qualified as X509
 import Hedgehog
 import Hedgehog.Gen qualified as Gen
 import Hedgehog.Range qualified as Range
@@ -29,6 +30,7 @@ import Network.Radius'
 import Network.Socket (AddrInfo (..), Socket, SocketType (..))
 import Network.Socket qualified as Sock
 import Network.Socket.ByteString qualified as SB
+import Network.TLS qualified as TLS
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess)
@@ -1599,6 +1601,231 @@ liveIntegrationTests dict =
           stopServer srv
           mEof <- timeout 300_000 (SB.recv cSock 16)
           assertBool ("Expected stopServer to close active client TCP connection immediately, got: " <> show mEof) (mEof == Just BS.empty)
+    , testCase "Dynamic TLS certificate reload rotates RadSec server & upstream client certs with zero downtime and rejects corrupt certs atomically" $
+        withSystemTempDirectory "airdash2-tls-reload" $ \tmpDir -> do
+          let mkSelfSigned certP keyP cn =
+                callProcess
+                  "openssl"
+                  [ "req"
+                  , "-x509"
+                  , "-newkey"
+                  , "rsa:2048"
+                  , "-nodes"
+                  , "-keyout"
+                  , keyP
+                  , "-out"
+                  , certP
+                  , "-days"
+                  , "1"
+                  , "-subj"
+                  , "/CN=" <> cn
+                  ]
+              srvCert1 = tmpDir </> "srv1.crt"
+              srvKey1 = tmpDir </> "srv1.key"
+              srvCert2 = tmpDir </> "srv2.crt"
+              srvKey2 = tmpDir </> "srv2.key"
+              activeSrvCert = tmpDir </> "active-srv.crt"
+              activeSrvKey = tmpDir </> "active-srv.key"
+              cliCert1 = tmpDir </> "cli1.crt"
+              cliKey1 = tmpDir </> "cli1.key"
+              cliCert2 = tmpDir </> "cli2.crt"
+              cliKey2 = tmpDir </> "cli2.key"
+              activeCliCert = tmpDir </> "active-cli.crt"
+              activeCliKey = tmpDir </> "active-cli.key"
+              upCert = tmpDir </> "up.crt"
+              upKey = tmpDir </> "up.key"
+              badCert = tmpDir </> "bad.crt"
+              badKey = tmpDir </> "bad.key"
+
+          mkSelfSigned srvCert1 srvKey1 "radsec-v1.local"
+          mkSelfSigned srvCert2 srvKey2 "radsec-v2.local"
+          mkSelfSigned cliCert1 cliKey1 "client-v1.local"
+          mkSelfSigned cliCert2 cliKey2 "client-v2.local"
+          mkSelfSigned upCert upKey "upstream.local"
+          BS.readFile srvCert1 >>= BS.writeFile activeSrvCert
+          BS.readFile srvKey1 >>= BS.writeFile activeSrvKey
+          BS.readFile cliCert1 >>= BS.writeFile activeCliCert
+          BS.readFile cliKey1 >>= BS.writeFile activeCliKey
+          BS.writeFile badCert "NOT A VALID PEM CERTIFICATE"
+          BS.writeFile badKey "NOT A VALID PEM KEY"
+
+          seenClientCerts <- newTVarIO ([] :: [[ByteString]])
+          let radsecSec = SharedSecret "radsec"
+              openInspectingRadSecClient port = do
+                Right baseParams <- buildClientTlsParams "127.0.0.1" port (Just (TlsConfig Nothing Nothing Nothing False True (Just "127.0.0.1")))
+                certVar <- newTVarIO ([] :: [ByteString])
+                let hooks' =
+                      (TLS.clientHooks baseParams)
+                        { TLS.onServerCertificate = \_ _ _ (X509.CertificateChain cs) -> do
+                            atomically (writeTVar certVar (map X509.encodeSignedObject cs))
+                            pure []
+                        }
+                    params = baseParams {TLS.clientHooks = hooks'}
+                    hints = Sock.defaultHints {addrSocketType = Stream}
+                ai <- resolveAddrOne hints "127.0.0.1" (show port)
+                sock <- Sock.openSocket ai
+                Sock.connect sock (addrAddress ai)
+                bs <- connectRadSec params sock "127.0.0.1"
+                presented <- readTVarIO certVar
+                pure (bs, presented)
+
+          -- Start mock RadSec upstream requiring mTLS client cert and capturing presented client certs
+          Right upTlsBase <- buildServerTlsParams (TlsConfig (Just upCert) (Just upKey) Nothing True False Nothing)
+          let upTls =
+                upTlsBase
+                  { TLS.serverHooks =
+                      (TLS.serverHooks upTlsBase)
+                        { TLS.onClientCertificate = \(X509.CertificateChain cs) -> do
+                            atomically (modifyTVar' seenClientCerts (<> [map X509.encodeSignedObject cs]))
+                            pure TLS.CertificateUsageAccept
+                        }
+                  }
+              hintsUp = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Stream}
+          aiUp <- resolveAddrOne hintsUp "127.0.0.1" "0"
+          upSock <- Sock.openSocket aiUp
+          Sock.setSocketOption upSock Sock.ReuseAddr 1
+          Sock.bind upSock (addrAddress aiUp)
+          Sock.listen upSock 64
+          upPort <- fromIntegral <$> Sock.socketPort upSock
+          upWorker <- async $
+            let loop = do
+                  (cSock, _) <- Sock.accept upSock
+                  _ <- async $
+                    ( do
+                        bs <- acceptRadSec upTls cSock "mock-up"
+                        runStreamServerLoop bs $ \raw ->
+                          case decodePacket raw of
+                            Left _ -> pure Nothing
+                            Right req -> pure (Just (encodePacket (mockReplyFor dict radsecSec False "up-ok" req)))
+                    )
+                      `catch` (\(_ :: SomeException) -> Sock.close cSock `catch` (\(_ :: SomeException) -> pure ()))
+                  loop
+             in loop
+
+          bracket (pure (upSock, upWorker)) (\(s, w) -> cancel w >> Sock.close s) $ \_ -> do
+            let mkCfg sCert sKey cCert cKey =
+                  AirdashConfig
+                    { cfgDictionaries = []
+                    , cfgListeners =
+                        [ ListenerConfig
+                            "radsec-dyn"
+                            "127.0.0.1"
+                            0
+                            TransportRadSec
+                            RoleRadSec
+                            (Just (TlsConfig (Just sCert) (Just sKey) Nothing False False Nothing))
+                        ]
+                    , cfgClients = [ClientDef (ClientId "radsec-cli") "RadSec Client" "127.0.0.1/32" radsecSec]
+                    , cfgUpstreams =
+                        [ UpstreamDef
+                            (TargetId "up-radsec")
+                            "127.0.0.1"
+                            upPort
+                            TransportRadSec
+                            (Just radsecSec)
+                            2000
+                            0
+                            1
+                            4
+                            (Just (TlsConfig (Just cCert) (Just cKey) Nothing False True (Just "127.0.0.1")))
+                            defaultHealthCheckConfig
+                            Nothing
+                        ]
+                    , cfgBackends = []
+                    , cfgRoutes =
+                        [ RouteConfig
+                            "to-up"
+                            (RouteMatchConfig Nothing Nothing Nothing Nothing [] Map.empty)
+                            []
+                            ( ActionForward
+                                ( ForwardActionConfig
+                                    [TargetId "up-radsec"]
+                                    RpcFirstAccept
+                                    AmcFromPrimary
+                                    PdcCancelRemaining
+                                    False
+                                    False
+                                    False
+                                )
+                            )
+                        ]
+                    , cfgDedup = defaultDedupConfig
+                    , cfgStatePin = defaultStatePinConfig
+                    , cfgSecurity = defaultSecurityConfig
+                    , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True, telSampleRatio = 1.0}
+                    }
+                cfgActive = mkCfg activeSrvCert activeSrvKey activeCliCert activeCliKey
+                cfgBadSrv = mkCfg badCert badKey activeCliCert activeCliKey
+
+            Right srv <- runServerFromConfig cfgActive
+            bracket (pure srv) stopServer $ \s -> do
+              let radsecPort = serverBoundPorts s Map.! "radsec-dyn"
+                  sendOnStream bs pid = do
+                    let req = finalizeRequest dict radsecSec True (Packet AccessRequest pid (Authenticator (BS.replicate 16 pid)) [RawAvp 1 "alice@tls"])
+                    sendFramedRadius bs (encodePacket req)
+                    eRaw <- recvFramedRadius bs
+                    raw <- either (assertFailure . T.unpack) pure eRaw
+                    either (assertFailure . show) pure (decodePacket raw)
+
+              -- 1. Open persistent RadSec connection #1 before reload
+              (bsPersistent, serverCertBefore) <- openInspectingRadSecClient radsecPort
+              bracket (pure bsPersistent) bsClose $ \_ -> do
+                r1 <- sendOnStream bsPersistent 1
+                pktCode r1 @?= AccessAccept
+                assertBool "Expected non-empty server cert before reload" (not (null serverCertBefore))
+                cliCerts1 <- readTVarIO seenClientCerts
+                cliCertBefore <-
+                  case cliCerts1 of
+                    (c : _) -> pure c
+                    [] -> assertFailure "Expected upstream to see initial client cert"
+
+                -- 2. Corrupt-cert reload MUST fail atomically without disturbing existing config/TLS
+                eBad <- reloadServer s cfgBadSrv
+                assertBool ("Expected corrupt TLS reload to fail with Left, got: " <> show eBad) (either (const True) (const False) eBad)
+                (bsAfterBad, serverCertAfterBad) <- openInspectingRadSecClient radsecPort
+                bsClose bsAfterBad
+                serverCertAfterBad @?= serverCertBefore
+
+                -- 3. Rotate BOTH server & client PEM files IN PLACE (same paths!) and call reloadServer
+                BS.readFile srvCert2 >>= BS.writeFile activeSrvCert
+                BS.readFile srvKey2 >>= BS.writeFile activeSrvKey
+                BS.readFile cliCert2 >>= BS.writeFile activeCliCert
+                BS.readFile cliKey2 >>= BS.writeFile activeCliKey
+                eOk <- reloadServer s cfgActive
+                assertBool ("Expected dynamic TLS reload to succeed, got: " <> show eOk) (either (const False) (const True) eOk)
+
+                -- 4. Existing persistent connection #1 MUST continue working uninterrupted (zero downtime!)
+                r2 <- sendOnStream bsPersistent 2
+                pktCode r2 @?= AccessAccept
+
+                -- 5. New RadSec connection #2 MUST present the freshly rotated server certificate #2
+                (bsNew, serverCertAfter) <- openInspectingRadSecClient radsecPort
+                bracket (pure bsNew) bsClose $ \_ -> do
+                  assertBool "Expected new RadSec handshake to present rotated server certificate" (serverCertAfter /= serverCertBefore)
+                  r3 <- sendOnStream bsNew 3
+                  pktCode r3 @?= AccessAccept
+
+                -- 6. Outbound RadSec upstream MUST have received the freshly rotated client certificate #2
+                cliCertsAfter <- readTVarIO seenClientCerts
+                assertBool
+                  ("Expected upstream to receive rotated client certificate after reload, saw " <> show (length cliCertsAfter) <> " handshakes")
+                  (any (/= cliCertBefore) cliCertsAfter)
+
+                -- 7. Cert-only reloadTlsCertificates rotates PEM files in place back to v1 without YAML reload
+                BS.readFile srvCert1 >>= BS.writeFile activeSrvCert
+                BS.readFile srvKey1 >>= BS.writeFile activeSrvKey
+                eCertOnly <- reloadTlsCertificates s
+                eCertOnly @?= Right 2
+                (bsRotatedBack, serverCertBack) <- openInspectingRadSecClient radsecPort
+                bsClose bsRotatedBack
+                serverCertBack @?= serverCertBefore
+
+                -- 8. OTel metric airdash.tls.reloaded MUST be recorded
+                flushTelemetry (serverTelemetry s)
+                Just im <- pure (getInMemoryTelemetry (serverTelemetry s))
+                metrics <- readTVarIO (imMetrics im)
+                assertBool "Expected airdash.tls.reloaded counter" (any (\m -> mpName m == "airdash.tls.reloaded") metrics)
+                assertBool "Expected airdash.tls.reload_failed counter from step 2" (any (\m -> mpName m == "airdash.tls.reload_failed") metrics)
     ]
 
 waitUntil :: Int -> IO Bool -> IO ()

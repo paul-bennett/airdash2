@@ -103,7 +103,17 @@ main = do
               res <- reloadServerFromFile srv cfgPath
               case res of
                 Left err -> TIO.hPutStrLn stderr ("Hot-reload failed: " <> err)
-                Right gen -> putStrLn ("Hot-reloaded configuration (generation " <> show gen <> ")")
+                Right gen -> putStrLn ("Hot-reloaded configuration & TLS certificates (generation " <> show gen <> ")")
+          )
+          Nothing
+      _ <-
+        Sig.installHandler
+          Sig.sigUSR1
+          ( Sig.Catch $ do
+              res <- reloadTlsCertificates srv
+              case res of
+                Left err -> TIO.hPutStrLn stderr ("TLS certificate reload failed: " <> err)
+                Right cnt -> putStrLn ("Reloaded " <> show cnt <> " RadSec TLS context(s)")
           )
           Nothing
       takeMVar shutdownVar

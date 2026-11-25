@@ -10,6 +10,7 @@ module Airdash.Server
   , stopServer
   , reloadServer
   , reloadServerFromFile
+  , reloadTlsCertificates
   , serverBoundPorts
   , serverTelemetry
   , serverHealthTracker
@@ -30,8 +31,10 @@ import Control.Exception (SomeException, catch, finally, onException)
 import Control.Monad (when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.List (find)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (UTCTime, getCurrentTime)
@@ -46,7 +49,7 @@ import Network.Radius'.Types
 import Network.Radius'.Wire (decodePacket, encodePacket)
 import Network.Socket (Socket)
 import Network.Socket qualified as Sock
-import Data.Maybe (isJust)
+import Network.TLS qualified as TLS
 import Airdash.Auth.Backend
 import Airdash.Config
 import Airdash.Mux
@@ -57,7 +60,7 @@ import Airdash.StatusServer
 import Airdash.Telemetry
 import Airdash.Telemetry.Types (SpanContext, SpanKind (..))
 import Airdash.Transport
-import Airdash.Transport.RadSec (startRadSecListenerWithLimits)
+import Airdash.Transport.RadSec (buildServerTlsParams, startRadSecListenerDynamic)
 import Airdash.Transport.Stream (StreamListenerLimits (..))
 import Airdash.Transport.TCP (startTcpListenerWithLimits)
 import Airdash.Transport.UDP (startUdpListener)
@@ -90,6 +93,7 @@ data AirdashServer = AirdashServer
   , srvMux :: !MuxRuntime
   , srvTelemetry :: !TelemetryHandle
   , srvRateLimiter :: !RateLimiter
+  , srvRadSecTls :: !(Map Text (TVar TLS.ServerParams))
   , srvBoundPorts :: !(Map Text Int)
   , srvSockets :: ![Socket]
   , srvWorkers :: ![Async ()]
@@ -206,7 +210,7 @@ startServerWithDict dict cfg mCustomPolicy runner = do
           closeBackendRegistry backendReg
           shutdownTelemetry tel
           pure (Left err)
-        Right (portsMap, socks, listenerAsyncs) ->
+        Right (portsMap, radSecTlsMap, socks, listenerAsyncs) ->
           pure $
             Right
               AirdashServer
@@ -219,6 +223,7 @@ startServerWithDict dict cfg mCustomPolicy runner = do
                 , srvMux = muxRt
                 , srvTelemetry = tel
                 , srvRateLimiter = rateLimiter
+                , srvRadSecTls = radSecTlsMap
                 , srvBoundPorts = portsMap
                 , srvSockets = socks
                 , srvWorkers = sweeper : listenerAsyncs
@@ -235,19 +240,39 @@ stopServer srv = do
 
 reloadServer :: AirdashServer -> AirdashConfig -> IO (Either Text Int)
 reloadServer srv newCfg = do
-  eBackends <- loadConfiguredBackends (srvBackends srv) (cfgBackends newCfg)
-  case eBackends of
-    Left err -> pure (Left err)
-    Right () -> do
-      res <- reloadConfigStore (srvConfigStore srv) newCfg
-      case res of
-        Left err -> pure (Left err)
-        Right gen -> do
-          setMuxSecurity (srvMux srv) (cfgSecurity newCfg)
-          syncUpstreamPools (srvPoolMgr srv) (cfgUpstreams newCfg)
-          let activeClientIds = Map.fromList [(cdId c, ()) | c <- cfgClients newCfg]
-          atomically $ modifyTVar' (srvRateLimiter srv) (`Map.intersection` activeClientIds)
-          pure (Right gen)
+  -- Phase 1: Eagerly validate & build all inbound RadSec TLS.ServerParams and
+  -- outbound RadSec TLS.ClientParams before mutating any live server state.
+  eSrvTls <- buildRadSecListenerTlsUpdates (srvRadSecTls srv) (cfgListeners newCfg)
+  case eSrvTls of
+    Left err -> do
+      recordCounter (srvTelemetry srv) "airdash.tls.reload_failed" 1 []
+      pure (Left err)
+    Right srvTlsUpdates -> do
+      eCliTls <- buildUpstreamTlsMap (cfgUpstreams newCfg)
+      case eCliTls of
+        Left err -> do
+          recordCounter (srvTelemetry srv) "airdash.tls.reload_failed" 1 []
+          pure (Left err)
+        Right cliTlsMap -> do
+          eBackends <- loadConfiguredBackends (srvBackends srv) (cfgBackends newCfg)
+          case eBackends of
+            Left err -> pure (Left err)
+            Right () -> do
+              res <- reloadConfigStore (srvConfigStore srv) newCfg
+              case res of
+                Left err -> pure (Left err)
+                Right gen -> do
+                  -- Phase 2: Atomically commit all TLS ServerParams, upstream pools + ClientParams,
+                  -- security controls, and rate-limiter client table.
+                  atomically $ mapM_ (uncurry writeTVar) srvTlsUpdates
+                  setMuxSecurity (srvMux srv) (cfgSecurity newCfg)
+                  syncUpstreamPoolsWithTls (srvPoolMgr srv) (cfgUpstreams newCfg) cliTlsMap
+                  let activeClientIds = Map.fromList [(cdId c, ()) | c <- cfgClients newCfg]
+                  atomically $ modifyTVar' (srvRateLimiter srv) (`Map.intersection` activeClientIds)
+                  let tlsCount = length srvTlsUpdates + Map.size cliTlsMap
+                  when (tlsCount > 0) $
+                    recordCounter (srvTelemetry srv) "airdash.tls.reloaded" (fromIntegral tlsCount) []
+                  pure (Right gen)
 
 reloadServerFromFile :: AirdashServer -> FilePath -> IO (Either Text Int)
 reloadServerFromFile srv fp = do
@@ -255,6 +280,51 @@ reloadServerFromFile srv fp = do
   case eCfg of
     Left err -> pure (Left err)
     Right cfg -> reloadServer srv cfg
+
+-- | Re-read PEM certificates, private keys, and CA trust stores from disk for
+-- the server's currently active configuration and swap all RadSec listener
+-- 'TLS.ServerParams' and RadSec upstream 'TLS.ClientParams' atomically with
+-- zero downtime. Returns the number of TLS contexts refreshed.
+reloadTlsCertificates :: AirdashServer -> IO (Either Text Int)
+reloadTlsCertificates srv = do
+  cfg <- rcfgRaw <$> readConfigStore (srvConfigStore srv)
+  eSrvTls <- buildRadSecListenerTlsUpdates (srvRadSecTls srv) (cfgListeners cfg)
+  case eSrvTls of
+    Left err -> do
+      recordCounter (srvTelemetry srv) "airdash.tls.reload_failed" 1 []
+      pure (Left err)
+    Right srvTlsUpdates -> do
+      eCliTls <- buildUpstreamTlsMap (cfgUpstreams cfg)
+      case eCliTls of
+        Left err -> do
+          recordCounter (srvTelemetry srv) "airdash.tls.reload_failed" 1 []
+          pure (Left err)
+        Right cliTlsMap -> do
+          atomically $ mapM_ (uncurry writeTVar) srvTlsUpdates
+          syncUpstreamPoolsWithTls (srvPoolMgr srv) (cfgUpstreams cfg) cliTlsMap
+          let tlsCount = length srvTlsUpdates + Map.size cliTlsMap
+          when (tlsCount > 0) $
+            recordCounter (srvTelemetry srv) "airdash.tls.reloaded" (fromIntegral tlsCount) []
+          pure (Right tlsCount)
+
+buildRadSecListenerTlsUpdates ::
+  Map Text (TVar TLS.ServerParams) ->
+  [ListenerConfig] ->
+  IO (Either Text [(TVar TLS.ServerParams, TLS.ServerParams)])
+buildRadSecListenerTlsUpdates activeVars newListeners = go [] (Map.toList activeVars)
+  where
+    go acc [] = pure (Right (reverse acc))
+    go acc ((lName, tlsVar) : rest) =
+      case find (\lc -> lcName lc == lName && lcTransport lc == TransportRadSec) newListeners of
+        Nothing -> go acc rest
+        Just lc ->
+          case lcTls lc of
+            Nothing -> pure (Left ("RadSec listener " <> lName <> " missing tls configuration"))
+            Just tlsCfg -> do
+              eParams <- buildServerTlsParams tlsCfg
+              case eParams of
+                Left err -> pure (Left ("RadSec listener " <> lName <> ": " <> err))
+                Right params -> go ((tlsVar, params) : acc) rest
 
 cacheSweeperLoop :: DedupCache -> ChallengePinCache -> IO ()
 cacheSweeperLoop dedup pinCache = go
@@ -275,19 +345,20 @@ startAllListeners ::
   RateLimiter ->
   PolicyRunner ->
   [ListenerConfig] ->
-  IO (Either Text (Map Text Int, [Socket], [Async ()]))
-startAllListeners store dedup muxRt reg tel inFlightVar rateLimiter runner = go Map.empty [] []
+  IO (Either Text (Map Text Int, Map Text (TVar TLS.ServerParams), [Socket], [Async ()]))
+startAllListeners store dedup muxRt reg tel inFlightVar rateLimiter runner = go Map.empty Map.empty [] []
   where
-    go ports socks workers [] = pure (Right (ports, socks, workers))
-    go ports socks workers (lc : rest) = do
+    go ports tlsVars socks workers [] = pure (Right (ports, tlsVars, socks, workers))
+    go ports tlsVars socks workers (lc : rest) = do
       eOne <- startOneListener store dedup muxRt reg tel inFlightVar rateLimiter runner lc
       case eOne of
         Left err -> do
           mapM_ cancel workers
           mapM_ (\s -> Sock.close s `catch` (\(_ :: SomeException) -> pure ())) socks
           pure (Left err)
-        Right (boundPort, sock, worker) ->
-          go (Map.insert (lcName lc) boundPort ports) (sock : socks) (worker : workers) rest
+        Right (boundPort, sock, worker, mTlsVar) ->
+          let tlsVars' = maybe tlsVars (\v -> Map.insert (lcName lc) v tlsVars) mTlsVar
+           in go (Map.insert (lcName lc) boundPort ports) tlsVars' (sock : socks) (worker : workers) rest
 
 startOneListener ::
   ConfigStore ->
@@ -299,7 +370,7 @@ startOneListener ::
   RateLimiter ->
   PolicyRunner ->
   ListenerConfig ->
-  IO (Either Text (Int, Socket, Async ()))
+  IO (Either Text (Int, Socket, Async (), Maybe (TVar TLS.ServerParams)))
 startOneListener store dedup muxRt reg tel inFlightVar rateLimiter runner lc =
   let handler peer raw = handleRawPacket store dedup muxRt reg tel inFlightVar rateLimiter runner (lcTransport lc) (lcRole lc) peer raw
       getLimits = do
@@ -317,12 +388,23 @@ startOneListener store dedup muxRt reg tel inFlightVar rateLimiter runner lc =
                 pure ok
             }
    in case lcTransport lc of
-        TransportUDP -> Right <$> startUdpListener (lcHost lc) (lcPort lc) handler
-        TransportTCP -> Right <$> startTcpListenerWithLimits (lcHost lc) (lcPort lc) getLimits handler
+        TransportUDP -> do
+          (p, s, w) <- startUdpListener (lcHost lc) (lcPort lc) handler
+          pure (Right (p, s, w, Nothing))
+        TransportTCP -> do
+          (p, s, w) <- startTcpListenerWithLimits (lcHost lc) (lcPort lc) getLimits handler
+          pure (Right (p, s, w, Nothing))
         TransportRadSec ->
           case lcTls lc of
             Nothing -> pure (Left ("RadSec listener " <> lcName lc <> " missing tls configuration"))
-            Just tlsCfg -> startRadSecListenerWithLimits (lcHost lc) (lcPort lc) tlsCfg getLimits handler
+            Just tlsCfg -> do
+              eParams <- buildServerTlsParams tlsCfg
+              case eParams of
+                Left err -> pure (Left err)
+                Right initParams -> do
+                  tlsVar <- newTVarIO initParams
+                  eStarted <- startRadSecListenerDynamic (lcHost lc) (lcPort lc) tlsVar getLimits handler
+                  pure (fmap (\(p, s, w) -> (p, s, w, Just tlsVar)) eStarted)
 
 allowClientPacket :: RateLimiter -> SecurityConfig -> ClientId -> Word64 -> IO Bool
 allowClientPacket rl secCfg cid nowNs

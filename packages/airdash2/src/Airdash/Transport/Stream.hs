@@ -28,6 +28,7 @@ module Airdash.Transport.Stream
   , StreamClientPool
   , newStreamClientPool
   , closeStreamClientPool
+  , retireStreamPoolSlots
   , sendViaStreamPool
   , sendViaStreamPoolWithRetransmit
   , streamPoolSlotCount
@@ -337,6 +338,32 @@ closeStreamClientPool pool = do
     writeTVar (scpSlots pool) []
     pure ss
   mapM_ closeStreamSlot slots
+
+-- | Gracefully retire all currently open slots so subsequent requests dial
+-- fresh connections (e.g. after rotating RadSec 'TLS.ClientParams').
+-- Idle slots close immediately; slots with in-flight requests drain for up to
+-- 5 seconds before closing so active traffic experiences zero downtime.
+retireStreamPoolSlots :: StreamClientPool -> IO ()
+retireStreamPoolSlots pool = do
+  slots <- atomically $ do
+    ss <- readTVar (scpSlots pool)
+    writeTVar (scpSlots pool) []
+    pure ss
+  mapM_ retireOne slots
+  where
+    retireOne slot = do
+      idle <- atomically (IntMap.null <$> readTVar (ssPending slot))
+      if idle
+        then closeStreamSlot slot
+        else do
+          _ <- async $ do
+            _ <-
+              timeout 5_000_000 $
+                atomically $ do
+                  p <- readTVar (ssPending slot)
+                  if IntMap.null p then pure () else retry
+            closeStreamSlot slot
+          pure ()
 
 streamPoolSlotCount :: StreamClientPool -> IO Int
 streamPoolSlotCount pool = length <$> readTVarIO (scpSlots pool)

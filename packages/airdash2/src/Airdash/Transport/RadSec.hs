@@ -1,3 +1,4 @@
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 module Airdash.Transport.RadSec
@@ -8,12 +9,14 @@ module Airdash.Transport.RadSec
   , connectRadSec
   , startRadSecListener
   , startRadSecListenerWithLimits
+  , startRadSecListenerDynamic
   , newRadSecClientPool
+  , newRadSecClientPoolDynamic
   ) where
 
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, async)
-import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, writeTVar)
+import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Exception (IOException, SomeException, catch, finally, try)
 import Control.Monad (when)
 import Data.ByteString (ByteString)
@@ -21,7 +24,7 @@ import Data.ByteString.Lazy qualified as BL
 import Data.Default (def)
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.X509.CertificateStore (readCertificateStore)
+import Data.X509.CertificateStore (CertificateStore, readCertificateStore)
 import Network.Socket (AddrInfo (..), Socket, SocketType (..))
 import Network.Socket qualified as Sock
 import Network.TLS qualified as TLS
@@ -31,37 +34,52 @@ import Airdash.Transport.Stream
 import Airdash.Transport.UDP (sockAddrToPeer)
 import Airdash.Types (PeerAddr (..), TlsConfig (..))
 
+loadOptionalCaStore :: Maybe FilePath -> IO (Either Text (Maybe CertificateStore))
+loadOptionalCaStore Nothing = pure (Right Nothing)
+loadOptionalCaStore (Just caPath) = do
+  eStore <- try (readCertificateStore caPath)
+  case eStore of
+    Left (ex :: SomeException) -> pure (Left ("Failed to read CA file " <> T.pack caPath <> ": " <> T.pack (show ex)))
+    Right Nothing -> pure (Left ("Failed to parse CA certificate store: " <> T.pack caPath))
+    Right (Just store) -> pure (Right (Just store))
+
 buildServerTlsParams :: TlsConfig -> IO (Either Text TLS.ServerParams)
 buildServerTlsParams cfg =
   case (tlsCertFile cfg, tlsKeyFile cfg) of
     (Just certPath, Just keyPath) -> do
-      eCred <- TLS.credentialLoadX509 certPath keyPath
+      eCred <-
+        try (TLS.credentialLoadX509 certPath keyPath) >>= \case
+          Left (ex :: SomeException) -> pure (Left (show ex))
+          Right r -> pure r
       case eCred of
         Left err -> pure (Left ("Failed to load RadSec server cert/key: " <> T.pack err))
         Right cred -> do
-          mCaStore <- maybe (pure Nothing) readCertificateStore (tlsCaFile cfg)
-          let shared =
-                def
-                  { TLS.sharedCredentials = TLS.Credentials [cred]
-                  , TLS.sharedCAStore = maybe mempty id mCaStore
-                  }
-              supported =
-                def
-                  { TLS.supportedCiphers = TLSCipher.ciphersuite_default
-                  , TLS.supportedVersions = [TLS.TLS13, TLS.TLS12]
-                  }
-              hooks =
-                def
-                  { TLS.onClientCertificate = \_ -> pure TLS.CertificateUsageAccept
-                  }
-              params =
-                def
-                  { TLS.serverWantClientCert = tlsRequireClientCert cfg
-                  , TLS.serverShared = shared
-                  , TLS.serverSupported = supported
-                  , TLS.serverHooks = hooks
-                  }
-          pure (Right params)
+          eCaStore <- loadOptionalCaStore (tlsCaFile cfg)
+          case eCaStore of
+            Left err -> pure (Left err)
+            Right mCaStore -> do
+              let shared =
+                    def
+                      { TLS.sharedCredentials = TLS.Credentials [cred]
+                      , TLS.sharedCAStore = maybe mempty id mCaStore
+                      }
+                  supported =
+                    def
+                      { TLS.supportedCiphers = TLSCipher.ciphersuite_default
+                      , TLS.supportedVersions = [TLS.TLS13, TLS.TLS12]
+                      }
+                  hooks =
+                    def
+                      { TLS.onClientCertificate = \_ -> pure TLS.CertificateUsageAccept
+                      }
+                  params =
+                    def
+                      { TLS.serverWantClientCert = tlsRequireClientCert cfg
+                      , TLS.serverShared = shared
+                      , TLS.serverSupported = supported
+                      , TLS.serverHooks = hooks
+                      }
+              pure (Right params)
     _ -> pure (Left "RadSec listener requires tls.cert_file and tls.key_file")
 
 buildClientTlsParams :: String -> Int -> Maybe TlsConfig -> IO (Either Text TLS.ClientParams)
@@ -71,39 +89,44 @@ buildClientTlsParams host _port mCfg = do
   eCred <-
     case (tlsCertFile cfg, tlsKeyFile cfg) of
       (Just certPath, Just keyPath) ->
-        either (Left . ("Failed to load RadSec client cert/key: " <>) . T.pack) (Right . Just)
-          <$> TLS.credentialLoadX509 certPath keyPath
+        try (TLS.credentialLoadX509 certPath keyPath) >>= \case
+          Left (ex :: SomeException) -> pure (Left ("Failed to load RadSec client cert/key: " <> T.pack (show ex)))
+          Right (Left err) -> pure (Left ("Failed to load RadSec client cert/key: " <> T.pack err))
+          Right (Right cred) -> pure (Right (Just cred))
       _ -> pure (Right Nothing)
   case eCred of
     Left err -> pure (Left err)
     Right clientCred -> do
-      mCaStore <- maybe (pure Nothing) readCertificateStore (tlsCaFile cfg)
-      let baseParams = TLS.defaultParamsClient sni ""
-          shared =
-            (TLS.clientShared baseParams)
-              { TLS.sharedCAStore = maybe (TLS.sharedCAStore (TLS.clientShared baseParams)) id mCaStore
-              , TLS.sharedCredentials = maybe mempty (\c -> TLS.Credentials [c]) clientCred
-              }
-          supported =
-            (TLS.clientSupported baseParams)
-              { TLS.supportedCiphers = TLSCipher.ciphersuite_default
-              , TLS.supportedVersions = [TLS.TLS13, TLS.TLS12]
-              }
-          hooks =
-            (TLS.clientHooks baseParams)
-              { TLS.onServerCertificate =
-                  if tlsInsecureSkipVerify cfg
-                    then \_ _ _ _ -> pure []
-                    else TLS.onServerCertificate (TLS.clientHooks baseParams)
-              , TLS.onCertificateRequest = \_ -> pure clientCred
-              }
-      pure $
-        Right
-          baseParams
-            { TLS.clientShared = shared
-            , TLS.clientSupported = supported
-            , TLS.clientHooks = hooks
-            }
+      eCaStore <- loadOptionalCaStore (tlsCaFile cfg)
+      case eCaStore of
+        Left err -> pure (Left err)
+        Right mCaStore -> do
+          let baseParams = TLS.defaultParamsClient sni ""
+              shared =
+                (TLS.clientShared baseParams)
+                  { TLS.sharedCAStore = maybe (TLS.sharedCAStore (TLS.clientShared baseParams)) id mCaStore
+                  , TLS.sharedCredentials = maybe mempty (\c -> TLS.Credentials [c]) clientCred
+                  }
+              supported =
+                (TLS.clientSupported baseParams)
+                  { TLS.supportedCiphers = TLSCipher.ciphersuite_default
+                  , TLS.supportedVersions = [TLS.TLS13, TLS.TLS12]
+                  }
+              hooks =
+                (TLS.clientHooks baseParams)
+                  { TLS.onServerCertificate =
+                      if tlsInsecureSkipVerify cfg
+                        then \_ _ _ _ -> pure []
+                        else TLS.onServerCertificate (TLS.clientHooks baseParams)
+                  , TLS.onCertificateRequest = \_ -> pure clientCred
+                  }
+          pure $
+            Right
+              baseParams
+                { TLS.clientShared = shared
+                , TLS.clientSupported = supported
+                , TLS.clientHooks = hooks
+                }
 
 acceptRadSec :: TLS.ServerParams -> Socket -> Text -> IO ByteStream
 acceptRadSec = acceptRadSecWithTimeout 10000
@@ -150,9 +173,7 @@ startRadSecListener ::
 startRadSecListener host port tlsCfg =
   startRadSecListenerWithLimits host port tlsCfg (pure defaultStreamListenerLimits)
 
--- | Start an RFC 6614 RadSec (TLS over TCP) listener enforcing dynamic 'StreamListenerLimits'
--- (pre-TLS peer IP allowlist check, max concurrent connections, TLS handshake timeout,
--- Slowloris per-frame read timeout, and resilient accept error recovery).
+-- | Start an RFC 6614 RadSec (TLS over TCP) listener enforcing dynamic 'StreamListenerLimits'.
 startRadSecListenerWithLimits ::
   String ->
   Int ->
@@ -165,30 +186,43 @@ startRadSecListenerWithLimits host port tlsCfg getLimits onPacket = do
   case eParams of
     Left err -> pure (Left err)
     Right tlsParams -> do
-      let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Stream}
-      addrs <- Sock.getAddrInfo (Just hints) (Just host) (Just (show port))
-      case addrs of
-        [] -> pure (Left ("Cannot resolve RadSec listener address: " <> T.pack host))
-        (ai : _) -> do
-          sock <- Sock.openSocket ai
-          Sock.setSocketOption sock Sock.ReuseAddr 1
-          Sock.bind sock (addrAddress ai)
-          Sock.listen sock 128
-          boundPort <- fromIntegral <$> Sock.socketPort sock
-          activeConns <- newTVarIO (0 :: Int)
-          connReg <- newConnRegistry
-          worker <- async (acceptLoop sock tlsParams activeConns connReg `finally` closeAllTrackedConns connReg)
-          pure (Right (boundPort, sock, worker))
+      tlsVar <- newTVarIO tlsParams
+      startRadSecListenerDynamic host port tlsVar getLimits onPacket
+
+-- | Start an RFC 6614 RadSec (TLS over TCP) listener reading its 'TLS.ServerParams'
+-- dynamically from a 'TVar' on every accepted connection for zero-downtime certificate rotation.
+startRadSecListenerDynamic ::
+  String ->
+  Int ->
+  TVar TLS.ServerParams ->
+  IO StreamListenerLimits ->
+  (PeerAddr -> ByteString -> IO (Maybe ByteString)) ->
+  IO (Either Text (Int, Socket, Async ()))
+startRadSecListenerDynamic host port tlsParamsVar getLimits onPacket = do
+  let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Stream}
+  addrs <- Sock.getAddrInfo (Just hints) (Just host) (Just (show port))
+  case addrs of
+    [] -> pure (Left ("Cannot resolve RadSec listener address: " <> T.pack host))
+    (ai : _) -> do
+      sock <- Sock.openSocket ai
+      Sock.setSocketOption sock Sock.ReuseAddr 1
+      Sock.bind sock (addrAddress ai)
+      Sock.listen sock 128
+      boundPort <- fromIntegral <$> Sock.socketPort sock
+      activeConns <- newTVarIO (0 :: Int)
+      connReg <- newConnRegistry
+      worker <- async (acceptLoop sock activeConns connReg `finally` closeAllTrackedConns connReg)
+      pure (Right (boundPort, sock, worker))
   where
     closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
 
-    acceptLoop :: Socket -> TLS.ServerParams -> TVar Int -> ConnRegistry -> IO ()
-    acceptLoop sock tlsParams activeConns connReg = do
+    acceptLoop :: Socket -> TVar Int -> ConnRegistry -> IO ()
+    acceptLoop sock activeConns connReg = do
       eConn <- try (Sock.accept sock)
       case eConn of
         Left (_ :: IOException) -> do
           threadDelay 50_000
-          acceptLoop sock tlsParams activeConns connReg
+          acceptLoop sock activeConns connReg
         Right (connSock, peerSa) -> do
           limits <- getLimits
           let peer = sockAddrToPeer peerSa
@@ -213,6 +247,7 @@ startRadSecListenerWithLimits host port tlsCfg getLimits onPacket = do
                   spawnTrackedConn connReg connSock $
                     ( do
                         Sock.setSocketOption connSock Sock.NoDelay 1
+                        tlsParams <- readTVarIO tlsParamsVar
                         bs <-
                           acceptRadSecWithTimeout
                             (sllTlsHandshakeTimeoutMs limits)
@@ -223,13 +258,26 @@ startRadSecListenerWithLimits host port tlsCfg getLimits onPacket = do
                     )
                       `catch` (\(_ :: SomeException) -> closeQuietly connSock)
                       `finally` when didCount (atomically (modifyTVar' activeConns (\c -> max 0 (c - 1))))
-          acceptLoop sock tlsParams activeConns connReg
+          acceptLoop sock activeConns connReg
 
 -- | Create an auto-scaling RFC 6614 RadSec TLS/TCP upstream client pool.
 newRadSecClientPool :: String -> Int -> Int -> Maybe TlsConfig -> IO StreamClientPool
-newRadSecClientPool host port maxSlots mTls =
+newRadSecClientPool host port maxSlots mTls = do
+  eInit <- buildClientTlsParams host port mTls
+  tlsVar <- newTVarIO eInit
+  newRadSecClientPoolDynamic host port maxSlots tlsVar
+
+-- | Create an auto-scaling RFC 6614 RadSec TLS/TCP upstream client pool whose
+-- 'TLS.ClientParams' are read dynamically from a 'TVar' on every new connection.
+newRadSecClientPoolDynamic ::
+  String ->
+  Int ->
+  Int ->
+  TVar (Either Text TLS.ClientParams) ->
+  IO StreamClientPool
+newRadSecClientPoolDynamic host port maxSlots tlsParamsVar =
   newStreamClientPool maxSlots $ do
-    eParams <- buildClientTlsParams host port mTls
+    eParams <- readTVarIO tlsParamsVar
     case eParams of
       Left err -> pure (Left err)
       Right tlsParams -> do
