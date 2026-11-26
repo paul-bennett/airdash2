@@ -1,0 +1,47 @@
+# Upstream IdP #2 (RadSec TLS / RFC 6614): handles auth, accounting, CoA, and Status-Server over TLS.
+listeners:
+  - name: idp-radsec
+    host: 127.0.0.1
+    port: 12083
+    transport: radsec
+    role: radsec
+    tls:
+      cert_file: demo/certs/server.crt
+      key_file: demo/certs/server.key
+      require_client_cert: false
+
+clients:
+  - id: edge-proxy
+    name: Airdash Edge Multiplexer
+    address: 127.0.0.1
+    secret: radsec
+
+backends:
+  - id: corp-users
+    type: file
+    path: demo/users.yaml
+
+routes:
+  - name: idp-auth
+    match:
+      packet_codes: [access-request]
+    action:
+      type: authenticate
+      backend: corp-users
+      mode: lookup
+      reply_attrs:
+        - op: add
+          attr: Filter-Id
+          value: "idp-radsec"
+
+  - name: idp-acct-and-coa
+    match:
+      packet_codes: [accounting-request, coa-request, disconnect-request]
+    action:
+      type: accept
+
+telemetry:
+  service_name: airdash2-idp-radsec
+  otlp_endpoint: http://127.0.0.1:4318
+  sampling_ratio: 1.0
+  flush_interval_ms: 1000

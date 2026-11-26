@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# Spin up the complete local Airdash2 demo stack:
+#   - Self-signed RadSec TLS cert (auto-generated into demo/certs/ if missing)
+#   - Grafana LGTM observability stack (Prometheus + Loki + Tempo + Grafana on :3000, OTLP on :4318)
+#   - 2 local upstream Airdash2 IdPs (UDP on :11812/:11813/:13799, RadSec TLS on :12083)
+#   - 1 front-end Airdash2 multiplexer (UDP :1812/:1813/:3799, TCP :2082, RadSec TLS :2083)
+#
+# Usage:
+#   ./demo/start-demo.sh              # Start full stack including Grafana LGTM
+#   ./demo/start-demo.sh --no-lgtm    # Start only the 3 Airdash2 instances (no Docker required)
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+cd "$REPO_ROOT"
+
+USE_LGTM=1
+for arg in "$@"; do
+  case "$arg" in
+    --no-lgtm) USE_LGTM=0 ;;
+    -h|--help)
+      echo "Usage: $0 [--no-lgtm]"
+      echo "  --no-lgtm   Skip launching the grafana/otel-lgtm Docker container"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $arg" >&2
+      exit 1
+      ;;
+  esac
+done
+
+LGTM_CONTAINER="airdash2-demo-lgtm"
+PIDS=()
+STARTED_LGTM=0
+
+cleanup() {
+  echo ""
+  echo "Shutting down Airdash2 demo stack..."
+  if [ ${#PIDS[@]} -gt 0 ]; then
+    kill "${PIDS[@]}" 2>/dev/null || true
+    wait "${PIDS[@]}" 2>/dev/null || true
+  fi
+  if [ "$STARTED_LGTM" -eq 1 ]; then
+    docker stop "$LGTM_CONTAINER" >/dev/null 2>&1 || true
+  fi
+  echo "Done."
+}
+trap cleanup INT TERM EXIT
+
+# 1. Verify prerequisites
+if ! command -v cabal >/dev/null 2>&1; then
+  echo "Error: 'cabal' not found on PATH." >&2
+  echo "Install GHC + Cabal via GHCup:" >&2
+  echo "  curl --proto '=https' --tlsv1.2 -sSf https://get-ghcup.haskell.org | sh" >&2
+  exit 1
+fi
+
+if ! command -v openssl >/dev/null 2>&1; then
+  echo "Error: 'openssl' not found on PATH." >&2
+  exit 1
+fi
+
+if [ "$USE_LGTM" -eq 1 ]; then
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "Error: 'docker' not found. Install OrbStack (https://orbstack.dev) or Docker Desktop," >&2
+    echo "or re-run with '--no-lgtm' to start Airdash2 without Grafana." >&2
+    exit 1
+  fi
+  if ! docker info >/dev/null 2>&1; then
+    echo "Error: Docker daemon is not running. Start OrbStack or Docker Desktop first," >&2
+    echo "or re-run with '--no-lgtm'." >&2
+    exit 1
+  fi
+fi
+
+# 2. Generate self-signed RadSec TLS certificate if missing
+if [ ! -f demo/certs/server.crt ] || [ ! -f demo/certs/server.key ]; then
+  echo "==> Generating self-signed RadSec TLS certificate in demo/certs/..."
+  mkdir -p demo/certs
+  openssl req -x509 -newkey rsa:2048 -nodes \
+    -keyout demo/certs/server.key \
+    -out demo/certs/server.crt \
+    -days 30 -subj "/CN=127.0.0.1" 2>/dev/null
+fi
+
+# 3. Build Airdash2 server & client binaries
+echo "==> Building airdash2 and airdash2-client (incremental if already built)..."
+cabal build exe:airdash2 exe:airdash2-client
+
+SERVER_BIN="$(cabal list-bin exe:airdash2)"
+
+echo "==> Validating demo configurations..."
+for cfg in demo/upstream-udp.yaml demo/upstream-radsec.yaml demo/edge.yaml; do
+  "$SERVER_BIN" --check-config "$cfg"
+done
+
+# 4. Start Grafana LGTM observability stack
+if [ "$USE_LGTM" -eq 1 ]; then
+  docker rm -f "$LGTM_CONTAINER" >/dev/null 2>&1 || true
+  echo "==> Starting grafana/otel-lgtm (Grafana :3000, OTLP/HTTP :4318)..."
+  docker run -d --rm --name "$LGTM_CONTAINER" \
+    -p 3000:3000 \
+    -p 4318:4318 \
+    -e PROMETHEUS_EXTRA_ARGS="--enable-feature=otlp-deltatocumulative" \
+    -e GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/otel-lgtm/grafana/conf/provisioning/dashboards/custom/airdash2-demo.json \
+    -v "$REPO_ROOT/demo/grafana/dashboards-provisioning.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/custom.yaml:ro" \
+    -v "$REPO_ROOT/demo/grafana/airdash2-demo-dashboard.json:/otel-lgtm/grafana/conf/provisioning/dashboards/custom/airdash2-demo.json:ro" \
+    grafana/otel-lgtm >/dev/null
+  STARTED_LGTM=1
+
+  printf "==> Waiting for Grafana to be ready"
+  READY=0
+  for _ in $(seq 1 45); do
+    if curl -sf http://127.0.0.1:3000/api/health >/dev/null 2>&1; then
+      READY=1
+      break
+    fi
+    printf "."
+    sleep 1
+  done
+  echo ""
+  if [ "$READY" -ne 1 ]; then
+    echo "Warning: Grafana did not answer /api/health within 45s; continuing anyway (check 'docker logs $LGTM_CONTAINER')." >&2
+  fi
+fi
+
+# 5. Launch upstream IdPs and front-end edge multiplexer
+echo "==> Starting upstream IdP #1 (UDP :11812 / :11813 / :13799)..."
+"$SERVER_BIN" -c demo/upstream-udp.yaml &
+PID_UDP=$!
+PIDS+=("$PID_UDP")
+
+echo "==> Starting upstream IdP #2 (RadSec TLS :12083)..."
+"$SERVER_BIN" -c demo/upstream-radsec.yaml &
+PID_RADSEC=$!
+PIDS+=("$PID_RADSEC")
+
+sleep 1
+
+echo "==> Starting front-end Airdash2 edge multiplexer..."
+"$SERVER_BIN" -c demo/edge.yaml &
+PID_EDGE=$!
+PIDS+=("$PID_EDGE")
+
+sleep 1
+
+echo ""
+echo "=================================================================="
+echo " Airdash2 Demo Environment is UP"
+echo "=================================================================="
+echo " Edge listeners : UDP 1812 (auth), 1813 (acct), 3799 (CoA)"
+echo "                  TCP 2082 (RFC 6613), RadSec TLS 2083 (RFC 6614)"
+echo " Process PIDs   : edge=$PID_EDGE  idp-udp=$PID_UDP  idp-radsec=$PID_RADSEC"
+if [ "$USE_LGTM" -eq 1 ]; then
+  echo " Grafana UI     : http://localhost:3000  (Airdash2 Demo Overview)"
+  echo " OTLP endpoint  : http://127.0.0.1:4318"
+fi
+echo ""
+echo " In another terminal, send test requests with:"
+echo "   ./demo/send-traffic.sh"
+echo ""
+echo " Try live ops while running:"
+echo "   kill -HUP  $PID_EDGE     # Zero-downtime config + TLS reload"
+echo "   kill -USR1 $PID_EDGE     # Zero-downtime TLS cert-only reload"
+echo "   kill $PID_RADSEC         # Simulate RadSec upstream outage"
+echo ""
+echo " Press Ctrl-C here to stop all servers and Grafana."
+echo "=================================================================="
+
+wait

@@ -1,0 +1,21 @@
+# Local user store used by the Airdash2 demo (local auth + upstream IdPs).
+users:
+  "alice@local.demo":
+    password: "secret"
+    enabled: true
+    groups: ["staff"]
+    reply_attrs:
+      Reply-Message: "Authenticated locally by airdash2-edge"
+      Session-Timeout: "3600"
+
+  "alice@corp.demo":
+    password: "secret"
+    enabled: true
+    groups: ["corp"]
+    reply_attrs:
+      Reply-Message: "Authenticated by upstream IdP"
+      Session-Timeout: "7200"
+
+  "disabled@local.demo":
+    password: "secret"
+    enabled: false

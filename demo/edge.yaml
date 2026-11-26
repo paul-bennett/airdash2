@@ -1,0 +1,159 @@
+# Front-end Airdash2 Multiplexing RADIUS Server Demo Configuration
+# Demonstrates UDP, TCP (RFC 6613), RadSec TLS (RFC 6614), local file auth,
+# RFC 7542 NAI decoration stripping, concurrent UDP+RadSec fan-out, accounting
+# shadow-multiplexing, CoA all_ack fan-out, RFC 5997 Status-Server probing,
+# Blast-RADIUS hardening, rate limiting, and OpenTelemetry OTLP export.
+
+listeners:
+  - name: auth-udp
+    host: 127.0.0.1
+    port: 1812
+    transport: udp
+    role: auth
+  - name: acct-udp
+    host: 127.0.0.1
+    port: 1813
+    transport: udp
+    role: acct
+  - name: coa-udp
+    host: 127.0.0.1
+    port: 3799
+    transport: udp
+    role: coa
+  - name: auth-tcp
+    host: 127.0.0.1
+    port: 2082
+    transport: tcp
+    role: auth
+  - name: radsec-tls
+    host: 127.0.0.1
+    port: 2083
+    transport: radsec
+    role: radsec
+    tls:
+      cert_file: demo/certs/server.crt
+      key_file: demo/certs/server.key
+      require_client_cert: false
+
+clients:
+  - id: local-nas
+    name: Local Demo Client
+    address: 127.0.0.1
+    secret: testing123
+
+upstreams:
+  - id: idp-udp-auth
+    host: 127.0.0.1
+    port: 11812
+    transport: udp
+    secret: upstream-udp-secret
+    timeout_ms: 2000
+    retries: 1
+    status_server_probe:
+      enabled: true
+      interval_ms: 3000
+      timeout_ms: 1000
+      unhealthy_threshold: 2
+      revival_count: 2
+
+  - id: idp-udp-acct
+    host: 127.0.0.1
+    port: 11813
+    transport: udp
+    secret: upstream-udp-secret
+
+  - id: idp-udp-coa
+    host: 127.0.0.1
+    port: 13799
+    transport: udp
+    secret: upstream-udp-secret
+
+  - id: idp-radsec
+    host: 127.0.0.1
+    port: 12083
+    transport: radsec
+    # secret omitted -> defaults to "radsec" per RFC 6614 §3.4.3
+    timeout_ms: 2000
+    retries: 1
+    tls:
+      ca_file: demo/certs/server.crt
+      server_name: "127.0.0.1"
+    status_server_probe:
+      enabled: true
+      interval_ms: 3000
+      timeout_ms: 1000
+      unhealthy_threshold: 2
+      revival_count: 2
+
+backends:
+  - id: local-users
+    type: file
+    path: demo/users.yaml
+
+routes:
+  # 1. Local end-server authentication (@local.demo)
+  - name: local-auth
+    match:
+      packet_codes: [access-request]
+      realm_exact: local.demo
+    action:
+      type: authenticate
+      backend: local-users
+      mode: lookup
+
+  # 2. Decorated NAI (corp.demo!alice@edge.demo) and @corp.demo -> mixed UDP + RadSec fan-out
+  - name: corp-fanout
+    match:
+      packet_codes: [access-request]
+      realm_suffix: demo
+    transforms:
+      - op: add
+        attr: Operator-Name
+        value: "1airdash2.demo"
+    action:
+      type: mux
+      targets: [idp-udp-auth, idp-radsec]
+      response_policy: first_accept
+      attr_merge: prefer_order
+      post_decision:
+        mode: drain_in_background
+        max_concurrent: 64
+      strip_decoration: true
+      state_pinning: true
+      proxy_state: true
+
+  # 3. Accounting shadow-multiplex (reply on primary UDP, drain RadSec leg in background)
+  - name: acct-shadow
+    match:
+      packet_codes: [accounting-request]
+    action:
+      type: mux
+      targets: [idp-udp-acct, idp-radsec]
+      response_policy:
+        type: primary_only
+        primary: idp-udp-acct
+      post_decision:
+        mode: drain_in_background
+        max_concurrent: 64
+
+  # 4. CoA / Disconnect fan-out requiring every target to ACK
+  - name: coa-fanout
+    match:
+      packet_codes: [coa-request, disconnect-request]
+    action:
+      type: mux
+      targets: [idp-udp-coa, idp-radsec]
+      response_policy: all_ack
+      post_decision: cancel_remaining
+
+security:
+  limit_proxy_state: true
+  max_client_pps: 200
+  client_burst: 50
+
+telemetry:
+  service_name: airdash2-edge
+  otlp_endpoint: http://127.0.0.1:4318
+  sampling_ratio: 1.0
+  flush_interval_ms: 1000
+  enable_console: false

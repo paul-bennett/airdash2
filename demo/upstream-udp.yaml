@@ -1,0 +1,53 @@
+# Upstream IdP #1 (UDP): acts as a downstream RADIUS server for auth, accounting, and CoA.
+listeners:
+  - name: idp-udp-auth
+    host: 127.0.0.1
+    port: 11812
+    transport: udp
+    role: auth
+  - name: idp-udp-acct
+    host: 127.0.0.1
+    port: 11813
+    transport: udp
+    role: acct
+  - name: idp-udp-coa
+    host: 127.0.0.1
+    port: 13799
+    transport: udp
+    role: coa
+
+clients:
+  - id: edge-proxy
+    name: Airdash Edge Multiplexer
+    address: 127.0.0.1
+    secret: upstream-udp-secret
+
+backends:
+  - id: corp-users
+    type: file
+    path: demo/users.yaml
+
+routes:
+  - name: idp-auth
+    match:
+      packet_codes: [access-request]
+    action:
+      type: authenticate
+      backend: corp-users
+      mode: lookup
+      reply_attrs:
+        - op: add
+          attr: Filter-Id
+          value: "idp-udp"
+
+  - name: idp-acct-and-coa
+    match:
+      packet_codes: [accounting-request, coa-request, disconnect-request]
+    action:
+      type: accept
+
+telemetry:
+  service_name: airdash2-idp-udp
+  otlp_endpoint: http://127.0.0.1:4318
+  sampling_ratio: 1.0
+  flush_interval_ms: 1000

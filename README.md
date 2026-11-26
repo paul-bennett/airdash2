@@ -49,6 +49,7 @@ cabal run airdash2-client -- -H 127.0.0.1 -P 1812 -s testing123 -m -a 'User-Name
 
 ## Documentation
 
+- [Local Full-Feature Demo](demo/README.md) — One-command macOS/local demo with UDP/TCP/RadSec fan-out, local auth, client walkthrough, and pre-built Grafana metrics/logs/traces dashboard.
 - [User Guide](docs/user-guide.md) — CLI usage, YAML configuration reference (including `backends:` and `type: authenticate`), library usage, benchmarking, and troubleshooting.
 - [Developer's Guide](docs/developers-guide.md) — Eight approaches to writing RADIUS policies (YAML, Pipeline combinators, TH bindings, multi-step `RadiusM`, built-in `AuthBackend` end-server auth, custom SQL/LDAP drivers, open `PolicyExt ext` GADTs, custom streaming reducers, and pure/Hedgehog testing).
 - [Design Notes](docs/design-notes.md) — Detailed architecture, wire/crypto invariants, concurrency & auto-scaling pool model, and OpenTelemetry design.
