@@ -32,6 +32,7 @@ for arg in "$@"; do
 done
 
 LGTM_CONTAINER="airdash2-demo-lgtm"
+CONTAINER_CMD="${CONTAINER_CMD:-}"
 PIDS=()
 STARTED_LGTM=0
 
@@ -42,8 +43,8 @@ cleanup() {
     kill "${PIDS[@]}" 2>/dev/null || true
     wait "${PIDS[@]}" 2>/dev/null || true
   fi
-  if [ "$STARTED_LGTM" -eq 1 ]; then
-    docker stop "$LGTM_CONTAINER" >/dev/null 2>&1 || true
+  if [ "$STARTED_LGTM" -eq 1 ] && [ -n "$CONTAINER_CMD" ]; then
+    "$CONTAINER_CMD" stop "$LGTM_CONTAINER" >/dev/null 2>&1 || true
   fi
   echo "Done."
 }
@@ -63,14 +64,28 @@ if ! command -v openssl >/dev/null 2>&1; then
 fi
 
 if [ "$USE_LGTM" -eq 1 ]; then
-  if ! command -v docker >/dev/null 2>&1; then
-    echo "Error: 'docker' not found. Install OrbStack (https://orbstack.dev) or Docker Desktop," >&2
-    echo "or re-run with '--no-lgtm' to start Airdash2 without Grafana." >&2
+  if [ -z "$CONTAINER_CMD" ]; then
+    if command -v docker >/dev/null 2>&1; then
+      CONTAINER_CMD="docker"
+    elif command -v podman >/dev/null 2>&1; then
+      CONTAINER_CMD="podman"
+    fi
+  fi
+
+  if [ -z "$CONTAINER_CMD" ] || ! command -v "$CONTAINER_CMD" >/dev/null 2>&1; then
+    echo "Error: neither 'docker' nor 'podman' was found on PATH." >&2
+    echo "  macOS : install OrbStack (https://orbstack.dev) or Docker Desktop" >&2
+    echo "  Linux : install Docker Engine or Podman" >&2
+    echo "Or re-run with '--no-lgtm' to start Airdash2 without Grafana." >&2
     exit 1
   fi
-  if ! docker info >/dev/null 2>&1; then
-    echo "Error: Docker daemon is not running. Start OrbStack or Docker Desktop first," >&2
-    echo "or re-run with '--no-lgtm'." >&2
+
+  if ! "$CONTAINER_CMD" info >/dev/null 2>&1; then
+    echo "Error: cannot talk to '$CONTAINER_CMD'." >&2
+    echo "  macOS : start OrbStack or Docker Desktop" >&2
+    echo "  Linux : start the Docker service and ensure your user is in the 'docker' group" >&2
+    echo "          (sudo usermod -aG docker \$USER, then log out and back in), or use Podman" >&2
+    echo "Or re-run with '--no-lgtm'." >&2
     exit 1
   fi
 fi
@@ -98,31 +113,41 @@ done
 
 # 4. Start Grafana LGTM observability stack
 if [ "$USE_LGTM" -eq 1 ]; then
-  docker rm -f "$LGTM_CONTAINER" >/dev/null 2>&1 || true
-  echo "==> Starting grafana/otel-lgtm (Grafana :3000, OTLP/HTTP :4318)..."
-  docker run -d --rm --name "$LGTM_CONTAINER" \
+  MOUNT_OPTS="ro"
+  if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce 2>/dev/null || true)" = "Enforcing" ]; then
+    MOUNT_OPTS="ro,z"
+  fi
+
+  "$CONTAINER_CMD" rm -f "$LGTM_CONTAINER" >/dev/null 2>&1 || true
+  echo "==> Starting grafana/otel-lgtm via $CONTAINER_CMD (Grafana :3000, OTLP/HTTP :4318)..."
+  "$CONTAINER_CMD" run -d --rm --name "$LGTM_CONTAINER" \
     -p 3000:3000 \
     -p 4318:4318 \
     -e PROMETHEUS_EXTRA_ARGS="--enable-feature=otlp-deltatocumulative" \
     -e GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/otel-lgtm/grafana/conf/provisioning/dashboards/custom/airdash2-demo.json \
-    -v "$REPO_ROOT/demo/grafana/dashboards-provisioning.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/custom.yaml:ro" \
-    -v "$REPO_ROOT/demo/grafana/airdash2-demo-dashboard.json:/otel-lgtm/grafana/conf/provisioning/dashboards/custom/airdash2-demo.json:ro" \
-    grafana/otel-lgtm >/dev/null
+    -v "$REPO_ROOT/demo/grafana/dashboards-provisioning.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/custom.yaml:$MOUNT_OPTS" \
+    -v "$REPO_ROOT/demo/grafana/airdash2-demo-dashboard.json:/otel-lgtm/grafana/conf/provisioning/dashboards/custom/airdash2-demo.json:$MOUNT_OPTS" \
+    docker.io/grafana/otel-lgtm >/dev/null
   STARTED_LGTM=1
 
-  printf "==> Waiting for Grafana to be ready"
-  READY=0
-  for _ in $(seq 1 45); do
-    if curl -sf http://127.0.0.1:3000/api/health >/dev/null 2>&1; then
-      READY=1
-      break
+  if command -v curl >/dev/null 2>&1; then
+    printf "==> Waiting for Grafana to be ready"
+    READY=0
+    for _ in $(seq 1 45); do
+      if curl -sf http://127.0.0.1:3000/api/health >/dev/null 2>&1; then
+        READY=1
+        break
+      fi
+      printf "."
+      sleep 1
+    done
+    echo ""
+    if [ "$READY" -ne 1 ]; then
+      echo "Warning: Grafana did not answer /api/health within 45s; continuing anyway (check '$CONTAINER_CMD logs $LGTM_CONTAINER')." >&2
     fi
-    printf "."
-    sleep 1
-  done
-  echo ""
-  if [ "$READY" -ne 1 ]; then
-    echo "Warning: Grafana did not answer /api/health within 45s; continuing anyway (check 'docker logs $LGTM_CONTAINER')." >&2
+  else
+    echo "==> 'curl' not found; waiting 5s for Grafana to initialize..."
+    sleep 5
   fi
 fi
 

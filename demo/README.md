@@ -1,6 +1,6 @@
-# Airdash2 Local Full-Feature Demo (macOS Quickstart)
+# Airdash2 Local Full-Feature Demo (macOS & Linux Quickstart)
 
-This directory contains a self-contained local demo that exercises **all** major Airdash2 features on a stock Mac—with minimal moving parts and a pre-built Grafana dashboard for packet rates, latency, upstream health, trace-correlated logs, and distributed traces.
+This directory contains a self-contained local demo that exercises **all** major Airdash2 features on macOS or Linux—with minimal moving parts and a pre-built Grafana dashboard for packet rates, latency, upstream health, trace-correlated logs, and distributed traces.
 
 ## What’s Included
 
@@ -10,13 +10,14 @@ This directory contains a self-contained local demo that exercises **all** major
   - `upstream-radsec.yaml` (`airdash2-idp-radsec`): Local RadSec TLS upstream IdP (`12083`).
 - **`users.yaml`**: Local user database for PAP/CHAP end-server authentication (`alice@local.demo`, `alice@corp.demo`, `disabled@local.demo`).
 - **`grafana/`**: Pre-provisioned Grafana dashboard (**Airdash2 Demo Overview**) mounted into the all-in-one [`grafana/otel-lgtm`](https://github.com/grafana/docker-otel-lgtm) container (OpenTelemetry Collector + Prometheus + Loki + Tempo + Grafana).
-- **`start-demo.sh`**: One-command launcher that generates a self-signed TLS cert (`demo/certs/`), builds & validates Airdash2, starts Grafana LGTM, and launches all 3 Airdash2 instances.
+- **`start-demo.sh`**: One-command launcher that generates a self-signed TLS cert (`demo/certs/`), builds & validates Airdash2, starts Grafana LGTM (auto-detecting `docker` or `podman`, and handling SELinux bind mounts automatically), and launches all 3 Airdash2 instances.
 - **`send-traffic.sh`**: Walks through every feature with `airdash2-client` and generates sustained mixed traffic so Grafana graphs light up immediately.
 
 ---
 
-## 1. One-Time Prerequisites (Stock macOS)
+## 1. One-Time Prerequisites
 
+### macOS
 Stock macOS already includes `zsh`, `curl`, and `openssl`. Install only:
 
 1. **Xcode Command Line Tools** (`git`, `clang`, `make`):
@@ -28,9 +29,30 @@ Stock macOS already includes `zsh`, `curl`, and `openssl`. Install only:
    curl --proto '=https' --tlsv1.2 -sSf https://get-ghcup.haskell.org | sh
    source ~/.ghcup/env
    ```
-3. **A lightweight container runtime** to run `grafana/otel-lgtm`:
+3. **A lightweight container runtime** for `grafana/otel-lgtm`:
    - Install **[OrbStack](https://orbstack.dev/)** (recommended on macOS—fast and lightweight) or **Docker Desktop**, and make sure it is running.
-   - *(Want to skip Docker? Pass `--no-lgtm` to `./demo/start-demo.sh`, and optionally set `enable_console: true` in `demo/edge.yaml` to print OTLP JSON straight to your terminal.)*
+
+### Linux (Ubuntu / Debian / Fedora / RHEL)
+1. **System build tools & libraries** (required by GHC/Cabal and cert generation):
+   - Ubuntu / Debian:
+     ```bash
+     sudo apt-get update && sudo apt-get install -y \
+       build-essential curl git libffi-dev libgmp-dev libnuma-dev zlib1g-dev openssl
+     ```
+   - Fedora / RHEL:
+     ```bash
+     sudo dnf install -y gcc gcc-c++ gmp-devel libffi-devel numactl-devel zlib-devel curl git openssl
+     ```
+2. **Haskell toolchain (GHC + Cabal)** via [GHCup](https://www.haskell.org/ghcup/):
+   ```bash
+   curl --proto '=https' --tlsv1.2 -sSf https://get-ghcup.haskell.org | sh
+   source ~/.ghcup/env
+   ```
+3. **Docker Engine or Podman** (non-root access, so `cabal` runs as your regular user):
+   - **Docker**: install Docker Engine, enable the service, and add your user to the `docker` group (`sudo usermod -aG docker "$USER"`, then log out and back in).
+   - **Podman** (rootless out of the box): install `podman`; `start-demo.sh` automatically uses `podman` if `docker` is absent (or force it with `CONTAINER_CMD=podman ./demo/start-demo.sh`). SELinux enforcing hosts automatically get `:ro,z` bind mounts.
+
+*(Want to skip containers completely on either OS? Pass `--no-lgtm` to `./demo/start-demo.sh`, and optionally set `enable_console: true` in `demo/edge.yaml` to print OTLP JSON straight to your terminal.)*
 
 ---
 
