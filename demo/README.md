@@ -121,7 +121,7 @@ While `./demo/start-demo.sh` and `./demo/send-traffic.sh --loop` are running, tr
   ```bash
   kill <idp-radsec-pid>
   ```
-  Watch `airdash_upstream_health` for `idp-radsec` step down from `1` → `0.5` → `0` on the dashboard while auth traffic continues succeeding via `idp-udp-auth`. Restart `idp-radsec` (`$(cabal list-bin exe:airdash2) -c demo/upstream-radsec.yaml &`) and watch it revive back to `1`.
+  Watch `airdash_upstream_health` for `idp-radsec` step down from `1` → `0.5` → `0` on the dashboard while auth traffic continues succeeding via `idp-udp-auth`. Restart `idp-radsec` (`cabal run exe:airdash2 -- -c demo/upstream-radsec.yaml &`) and watch it revive back to `1`.
 - **Zero-downtime config hot-reload:**
   Edit `demo/edge.yaml` (for example, add a reply attribute or tweak `max_client_pps`) and send:
   ```bash

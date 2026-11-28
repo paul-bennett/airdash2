@@ -38,6 +38,8 @@ if [ -z "$CLIENT_BIN" ] || [ ! -x "$CLIENT_BIN" ]; then
   cabal build exe:airdash2-client
   CLIENT_BIN="$(cabal list-bin exe:airdash2-client)"
 fi
+# Cabal's Paths_proto_dict reads proto_dict_datadir when running binaries directly from dist-newstyle
+export proto_dict_datadir="$REPO_ROOT/packages/proto-dict"
 
 echo "=== [1/9] Local end-server PAP auth (alice@local.demo -> Access-Accept) ==="
 "$CLIENT_BIN" -H 127.0.0.1 -P 1812 -s testing123 -m \

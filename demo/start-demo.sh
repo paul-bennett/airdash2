@@ -105,6 +105,8 @@ echo "==> Building airdash2 and airdash2-client (incremental if already built)..
 cabal build exe:airdash2 exe:airdash2-client
 
 SERVER_BIN="$(cabal list-bin exe:airdash2)"
+# Cabal's Paths_proto_dict reads proto_dict_datadir when running binaries directly from dist-newstyle
+export proto_dict_datadir="$REPO_ROOT/packages/proto-dict"
 
 echo "==> Validating demo configurations..."
 for cfg in demo/upstream-udp.yaml demo/upstream-radsec.yaml demo/edge.yaml; do
