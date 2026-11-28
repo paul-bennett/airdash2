@@ -532,8 +532,12 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
         case eRekeyed of
           Left err -> ioError (userError ("Re-key request failed: " <> show err))
           Right rekeyed -> do
-            let finalReq =
-                  if secRequireMessageAuthenticator secCfg && pktCode rekeyed == AccessRequest && not (hasMessageAuthenticator dict rekeyed)
+            let needOutMa =
+                  pktCode rekeyed == AccessRequest
+                    && not (hasMessageAuthenticator dict rekeyed)
+                    && (secRequireMessageAuthenticator secCfg || addProxyState)
+                finalReq =
+                  if needOutMa
                     then finalizeRequest dict upSec True rekeyed
                     else rekeyed
             atomically (writeTVar sentAuthVar (pktAuthenticator finalReq))
