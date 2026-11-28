@@ -1,7 +1,13 @@
 cabal-version:      3.0
 name:               airdash2
 version:            0.1.0.0
-synopsis:           High-performance, fully instrumented multiplexing RADIUS server (UDP, TCP, RadSec)
+synopsis:           High-performance instrumented multiplexing RADIUS server (UDP, TCP, RadSec)
+description:
+    High-performance, OpenTelemetry-instrumented multiplexing RADIUS server,
+    library, and CLI client supporting UDP, RADIUS-over-TCP (RFC 6613), and
+    RadSec TLS/TCP (RFC 6614), with a pure extensible policy engine, pluggable
+    local authentication backends, RFC 5080 deduplication and retransmission,
+    RFC 5997 Status-Server health probing, and zero-downtime hot reload.
 license:            Apache-2.0
 author:             Paul Bennett
 maintainer:         paul-bennett
@@ -67,7 +73,7 @@ executable airdash2
     import:             shared-options
     hs-source-dirs:     app
     main-is:            Main.hs
-    ghc-options:        -O2 -threaded -rtsopts "-with-rtsopts=-N -qb0"
+    ghc-options:        -threaded -rtsopts "-with-rtsopts=-N -qb0"
     build-depends:
         base >= 4.17 && < 5,
         airdash2,
@@ -81,7 +87,7 @@ executable airdash2-client
     import:             shared-options
     hs-source-dirs:     client
     main-is:            Main.hs
-    ghc-options:        -O2 -threaded -rtsopts
+    ghc-options:        -threaded -rtsopts
     build-depends:
         base >= 4.17 && < 5,
         airdash2,
@@ -95,7 +101,7 @@ executable airdash2-bench
     import:             shared-options
     hs-source-dirs:     bench
     main-is:            Main.hs
-    ghc-options:        -O2 -threaded -rtsopts "-with-rtsopts=-N -qb0"
+    ghc-options:        -threaded -rtsopts "-with-rtsopts=-N -qb0"
     build-depends:
         base >= 4.17 && < 5,
         airdash2,
@@ -106,7 +112,6 @@ executable airdash2-bench
         optparse-applicative >= 0.17 && < 0.20,
         proto-dict >= 0.1 && < 0.2,
         radius-prime >= 0.1 && < 0.2,
-        stm >= 2.5 && < 2.6,
         text >= 2.0 && < 2.2
 
 test-suite airdash2-test
@@ -125,7 +130,6 @@ test-suite airdash2-test
         crypton-x509 >= 1.7 && < 1.12,
         filepath >= 1.4 && < 1.6,
         hedgehog >= 1.2 && < 1.8,
-        http-types >= 0.12 && < 0.13,
         network >= 3.1 && < 3.3,
         process >= 1.6 && < 1.7,
         proto-dict >= 0.1 && < 0.2,

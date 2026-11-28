@@ -1,7 +1,13 @@
 cabal-version:      3.0
 name:               radius-prime
 version:            0.1.0.0
-synopsis:           Pure, dictionary-driven RADIUS wire codec, RFC 6929, RFC 7542 NAI, crypto, and TH codegen library
+synopsis:           Pure dictionary-driven RADIUS wire codec, crypto, NAI, and TH library
+description:
+    Pure, dictionary-driven RADIUS wire codec supporting RFCs 2865, 2866, 2868,
+    2869, 3579, 5176, 5997, 6929 (Short/Long Extended fragmentation, EVS, and
+    recursive TLV), 7542 NAI normalization, and 8044, along with cryptographic
+    authenticators, local PAP/CHAP/SHA-256 verification, and Template Haskell
+    typed binding generation.
 license:            Apache-2.0
 author:             Paul Bennett
 maintainer:         paul-bennett
@@ -29,13 +35,13 @@ library
         Network.Radius'.TH
     build-depends:
         base >= 4.17 && < 5,
-        bytestring >= 0.11,
-        containers >= 0.6,
-        crypton >= 2.0,
-        proto-dict,
-        ram >= 0.21,
-        template-haskell >= 2.19,
-        text >= 2.0
+        bytestring >= 0.11 && < 0.13,
+        containers >= 0.6 && < 0.9,
+        crypton >= 2.0 && < 2.4,
+        proto-dict >= 0.1 && < 0.2,
+        ram >= 0.21 && < 0.23,
+        template-haskell >= 2.19 && < 2.25,
+        text >= 2.0 && < 2.2
 
 test-suite radius-prime-test
     import:             shared-options
@@ -48,12 +54,11 @@ test-suite radius-prime-test
     ghc-options:        -threaded -rtsopts -with-rtsopts=-N
     build-depends:
         base >= 4.17 && < 5,
-        bytestring >= 0.11,
-        containers >= 0.6,
-        hedgehog >= 1.2,
-        proto-dict,
+        bytestring >= 0.11 && < 0.13,
+        hedgehog >= 1.2 && < 1.8,
+        proto-dict >= 0.1 && < 0.2,
         radius-prime,
-        tasty >= 1.4,
-        tasty-hedgehog >= 1.4,
-        tasty-hunit >= 0.10,
-        text >= 2.0
+        tasty >= 1.4 && < 1.6,
+        tasty-hedgehog >= 1.4 && < 1.5,
+        tasty-hunit >= 0.10 && < 0.11,
+        text >= 2.0 && < 2.2
