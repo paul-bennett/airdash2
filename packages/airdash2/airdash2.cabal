@@ -2,7 +2,7 @@ cabal-version:      3.0
 name:               airdash2
 version:            0.1.0.0
 synopsis:           High-performance, fully instrumented multiplexing RADIUS server (UDP, TCP, RadSec)
-license:            BSD-3-Clause
+license:            Apache-2.0
 author:             Paul Bennett
 maintainer:         paul-bennett
 category:           Network

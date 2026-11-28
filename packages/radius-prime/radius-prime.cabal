@@ -2,7 +2,7 @@ cabal-version:      3.0
 name:               radius-prime
 version:            0.1.0.0
 synopsis:           Pure, dictionary-driven RADIUS wire codec, RFC 6929, RFC 7542 NAI, crypto, and TH codegen library
-license:            BSD-3-Clause
+license:            Apache-2.0
 author:             Paul Bennett
 maintainer:         paul-bennett
 category:           Network
