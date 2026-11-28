@@ -60,6 +60,7 @@ import Network.Radius'.Wire (decodePacket, encodePacket)
 import Network.Socket (Socket)
 import Network.Socket qualified as Sock
 import Network.TLS qualified as TLS
+import Text.Printf (printf)
 import Airdash.Auth.Backend
 import Airdash.Config
 import Airdash.Mux
@@ -68,7 +69,7 @@ import Airdash.Mux.Dedup
 import Airdash.Policy (Policy, PolicyExt)
 import Airdash.StatusServer
 import Airdash.Telemetry
-import Airdash.Telemetry.Types (SpanContext, SpanKind (..))
+import Airdash.Telemetry.Types (SpanContext, SpanKind (..), TelemetryConfig (..))
 import Airdash.Transport
 import Airdash.Transport.RadSec (buildServerTlsParams, startRadSecListenerDynamic)
 import Airdash.Transport.Stream (StreamListenerLimits (..))
@@ -564,6 +565,9 @@ handleRawPacketBody rcfg dedup muxRt reg tel rateLimiter runner transport role p
                         pure Nothing
                       Just replyPkt -> do
                         recordCounter tel "airdash.status_server.ok" 1 []
+                        tEnd <- getMonotonicTimeNSec
+                        let latMs = if tEnd >= tStart then fromIntegral (tEnd - tStart) / 1_000_000.0 else 0.0
+                        emitAccessLog tel (cfgTelemetry (rcfgRaw rcfg)) dict ctx spanCtx pkt (pktCode replyPkt) latMs Nothing
                         pure (Just (encodePacket replyPkt))
                     else do
                       let secCfg = cfgSecurity (rcfgRaw rcfg)
@@ -623,6 +627,10 @@ handleRawPacketBody rcfg dedup muxRt reg tel rateLimiter runner transport role p
                                       pure Nothing
                                     DedupCachedReply cached -> do
                                       recordCounter tel "airdash.dedup.cache_hit" 1 []
+                                      tEnd <- getMonotonicTimeNSec
+                                      let latMs = if tEnd >= tStart then fromIntegral (tEnd - tStart) / 1_000_000.0 else 0.0
+                                          cachedCode = either (const (UnknownCode 0)) pktCode (decodePacket cached)
+                                      emitAccessLog tel (cfgTelemetry (rcfgRaw rcfg)) dict ctx spanCtx pkt cachedCode latMs (Just "cache_hit")
                                       pure (Just cached)
                                     DedupNew ->
                                       ( do
@@ -639,9 +647,59 @@ handleRawPacketBody rcfg dedup muxRt reg tel rateLimiter runner transport role p
                                               let encoded = encodePacket replyPkt
                                               completeDedup dedup dKey encoded
                                               recordCounter tel "airdash.packets.sent" 1 [("code", T.pack (show (pktCode replyPkt)))]
+                                              emitAccessLog tel (cfgTelemetry (rcfgRaw rcfg)) dict ctx spanCtx pkt (pktCode replyPkt) latMs Nothing
                                               pure (Just encoded)
                                       )
                                         `onException` cancelDedup dedup dKey
+
+emitAccessLog ::
+  TelemetryHandle ->
+  TelemetryConfig ->
+  Dictionary ->
+  RequestContext ->
+  SpanContext ->
+  Packet ->
+  PacketCode ->
+  Double ->
+  Maybe Text ->
+  IO ()
+emitAccessLog tel telCfg dict ctx spanCtx reqPkt respCode latMs mDedup =
+  when (telLogRequests telCfg) $ do
+    let reqCodeTxt = T.pack (show (pktCode reqPkt))
+        respCodeTxt = T.pack (show respCode)
+        clientTxt = unClientId (cdId (rcClient ctx))
+        peerTxt = paHost (rcPeer ctx) <> ":" <> T.pack (show (paPort (rcPeer ctx)))
+        transportTxt = T.pack (show (rcTransport ctx))
+        roleTxt = T.pack (show (rcRole ctx))
+        durTxt = T.pack (printf "%.2f" latMs)
+        mUser =
+          case getAttrByName dict "User-Name" reqPkt of
+            Right (Just (ValText u)) -> Just u
+            _ -> Nothing
+        body =
+          reqCodeTxt
+            <> " -> "
+            <> respCodeTxt
+            <> " (client="
+            <> clientTxt
+            <> maybe "" (\u -> " user=" <> u) mUser
+            <> maybe "" (\d -> " dedup=" <> d) mDedup
+            <> " duration_ms="
+            <> durTxt
+            <> ")"
+        attrs =
+          [ ("radius.request.code", reqCodeTxt)
+          , ("radius.response.code", respCodeTxt)
+          , ("radius.packet.id", T.pack (show (pktId reqPkt)))
+          , ("radius.client", clientTxt)
+          , ("radius.peer", peerTxt)
+          , ("radius.transport", transportTxt)
+          , ("radius.role", roleTxt)
+          , ("radius.duration_ms", durTxt)
+          ]
+            <> maybe [] (\u -> [("radius.user", u)]) mUser
+            <> maybe [] (\d -> [("radius.dedup", d)]) mDedup
+    emitLog tel (Just spanCtx) LogInfo body attrs
 
 -- | RFC 2865 §4 / RFC 2866 / RFC 5176 / RFC 6614 listener-role to packet-code validation.
 -- Silently rejects response codes on server listeners and mismatched request codes per port role.
