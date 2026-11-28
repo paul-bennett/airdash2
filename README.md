@@ -30,6 +30,13 @@ Airdash2 is structured as a multi-package Cabal project (`cabal.project`) consis
 
 ## Building, Testing & Benchmarking
 
+### Requirements
+- **GHC 9.10–9.14** (`base` `4.20`–`4.22`, `GHC2021` + `DerivingStrategies`) — recommended via [GHCup](https://www.haskell.org/ghcup/) (e.g. `ghcup install ghc 9.10 && ghcup set ghc 9.10`).
+  - *Lower bound:* Although the `.cabal` files declare `base >= 4.17 && < 5`, the `airdash2` package relies on `Prelude.foldl'` (added in `base-4.20` / GHC 9.10), so GHC 9.4–9.8 require explicit `Data.Foldable (foldl')` imports.
+  - *Upper bound:* Direct and transitive PVP bounds (`ram`, `aeson`, `cborg`/`serialise` via `tls`, and `hedgehog`/`tasty-hedgehog`) currently cap the build at `base < 4.23` (GHC 9.14) without `--allow-newer`.
+- **Cabal 3.10+** (`cabal-version: 3.0`).
+- **System dependencies:** `openssl` CLI (used by RadSec integration tests and `demo/` cert generation) plus standard GHC/Cabal C libraries (`gmp`, `ffi`, `zlib`).
+
 ```bash
 # Build all packages, server CLI, client CLI, and benchmark
 cabal build all
