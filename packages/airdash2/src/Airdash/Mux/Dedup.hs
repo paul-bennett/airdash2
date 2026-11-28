@@ -1,5 +1,14 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- |
+-- Module      : Airdash.Mux.Dedup
+-- Description : RFC 5080 §2.2.2 sharded request deduplication cache
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Sharded, TTL-bounded STM cache keyed by the RFC 5080 §2.2.2 5-tuple to
+-- detect in-flight duplicate RADIUS requests and replay cached wire replies
+-- without repeating policy execution or upstream forwarding.
 module Airdash.Mux.Dedup
   ( DedupKey (..)
   , DedupLookup (..)
@@ -47,10 +56,14 @@ data DedupEntry
   | DedupCompleted !ByteString !Word64
   deriving stock (Eq, Show)
 
+-- | Result of probing the deduplication cache via 'checkAndRegister'.
 data DedupLookup
   = DedupNew
+  -- ^ First sighting of this request; an in-flight slot has been registered.
   | DedupDuplicateInFlight
+  -- ^ An identical request is currently being processed by another worker.
   | DedupCachedReply !ByteString
+  -- ^ A cached wire reply for a completed identical request is available for immediate replay.
   deriving stock (Eq, Show)
 
 data DedupShard = DedupShard
@@ -61,6 +74,7 @@ data DedupShard = DedupShard
 emptyDedupShard :: DedupShard
 emptyDedupShard = DedupShard Map.empty Set.empty
 
+-- | Opaque sharded STM deduplication cache with randomized SipHash-style shard salting.
 data DedupCache = DedupCache
   { dcShardsVec :: !(Vector (TVar DedupShard))
   , dcTtlNs :: !Word64
@@ -68,6 +82,8 @@ data DedupCache = DedupCache
   , dcHashSalt :: !Int
   }
 
+-- | Create a new sharded 't:DedupCache' with the given shard count, entry TTL (seconds),
+-- and maximum entries per shard.
 newDedupCache :: Int -> Int -> Int -> IO DedupCache
 newDedupCache numShards ttlSec maxPerShard = do
   let n = max 1 numShards
@@ -91,6 +107,7 @@ shardFor cache key =
       idx = ((h `mod` n) + n) `mod` n
    in dcShardsVec cache V.! idx
 
+-- | Atomically look up a 't:DedupKey' and, if unseen or expired, register an in-flight entry.
 checkAndRegister :: DedupCache -> DedupKey -> IO DedupLookup
 checkAndRegister cache key = do
   now <- getMonotonicTimeNSec
@@ -132,6 +149,7 @@ checkAndRegister cache key = do
             Just ((_, k), rest) ->
               evictForInsert now cap DedupShard {dsByKey = Map.delete k (dsByKey sh), dsByExpiry = rest}
 
+-- | Record the final wire response bytes for an in-flight 't:DedupKey' so future retransmits replay immediately.
 completeDedup :: DedupCache -> DedupKey -> ByteString -> IO ()
 completeDedup cache key replyBytes = do
   now <- getMonotonicTimeNSec
@@ -157,6 +175,7 @@ completeDedup cache key replyBytes = do
           , dsByExpiry = Set.insert (expAt, key) (dsByExpiry sh2)
           }
 
+-- | Remove an in-flight entry on error or drop so subsequent retries are not suppressed.
 cancelDedup :: DedupCache -> DedupKey -> IO ()
 cancelDedup cache key =
   atomically $ modifyTVar' (shardFor cache key) $ \sh ->
@@ -168,6 +187,7 @@ cancelDedup cache key =
           , dsByExpiry = Set.delete (entryExpiry old, key) (dsByExpiry sh)
           }
 
+-- | Evict all expired entries across every shard and return the total number of entries removed.
 sweepDedup :: DedupCache -> IO Int
 sweepDedup cache = do
   now <- getMonotonicTimeNSec
@@ -182,6 +202,7 @@ sweepDedup cache = do
         pure (Set.size expiredSet)
       pure (acc + removed)
 
+-- | Return the current total number of entries stored across all shards.
 dedupEntryCount :: DedupCache -> IO Int
 dedupEntryCount cache =
   V.foldM (\acc var -> (+ acc) . Map.size . dsByKey <$> readTVarIO var) 0 (dcShardsVec cache)

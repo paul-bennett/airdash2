@@ -1,5 +1,14 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- |
+-- Module      : Airdash.Mux.ChallengePin
+-- Description : Sharded Access-Challenge State-to-upstream pinning cache
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Sharded, TTL- and capacity-bounded STM cache mapping RADIUS @State@ (Attr 24)
+-- octets returned in an @Access-Challenge@ back to the originating upstream
+-- 't:TargetId' so multi-round EAP / MFA exchanges remain sticky to the same server.
 module Airdash.Mux.ChallengePin
   ( ChallengePinCache
   , newChallengePinCache
@@ -39,6 +48,7 @@ data PinShard = PinShard
 emptyPinShard :: PinShard
 emptyPinShard = PinShard Map.empty Set.empty
 
+-- | Opaque sharded STM cache pinning @State@ tokens to their originating upstream 't:TargetId'.
 data ChallengePinCache = ChallengePinCache
   { cpShardsVec :: !(Vector (TVar PinShard))
   , cpTtlNs :: !Word64
@@ -49,10 +59,13 @@ data ChallengePinCache = ChallengePinCache
 defaultMaxPinEntriesPerShard :: Int
 defaultMaxPinEntriesPerShard = 4096
 
+-- | Create a 't:ChallengePinCache' with the given shard count, TTL (seconds), and
+-- default per-shard capacity (@4096@ entries).
 newChallengePinCache :: Int -> Int -> IO ChallengePinCache
 newChallengePinCache numShards ttlSec =
   newChallengePinCacheBounded numShards ttlSec defaultMaxPinEntriesPerShard
 
+-- | Create a 't:ChallengePinCache' with explicit shard count, TTL (seconds), and per-shard entry cap.
 newChallengePinCacheBounded :: Int -> Int -> Int -> IO ChallengePinCache
 newChallengePinCacheBounded numShards ttlSec maxPerShard = do
   let n = max 1 numShards
@@ -70,6 +83,7 @@ shardFor cache st =
       idx = (h `mod` V.length (cpShardsVec cache) + V.length (cpShardsVec cache)) `mod` V.length (cpShardsVec cache)
    in cpShardsVec cache V.! idx
 
+-- | Look up the pinned 't:TargetId' for a @State@ token, lazily removing it if expired.
 lookupChallengePinCache :: ChallengePinCache -> ByteString -> IO (Maybe TargetId)
 lookupChallengePinCache cache st = do
   now <- getMonotonicTimeNSec
@@ -83,6 +97,7 @@ lookupChallengePinCache cache st = do
         pure Nothing
       Nothing -> pure Nothing
 
+-- | Pin a @State@ token to a 't:TargetId', evicting expired or oldest entries when the shard is at capacity.
 insertChallengePinCache :: ChallengePinCache -> ByteString -> TargetId -> IO ()
 insertChallengePinCache cache st tid = do
   now <- getMonotonicTimeNSec
@@ -117,6 +132,7 @@ insertChallengePinCache cache st tid = do
             Just ((_, k), rest) ->
               evictForInsert now cap PinShard {psByKey = Map.delete k (psByKey sh), psByExpiry = rest}
 
+-- | Evict all expired @State@ pins across every shard and return the total number removed.
 sweepChallengePinCache :: ChallengePinCache -> IO Int
 sweepChallengePinCache cache = do
   now <- getMonotonicTimeNSec

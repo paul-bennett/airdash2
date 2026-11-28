@@ -1,5 +1,15 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- |
+-- Module      : Airdash.StatusServer
+-- Description : RFC 5997 Status-Server responder and active upstream health/revival prober
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Handles inbound hop-by-hop RFC 5997 @Status-Server@ probes with mandatory
+-- @Message-Authenticator@ verification and runs periodic outbound probes to
+-- maintain each upstream target's 'TargetHealth' state machine
+-- (@Healthy -> Zombie -> Dead@).
 module Airdash.StatusServer
   ( -- * Inbound RFC 5997 Status-Server Handler
     handleStatusServer
@@ -69,11 +79,13 @@ data TargetHealthState = TargetHealthState
   }
   deriving stock (Eq, Show)
 
+-- | Opaque handle to background RFC 5997 health-probing workers and live upstream health state.
 data HealthTracker = HealthTracker
   { htStates :: !(TVar (Map TargetId TargetHealthState))
   , htWorkers :: ![Async ()]
   }
 
+-- | Start periodic RFC 5997 @Status-Server@ health-check workers for all upstreams with probes enabled.
 startHealthTracker ::
   Dictionary ->
   UpstreamPoolManager ->
@@ -94,14 +106,17 @@ startHealthTracker dict poolMgr tel upstreams = do
       upstreams
   pure HealthTracker {htStates = stVar, htWorkers = workers}
 
+-- | Cancel all background health-probe workers.
 stopHealthTracker :: HealthTracker -> IO ()
 stopHealthTracker ht = mapM_ cancel (htWorkers ht)
 
+-- | Read the current 'TargetHealth' for an upstream 't:TargetId' (defaults to 'TargetHealthy' if untracked).
 getTargetHealth :: HealthTracker -> TargetId -> IO TargetHealth
 getTargetHealth ht tid = do
   m <- readTVarIO (htStates ht)
   pure (maybe TargetHealthy thsHealth (Map.lookup tid m))
 
+-- | Read a snapshot of 'TargetHealth' across all tracked upstreams.
 getAllTargetHealth :: HealthTracker -> IO (Map TargetId TargetHealth)
 getAllTargetHealth ht = Map.map thsHealth <$> readTVarIO (htStates ht)
 
@@ -127,6 +142,8 @@ probeLoop dict poolMgr tel stVar ud = go
       recordGauge tel "airdash.upstream.health" gaugeVal [("target", unTargetId (udId ud))]
       go
 
+-- | Send a single RFC 5997 @Status-Server@ probe to an upstream and verify its
+-- response code, Response Authenticator, and @Message-Authenticator@.
 probeTargetOnce :: Dictionary -> UpstreamPoolManager -> UpstreamDef -> IO Bool
 probeTargetOnce dict poolMgr ud = do
   reqAuth <- generateRequestAuthenticator

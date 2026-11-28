@@ -1,5 +1,14 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- |
+-- Module      : Airdash.Pipeline
+-- Description : Declarative RADIUS routing predicates, attribute transforms, and policy compilation
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Defines composable packet-matching predicates, dictionary-driven attribute
+-- transformations, and declarative 't:Route' rules compiled into pure
+-- 'PolicyExt' pipelines.
 module Airdash.Pipeline
   ( Predicate (..)
   , AttrTransform (..)
@@ -43,6 +52,7 @@ data Predicate
   | PredNot !Predicate
   deriving stock (Eq, Show)
 
+-- | Declarative attribute mutation applied to a RADIUS request or reply packet.
 data AttrTransform
   = TransformSet !Text !Text
   | TransformAdd !Text !Text
@@ -50,6 +60,7 @@ data AttrTransform
   | TransformStripNaiDecoration
   deriving stock (Eq, Show)
 
+-- | Terminal action executed when a 't:Route' predicate matches an inbound packet.
 data RouteAction
   = RouteAccept ![AttrTransform]
   | RouteReject ![AttrTransform]
@@ -64,6 +75,8 @@ data RouteAction
       !Bool -- ^ addProxyState
   deriving stock (Show)
 
+-- | Named declarative routing rule pairing a 'Predicate', pre-action
+-- attribute transforms, and a terminal 'RouteAction'.
 data Route = Route
   { routeName :: !Text
   , routePredicate :: !Predicate
@@ -72,6 +85,7 @@ data Route = Route
   }
   deriving stock (Show)
 
+-- | Evaluate a routing 'Predicate' against a decoded RADIUS 't:Packet' and its 't:RequestContext'.
 evalPredicate :: Dictionary -> RequestContext -> Packet -> Predicate -> Bool
 evalPredicate dict ctx pkt = go
   where
@@ -114,6 +128,7 @@ attrValueMatchesText dict aName expected av =
     ValTagged _ inner -> attrValueMatchesText dict aName expected inner
     _ -> T.pack (show av) == expected
 
+-- | Apply a single 'AttrTransform' to a RADIUS 't:Packet'.
 applyTransform :: Dictionary -> AttrTransform -> Packet -> Packet
 applyTransform dict tr pkt =
   case tr of
@@ -135,10 +150,11 @@ applyTransform dict tr pkt =
             Left _ -> pkt
         _ -> pkt
 
+-- | Apply an ordered list of 'AttrTransform' mutations sequentially from left to right.
 applyTransforms :: Dictionary -> [AttrTransform] -> Packet -> Packet
 applyTransforms dict trs pkt = foldl (flip (applyTransform dict)) pkt trs
 
--- | Compile an ordered list of declarative 'Route's directly into a pure 'PolicyExt'.
+-- | Compile an ordered list of declarative 't:Route's directly into a pure 'PolicyExt'.
 compileRoutes :: [Route] -> PolicyExt ext
 compileRoutes routes pkt = do
   dict <- getDictionary

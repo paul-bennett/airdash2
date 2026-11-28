@@ -1,5 +1,15 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- |
+-- Module      : Airdash.Transport.UDP
+-- Description : Tuned UDP RADIUS listener and auto-scaling multi-socket upstream client pool
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Implements the high-throughput UDP listener with tuned socket buffers and
+-- bounded concurrency, plus an auto-scaling multi-socket upstream UDP client
+-- pool supporting >256 concurrent in-flight requests and RFC 5080 §2.2.1
+-- same-socket retransmissions.
 module Airdash.Transport.UDP
   ( -- * UDP Listener (with SO_REUSEADDR & tuned SO_RCVBUF/SO_SNDBUF)
     startUdpListener
@@ -45,6 +55,8 @@ tuneUdpSocket sock = do
   Sock.setSocketOption sock Sock.RecvBuffer defaultSocketBufBytes `catch` (\(_ :: SomeException) -> pure ())
   Sock.setSocketOption sock Sock.SendBuffer defaultSocketBufBytes `catch` (\(_ :: SomeException) -> pure ())
 
+-- | Bind and start a UDP RADIUS listener with tuned socket buffers and bounded
+-- per-datagram concurrency, returning @(boundPort, socket, workerAsync)@.
 startUdpListener ::
   String ->
   Int ->
@@ -90,6 +102,7 @@ startUdpListener host port onDatagram = do
                   SB.sendAllTo sock replyBytes peerSa `catch` (\(_ :: SomeException) -> pure ())
           loop sock inFlightVar
 
+-- | Convert a 'SockAddr' (IPv4, IPv6, or IPv4-mapped IPv6) into a 't:PeerAddr'.
 sockAddrToPeer :: SockAddr -> PeerAddr
 sockAddrToPeer (SockAddrInet p hostAddr) =
   let (a, b, c, d) = Sock.hostAddressToTuple hostAddr
@@ -118,6 +131,8 @@ data UdpSlot = UdpSlot
   , usReader :: !(Async ())
   }
 
+-- | Auto-scaling pool of connected UDP upstream sockets, each multiplexing up to
+-- 256 concurrent RADIUS packet IDs.
 data UdpClientPool = UdpClientPool
   { ucpHost :: !String
   , ucpPort :: !Int
@@ -125,11 +140,13 @@ data UdpClientPool = UdpClientPool
   , ucpSlots :: !(TVar [UdpSlot])
   }
 
+-- | Create a new 't:UdpClientPool' targeting @(host, port)@ capped at @maxSlots@ sockets.
 newUdpClientPool :: String -> Int -> Int -> IO UdpClientPool
 newUdpClientPool host port maxSlots = do
   slotsVar <- newTVarIO []
   pure UdpClientPool {ucpHost = host, ucpPort = port, ucpMaxSlots = max 1 maxSlots, ucpSlots = slotsVar}
 
+-- | Close all sockets in a 't:UdpClientPool', cancel reader threads, and fail pending waiters.
 closeUdpClientPool :: UdpClientPool -> IO ()
 closeUdpClientPool pool = do
   slots <- atomically $ do
@@ -138,6 +155,7 @@ closeUdpClientPool pool = do
     pure ss
   mapM_ closeUdpSlot slots
 
+-- | Return the current number of active UDP socket slots in the pool.
 udpPoolSlotCount :: UdpClientPool -> IO Int
 udpPoolSlotCount pool = length <$> readTVarIO (ucpSlots pool)
 
@@ -157,6 +175,7 @@ voidTryPut mv x = do
   _ <- tryPutTMVar mv x
   pure ()
 
+-- | Send a single-shot UDP RADIUS request with a millisecond timeout.
 sendViaUdpPool ::
   UdpClientPool ->
   Int ->
@@ -165,12 +184,12 @@ sendViaUdpPool ::
 sendViaUdpPool pool timeoutMs buildPkt =
   fmap fst <$> sendViaUdpPoolWithRetransmit pool (singleShotPolicy timeoutMs) (\_ _ -> pure ()) (\pid _ -> buildPkt pid)
 
--- | Send a request over a pooled UDP socket following an RFC 5080 'RetransmitPolicy'.
+-- | Send a request over a pooled UDP socket following an RFC 5080 't:RetransmitPolicy'.
 --
 --   * For @Access-Request@, @Status-Server@, @CoA-Request@, and @Disconnect-Request@
 --     (or when @rpUpdateAcctDelayTime@ is @False@), holds a single @(slot, PacketId, respVar)@
 --     lease across all retransmissions so every retry carries the exact same 'PacketId'
---     and 'Authenticator' (RFC 5080 §2.2.1), and delayed replies to earlier sends resolve immediately.
+--     and @Authenticator@ (RFC 5080 §2.2.1), and delayed replies to earlier sends resolve immediately.
 --   * For @Accounting-Request@ when @rpUpdateAcctDelayTime@ is @True@ (RFC 2866 §5.41 / RFC 5080 §2.2.1),
 --     rebuilds on retries with elapsed seconds and a fresh 'PacketId' + recomputed RFC 2866 authenticator.
 --

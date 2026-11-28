@@ -2,6 +2,15 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
 
+-- |
+-- Module      : Airdash.Mux
+-- Description : Concurrent RADIUS multiplexing runtime, streaming reducers, and policy interpreter
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Implements pure streaming 'ResponsePolicy' reduction, attribute merging,
+-- multi-target fan-out execution with RFC 5080 / RFC 5997 health awareness and
+-- @State@ challenge pinning, and the IO interpreter for 'RadiusM' policies.
 module Airdash.Mux
   ( -- * Pure Streaming Reducers
     stepResponsePolicy
@@ -151,6 +160,7 @@ mergeReplyAttrs (MergeCustom fn) targetOrder resps winner =
 
 -- Runtime Multiplexing Engine & Policy Interpreter
 
+-- | Live runtime handles shared by the multiplexing engine and policy interpreter.
 data MuxRuntime = MuxRuntime
   { mrPoolMgr :: !UpstreamPoolManager
   , mrHealth :: !HealthTracker
@@ -162,6 +172,7 @@ data MuxRuntime = MuxRuntime
   , mrSecurity :: !(TVar SecurityConfig)
   }
 
+-- | Construct a 't:MuxRuntime' with a fresh random instance tag and default security settings.
 newMuxRuntime ::
   UpstreamPoolManager ->
   HealthTracker ->
@@ -184,6 +195,7 @@ newMuxRuntime poolMgr health pinCache tel = do
       , mrSecurity = secVar
       }
 
+-- | Atomically update the active 't:SecurityConfig' used during response realization and upstream checks.
 setMuxSecurity :: MuxRuntime -> SecurityConfig -> IO ()
 setMuxSecurity mr sc = atomically (writeTVar (mrSecurity mr) sc)
 
@@ -278,7 +290,7 @@ echoInboundProxyState dict req replyAvps =
         then replyAvps
         else replyAvps <> inboundPs
 
--- | Turn a 'PacketDecision' into an optional finalized response 'Packet' for the NAS,
+-- | Turn a 'PacketDecision' into an optional finalized response 't:Packet' for the NAS,
 -- echoing inbound @Proxy-State@ (RFC 2865 §5.33), enforcing configurable @Access-Reject@
 -- throttling (RFC 5080 §2.4), and checking the RFC 2865 §3 4096-byte maximum wire size.
 realizeDecision ::

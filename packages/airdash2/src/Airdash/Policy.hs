@@ -2,6 +2,16 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
 
+-- |
+-- Module      : Airdash.Policy
+-- Description : Extensible pure operational RadiusM policy DSL and deterministic interpreter
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Defines the zero-IO operational 'RadiusM' monad for writing testable RADIUS
+-- routing, multiplexing, and local authentication policies with optional
+-- user-defined domain effect extensions, plus a pure deterministic interpreter
+-- for unit and property testing.
 module Airdash.Policy
   ( -- * Extensible Pure Operational RadiusM Monad
     NoExt
@@ -58,6 +68,7 @@ import Airdash.Types
 -- | Uninhabited extension GADT for standard policies without custom effects.
 data NoExt (a :: Type)
 
+-- | Vacuous eliminator for the uninhabited 'NoExt' extension GADT.
 absurdExt :: NoExt a -> b
 absurdExt x = case x of {}
 
@@ -81,6 +92,7 @@ data RadiusInstr (ext :: Type -> Type) a where
   -- Open user-defined domain effect extension:
   LiftExt :: !(ext a) -> RadiusInstr ext a
 
+-- | Free operational monad over 'RadiusInstr' for pure, deterministic RADIUS policies.
 data RadiusM (ext :: Type -> Type) a where
   Pure :: a -> RadiusM ext a
   Bind :: RadiusInstr ext x -> (x -> RadiusM ext a) -> RadiusM ext a
@@ -103,36 +115,47 @@ type PolicyExt ext = Packet -> RadiusM ext PacketDecision
 -- | Standard pure packet handling policy (no custom effects; @Policy = PolicyExt NoExt@).
 type Policy = PolicyExt NoExt
 
+-- | Lift a single 'RadiusInstr' into 'RadiusM'.
 liftInstr :: RadiusInstr ext a -> RadiusM ext a
 liftInstr instr = Bind instr Pure
 
+-- | Lift a user-defined domain effect @ext a@ into 'RadiusM'.
 liftExt :: ext a -> RadiusM ext a
 liftExt = liftInstr . LiftExt
 
+-- | Read the active compiled RADIUS 't:Dictionary'.
 getDictionary :: RadiusM ext Dictionary
 getDictionary = liftInstr GetDictionary
 
+-- | Read the authenticated inbound 't:RequestContext'.
 getRequestContext :: RadiusM ext RequestContext
 getRequestContext = liftInstr GetRequestContext
 
+-- | Read the current UTC timestamp.
 getTimestamp :: RadiusM ext UTCTime
 getTimestamp = liftInstr GetTimestamp
 
+-- | Look up a previously pinned upstream 't:TargetId' for a @State@ token.
 lookupChallengePin :: ByteString -> RadiusM ext (Maybe TargetId)
 lookupChallengePin = liftInstr . LookupChallengePin
 
+-- | Pin a @State@ token to an upstream 't:TargetId' for subsequent challenge rounds.
 saveChallengePin :: ByteString -> TargetId -> RadiusM ext ()
 saveChallengePin st tid = liftInstr (SaveChallengePin st tid)
 
+-- | Emit a structured telemetry log event correlated with the current request span.
 logEvent :: LogLevel -> Text -> [(Text, Text)] -> RadiusM ext ()
 logEvent lvl msg attrs = liftInstr (LogEvent lvl msg attrs)
 
+-- | Increment a named telemetry counter with key/value attributes.
 incCounter :: Text -> Int64 -> [(Text, Text)] -> RadiusM ext ()
 incCounter name delta attrs = liftInstr (IncCounter name delta attrs)
 
+-- | Attach a key/value attribute to the active request OpenTelemetry span.
 addSpanAttr :: Text -> Text -> RadiusM ext ()
 addSpanAttr k v = liftInstr (AddSpanAttr k v)
 
+-- | Forward a packet to a single upstream 't:TargetId' with challenge pinning enabled.
 forwardTo :: TargetId -> Packet -> RadiusM ext (Either Text Packet)
 forwardTo tid pkt =
   multiplexTo
@@ -146,10 +169,11 @@ forwardTo tid pkt =
       , mpAddProxyState = False
       }
 
+-- | Execute a full multi-target 't:MuxPlan' and return the winning upstream response.
 multiplexTo :: MuxPlan -> RadiusM ext (Either Text Packet)
 multiplexTo = liftInstr . MultiplexTargets
 
--- | Fetch a 'UserRecord' from a registered backend (file, REST, SQL, LDAP, or pure test mock).
+-- | Fetch a 't:UserRecord' from a registered backend (file, REST, SQL, LDAP, or pure test mock).
 lookupUser :: BackendId -> Text -> RadiusM ext (Either Text (Maybe UserRecord))
 lookupUser bid user = liftInstr (LookupUser bid user)
 
@@ -268,6 +292,7 @@ compileReplyAttrMap dict m =
 
 -- Pure deterministic interpreters (Zero IO)
 
+-- | Mock environment supplied to 'runPolicyPure' and 'runPolicyPureWith' for zero-IO policy tests.
 data PureEnv = PureEnv
   { peDictionary :: !Dictionary
   , peRequestContext :: !RequestContext
@@ -279,6 +304,7 @@ data PureEnv = PureEnv
   , peQueryAttrs :: BackendId -> Text -> [(Text, Text)] -> Either Text (Map Text Text)
   }
 
+-- | Construct a baseline 't:PureEnv' with empty pin/mock tables and rejecting default verifiers.
 defaultPureEnv :: Dictionary -> RequestContext -> UTCTime -> PureEnv
 defaultPureEnv dict ctx ts =
   PureEnv
@@ -292,6 +318,7 @@ defaultPureEnv dict ctx ts =
     , peQueryAttrs = \_ _ _ -> Right Map.empty
     }
 
+-- | Recorded side-effect trace emitted by 'runPolicyPure' / 'runPolicyPureWith'.
 data PureTrace = PureTrace
   { ptLogs :: ![(LogLevel, Text, [(Text, Text)])]
   , ptCounters :: ![(Text, Int64, [(Text, Text)])]
@@ -303,6 +330,7 @@ data PureTrace = PureTrace
   }
   deriving stock (Show)
 
+-- | Empty 't:PureTrace' with no recorded events.
 emptyPureTrace :: PureTrace
 emptyPureTrace = PureTrace [] [] [] [] [] [] []
 

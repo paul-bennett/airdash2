@@ -1,6 +1,14 @@
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 
+-- |
+-- Module      : Airdash.Auth.Backend
+-- Description : Pluggable local authentication and attribute-lookup backend drivers
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Defines the 't:AuthBackendDriver' interface, a concurrent 't:BackendRegistry',
+-- and built-in in-memory, YAML/JSON file, and HTTP/REST JSON drivers.
 module Airdash.Auth.Backend
   ( -- * Pluggable Backend Driver Interface
     AuthBackendDriver (..)
@@ -47,15 +55,19 @@ data AuthBackendDriver = AuthBackendDriver
   , abdClose :: IO ()
   }
 
+-- | Thread-safe STM registry mapping 't:BackendId' values to live 't:AuthBackendDriver' instances.
 newtype BackendRegistry = BackendRegistry (TVar (Map BackendId AuthBackendDriver))
 
+-- | Create an empty 't:BackendRegistry'.
 newBackendRegistry :: IO BackendRegistry
 newBackendRegistry = BackendRegistry <$> newTVarIO Map.empty
 
+-- | Register or replace an 't:AuthBackendDriver' under the given 't:BackendId'.
 registerBackend :: BackendRegistry -> BackendId -> AuthBackendDriver -> IO ()
 registerBackend (BackendRegistry var) bid drv =
   atomically $ modifyTVar' var (Map.insert bid drv)
 
+-- | Remove a backend from the registry and invoke its 'abdClose' hook if present.
 unregisterBackend :: BackendRegistry -> BackendId -> IO ()
 unregisterBackend (BackendRegistry var) bid = do
   mOld <- atomically $ do
@@ -64,9 +76,11 @@ unregisterBackend (BackendRegistry var) bid = do
     pure (Map.lookup bid m)
   maybe (pure ()) abdClose mOld
 
+-- | Look up a registered 't:AuthBackendDriver' by 't:BackendId'.
 lookupBackend :: BackendRegistry -> BackendId -> IO (Maybe AuthBackendDriver)
 lookupBackend (BackendRegistry var) bid = Map.lookup bid <$> readTVarIO var
 
+-- | Clear the registry and close all currently registered backend drivers.
 closeBackendRegistry :: BackendRegistry -> IO ()
 closeBackendRegistry (BackendRegistry var) = do
   drvs <- atomically $ do
@@ -99,7 +113,7 @@ instance FromJSON UserFileDoc where
     let normalized = Map.mapWithKey (\k rec -> if T.null (urUsername rec) then rec {urUsername = k} else rec) rawMap
     pure (UserFileDoc normalized)
 
--- | Load a YAML or JSON user database file into an in-memory 'AuthBackendDriver'.
+-- | Load a YAML or JSON user database file into an in-memory 't:AuthBackendDriver'.
 newFileAuthBackend :: FilePath -> IO (Either Text AuthBackendDriver)
 newFileAuthBackend path = do
   eBytes <- try (BS.readFile path)
@@ -115,6 +129,7 @@ newFileAuthBackend path = do
 
 -- HTTP/REST JSON Backend
 
+-- | Configuration for the HTTP/REST JSON authentication and attribute backend.
 data RestBackendConfig = RestBackendConfig
   { rbcBaseUrl :: !Text
   , rbcHeaders :: !(Map Text Text)
@@ -142,7 +157,7 @@ instance FromJSON RestVerifyResponse where
 maxRestResponseBytes :: Int
 maxRestResponseBytes = 65536
 
--- | Create an HTTP/REST JSON 'AuthBackendDriver':
+-- | Create an HTTP/REST JSON 't:AuthBackendDriver':
 --
 --   * @LookupUser@: @GET <base_url>/users/<percent-encoded-username>@ (404 -> @Nothing@)
 --   * @VerifyExternal@: @POST <base_url>/verify@ returning @{ "accept": bool, "reply_attrs": {...}, "reason": "..." }@

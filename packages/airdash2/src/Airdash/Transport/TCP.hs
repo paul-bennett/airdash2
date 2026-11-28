@@ -1,5 +1,14 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- |
+-- Module      : Airdash.Transport.TCP
+-- Description : RFC 6613 RADIUS-over-TCP listener and pooled upstream dialer
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Implements RFC 6613 RADIUS-over-TCP server listeners (with dynamic peer
+-- allowlisting, connection limits, and Slowloris timeouts) and auto-scaling
+-- TCP upstream client pools.
 module Airdash.Transport.TCP
   ( startTcpListener
   , startTcpListenerWithLimits
@@ -30,7 +39,7 @@ startTcpListener ::
 startTcpListener host port =
   startTcpListenerWithLimits host port (pure defaultStreamListenerLimits)
 
--- | Start an RFC 6613 RADIUS-over-TCP listener enforcing dynamic 'StreamListenerLimits'
+-- | Start an RFC 6613 RADIUS-over-TCP listener enforcing dynamic 't:StreamListenerLimits'
 -- (pre-read peer allowlist, max concurrent connections, per-frame Slowloris timeout,
 -- and resilient accept error recovery).
 startTcpListenerWithLimits ::
@@ -95,7 +104,7 @@ startTcpListenerWithLimits host port getLimits onPacket = do
                       `finally` when didCount (atomically (modifyTVar' activeConns (\c -> max 0 (c - 1))))
           acceptLoop sock activeConns connReg
 
--- | Open a connected TCP 'ByteStream' with @TCP_NODELAY@ for RFC 6613 upstreams.
+-- | Open a connected TCP 't:ByteStream' with @TCP_NODELAY@ for RFC 6613 upstreams.
 openTcpByteStream :: String -> Int -> IO (Either Text ByteStream)
 openTcpByteStream host port = do
   let hints = Sock.defaultHints {addrSocketType = Stream}

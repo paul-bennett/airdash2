@@ -1,5 +1,15 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- |
+-- Module      : Airdash.Config
+-- Description : YAML configuration schema, validation, policy compilation, and hot-reload store
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Parses and validates Airdash2 YAML configuration files, compiles declarative
+-- routes into executable policies, manages an atomic 'TVar'-backed
+-- 't:ConfigStore' for zero-downtime reloads, and matches client IPv4/IPv6 CIDR
+-- specifications.
 module Airdash.Config
   ( AirdashConfig (..)
   , ListenerConfig (..)
@@ -55,6 +65,7 @@ import Airdash.Policy (Policy)
 import Airdash.Telemetry.Types (TelemetryConfig, defaultTelemetryConfig)
 import Airdash.Types
 
+-- | YAML declaration of a local authentication or attribute-lookup backend.
 data BackendConfig
   = BackendFile !BackendId !FilePath
   | BackendRest !BackendId !RestBackendConfig
@@ -79,6 +90,7 @@ instance FromJSON BackendConfig where
               )
       other -> fail ("Unknown backend type: " <> T.unpack other)
 
+-- | Top-level Airdash2 server configuration parsed from YAML.
 data AirdashConfig = AirdashConfig
   { cfgDictionaries :: ![FilePath]
   -- ^ Optional dictionary paths to load & merge on top of the bundled RADIUS dictionary.
@@ -114,6 +126,7 @@ instance FromJSON AirdashConfig where
       <*> o .:? "security" .!= defaultSecurityConfig
       <*> o .:? "telemetry" .!= defaultTelemetryConfig
 
+-- | Inbound RADIUS listener binding (UDP, TCP, or RadSec) and protocol role.
 data ListenerConfig = ListenerConfig
   { lcName :: !Text
   , lcHost :: !String
@@ -134,6 +147,7 @@ instance FromJSON ListenerConfig where
       <*> o .:? "role" .!= RoleAuth
       <*> o .:? "tls"
 
+-- | Declarative YAML match criteria compiled into a 'Predicate'.
 data RouteMatchConfig = RouteMatchConfig
   { rmPacketCodes :: !(Maybe [Text])
   , rmClientIds :: !(Maybe [ClientId])
@@ -154,6 +168,7 @@ instance FromJSON RouteMatchConfig where
       <*> o .:? "attr_present" .!= []
       <*> o .:? "attr_equals" .!= Map.empty
 
+-- | Declarative YAML attribute mutation (@set@, @add@, @delete@, or @strip_decoration@).
 data AttrMutation = AttrMutation
   { amOp :: !Text
   , amAttr :: !Text
@@ -165,6 +180,7 @@ instance FromJSON AttrMutation where
   parseJSON = withObject "AttrMutation" $ \o ->
     AttrMutation <$> o .: "op" <*> o .: "attr" <*> o .:? "value"
 
+-- | YAML representation of a fan-out 'ResponsePolicy'.
 data ResponsePolicyConfig
   = RpcPrimaryOnly !(Maybe TargetId)
   | RpcAllAck
@@ -197,6 +213,7 @@ instance FromJSON ResponsePolicyConfig where
           other -> fail ("Unknown response_policy type: " <> T.unpack other)
       _ -> fail "Invalid response_policy"
 
+-- | YAML representation of a reply 'AttrMergePolicy'.
 data AttrMergeConfig
   = AmcFromPrimary
   | AmcPreferOrder
@@ -214,6 +231,7 @@ instance FromJSON AttrMergeConfig where
       "append" -> pure AmcConcatAll
       other -> fail ("Unknown attr_merge: " <> T.unpack other)
 
+-- | YAML representation of a 'PostDecisionMode' for remaining upstream legs.
 data PostDecisionConfig
   = PdcCancelRemaining
   | PdcDrainInBackground !Int
@@ -235,6 +253,7 @@ instance FromJSON PostDecisionConfig where
           other -> fail ("Unknown post_decision mode: " <> T.unpack other)
       _ -> fail "Invalid post_decision"
 
+-- | Configuration for forwarding or multiplexing a matched request to one or more upstream targets.
 data ForwardActionConfig = ForwardActionConfig
   { facTargets :: ![TargetId]
   , facResponsePolicy :: !ResponsePolicyConfig
@@ -246,6 +265,7 @@ data ForwardActionConfig = ForwardActionConfig
   }
   deriving stock (Eq, Show, Generic)
 
+-- | YAML representation of a terminal route action.
 data RouteActionConfig
   = ActionAccept ![AttrMutation]
   | ActionReject ![AttrMutation]
@@ -290,6 +310,7 @@ instance FromJSON RouteActionConfig where
               )
       other -> fail ("Unknown route action type: " <> T.unpack other)
 
+-- | Named YAML route entry pairing match criteria, pre-action transforms, and a route action.
 data RouteConfig = RouteConfig
   { rcName :: !Text
   , rcMatch :: !RouteMatchConfig
@@ -306,6 +327,7 @@ instance FromJSON RouteConfig where
       <*> o .:? "transforms" .!= []
       <*> o .: "action"
 
+-- | Configuration for the sharded RFC 5080 request deduplication cache.
 data DedupConfig = DedupConfig
   { dcShards :: !Int
   , dcTtlSeconds :: !Int
@@ -313,6 +335,7 @@ data DedupConfig = DedupConfig
   }
   deriving stock (Eq, Show, Generic)
 
+-- | Default deduplication cache settings (16 shards, 30s TTL, 4096 entries per shard).
 defaultDedupConfig :: DedupConfig
 defaultDedupConfig = DedupConfig 16 30 4096
 
@@ -323,6 +346,7 @@ instance FromJSON DedupConfig where
       <*> o .:? "ttl_seconds" .!= 30
       <*> o .:? "max_entries_per_shard" .!= 4096
 
+-- | Configuration for the sharded @Access-Challenge@ @State@ pinning cache.
 data StatePinConfig = StatePinConfig
   { spShards :: !Int
   , spTtlSeconds :: !Int
@@ -330,6 +354,7 @@ data StatePinConfig = StatePinConfig
   }
   deriving stock (Eq, Show, Generic)
 
+-- | Default @State@ pinning cache settings (16 shards, 60s TTL, 4096 entries per shard).
 defaultStatePinConfig :: StatePinConfig
 defaultStatePinConfig = StatePinConfig 16 60 4096
 
@@ -340,6 +365,7 @@ instance FromJSON StatePinConfig where
       <*> o .:? "ttl_seconds" .!= 60
       <*> o .:? "max_entries_per_shard" .!= 4096
 
+-- | Parse and validate an 't:AirdashConfig' from raw YAML bytes.
 parseConfigYaml :: ByteString -> Either Text AirdashConfig
 parseConfigYaml bs =
   case Yaml.decodeEither' bs of
@@ -348,11 +374,13 @@ parseConfigYaml bs =
       validateConfig cfg
       Right cfg
 
+-- | Read, parse, and validate an 't:AirdashConfig' YAML file from disk.
 loadConfigFile :: FilePath -> IO (Either Text AirdashConfig)
 loadConfigFile path = do
   bs <- BS.readFile path
   pure (parseConfigYaml bs)
 
+-- | Validate referential integrity and shard bounds of a parsed 't:AirdashConfig'.
 validateConfig :: AirdashConfig -> Either Text ()
 validateConfig cfg = do
   let knownTargets = map udId (cfgUpstreams cfg)
@@ -501,6 +529,8 @@ toRouteAction (ActionForward fac) =
 
 -- Atomic TVar hot-reload ConfigStore
 
+-- | Live runtime snapshot pairing the parsed 't:AirdashConfig' with its loaded
+-- 't:Dictionary', active 'Policy', indexed upstream map, and generation counter.
 data RuntimeConfig = RuntimeConfig
   { rcfgRaw :: !AirdashConfig
   , rcfgDictionary :: !Dictionary
@@ -509,18 +539,24 @@ data RuntimeConfig = RuntimeConfig
   , rcfgGeneration :: !Int
   }
 
+-- | Atomic 'TVar'-backed container holding the active 't:RuntimeConfig'.
 newtype ConfigStore = ConfigStore
   { csVar :: TVar RuntimeConfig
   }
 
+-- | Initialize a 't:ConfigStore' at generation 1 with an optional custom 'Policy'
+-- overriding the compiled YAML routes.
 newConfigStore :: Dictionary -> AirdashConfig -> Maybe Policy -> IO ConfigStore
 newConfigStore dict cfg mCustom = do
   let rcfg = buildRuntimeConfig dict cfg 1 mCustom
   ConfigStore <$> newTVarIO rcfg
 
+-- | Atomically read the current 't:RuntimeConfig' snapshot.
 readConfigStore :: ConfigStore -> IO RuntimeConfig
 readConfigStore (ConfigStore var) = readTVarIO var
 
+-- | Validate and atomically swap a new 't:AirdashConfig' into the store,
+-- returning the incremented generation number on success.
 reloadConfigStore :: ConfigStore -> AirdashConfig -> IO (Either Text Int)
 reloadConfigStore (ConfigStore var) newCfg =
   case validateConfig newCfg of
@@ -533,6 +569,7 @@ reloadConfigStore (ConfigStore var) newCfg =
         writeTVar var nextRcfg
         pure (Right nextGen)
 
+-- | Read a YAML config file from disk and apply it via 'reloadConfigStore'.
 reloadConfigFromFile :: ConfigStore -> FilePath -> IO (Either Text Int)
 reloadConfigFromFile store path = do
   res <- loadConfigFile path
@@ -540,6 +577,7 @@ reloadConfigFromFile store path = do
     Left err -> pure (Left err)
     Right cfg -> reloadConfigStore store cfg
 
+-- | Atomically replace the active 'Policy' in the store and return the new generation number.
 setCustomPolicy :: ConfigStore -> Policy -> IO Int
 setCustomPolicy (ConfigStore var) customPol =
   atomically $ do

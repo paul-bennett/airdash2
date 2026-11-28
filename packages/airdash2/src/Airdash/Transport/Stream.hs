@@ -1,5 +1,15 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- |
+-- Module      : Airdash.Transport.Stream
+-- Description : Shared stream framing, connection tracking, and multiplexed client pool for TCP & RadSec
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Shared RFC 6613 (TCP) and RFC 6614 (RadSec TLS) stream abstractions:
+-- buffered 't:ByteStream' framing, Slowloris/back-pressure server loop, tracked
+-- connection registry, @O(1)@ 256-slot packet ID bitmask allocator, and an
+-- auto-scaling multiplexed upstream client pool with zero-downtime slot retirement.
 module Airdash.Transport.Stream
   ( -- * Abstract ByteStream
     ByteStream (..)
@@ -64,7 +74,7 @@ data ByteStream = ByteStream
   , bsPeer :: !Text
   }
 
--- | Build a 'ByteStream' with an internal leftover buffer so arbitrary-sized
+-- | Build a 't:ByteStream' with an internal leftover buffer so arbitrary-sized
 -- TCP/TLS record reads return exact byte slices.
 mkBufferedByteStream ::
   IO ByteString ->
@@ -106,6 +116,7 @@ mkBufferedByteStream recvChunk sendBytes closeAct peer = do
       , bsPeer = peer
       }
 
+-- | Wrap a connected TCP 'Socket' as a buffered 't:ByteStream'.
 socketToByteStream :: Socket -> Text -> IO ByteStream
 socketToByteStream sock peer =
   mkBufferedByteStream
@@ -132,6 +143,7 @@ recvFramedRadius bs = do
                 Left err -> pure (Left err)
                 Right body -> pure (Right (hdr <> body))
 
+-- | Write a complete wire-encoded RADIUS packet onto a 't:ByteStream'.
 sendFramedRadius :: ByteStream -> ByteString -> IO ()
 sendFramedRadius = bsWriteAll
 
@@ -143,6 +155,7 @@ data StreamListenerLimits = StreamListenerLimits
   , sllAllowPeer :: PeerAddr -> IO Bool
   }
 
+-- | Default 't:StreamListenerLimits' (512 connections, 30 s frame timeout, 10 s TLS handshake timeout, allow all peers).
 defaultStreamListenerLimits :: StreamListenerLimits
 defaultStreamListenerLimits =
   StreamListenerLimits
@@ -153,15 +166,18 @@ defaultStreamListenerLimits =
     }
 
 -- | Registry of accepted client stream sockets and worker asyncs so listener
--- shutdown ('stopServer') cleanly closes every active peer connection.
+-- shutdown (@stopServer@) cleanly closes every active peer connection.
 data ConnRegistry = ConnRegistry
   { crNextId :: !(TVar Int)
   , crActive :: !(TVar (IntMap (Socket, Async ())))
   }
 
+-- | Create an empty 't:ConnRegistry' for tracking accepted stream connections.
 newConnRegistry :: IO ConnRegistry
 newConnRegistry = ConnRegistry <$> newTVarIO 0 <*> newTVarIO IntMap.empty
 
+-- | Spawn an async connection handler registered in 't:ConnRegistry', ensuring the
+-- socket is always closed and deregistered when the handler terminates.
 spawnTrackedConn :: ConnRegistry -> Socket -> IO () -> IO ()
 spawnTrackedConn reg sock action = do
   cid <- atomically $ do
@@ -182,6 +198,7 @@ spawnTrackedConn reg sock action = do
       then pure ()
       else modifyTVar' (crActive reg) (IntMap.insert cid (sock, a))
 
+-- | Close all tracked peer sockets and cancel their handler asyncs during listener shutdown.
 closeAllTrackedConns :: ConnRegistry -> IO ()
 closeAllTrackedConns reg = do
   conns <- atomically $ do
@@ -278,12 +295,15 @@ runStreamServerLoopWithTimeout readTimeoutMs stream handlePacket = do
 
 -- O(1) 256-slot Packet ID bitmask allocator (bit=1 free, bit=0 in-use)
 
+-- | 256-bit free-ID bitmask (@1@ = free, @0@ = in-use) for @O(1)@ RADIUS 'PacketId' allocation.
 data IdMask256 = IdMask256 !Word64 !Word64 !Word64 !Word64
   deriving stock (Eq, Show)
 
+-- | Initial 't:IdMask256' with all 256 RADIUS packet IDs (@0..255@) marked free.
 fullIdMask :: IdMask256
 fullIdMask = IdMask256 maxBound maxBound maxBound maxBound
 
+-- | Allocate the lowest free 'PacketId' from an 't:IdMask256' in @O(1)@ via 'countTrailingZeros'.
 allocIdFromMask :: IdMask256 -> Maybe (Word8, IdMask256)
 allocIdFromMask (IdMask256 w0 w1 w2 w3)
   | w0 /= 0 =
@@ -300,6 +320,7 @@ allocIdFromMask (IdMask256 w0 w1 w2 w3)
        in Just (fromIntegral (192 + i), IdMask256 w0 w1 w2 (clearBit w3 i))
   | otherwise = Nothing
 
+-- | Return a previously allocated 'PacketId' to an 't:IdMask256'.
 freeIdInMask :: Word8 -> IdMask256 -> IdMask256
 freeIdInMask pid (IdMask256 w0 w1 w2 w3)
   | i < 64 = IdMask256 (setBit w0 i) w1 w2 w3
@@ -320,17 +341,21 @@ data StreamSlot = StreamSlot
   , ssWorkers :: ![Async ()]
   }
 
+-- | Auto-scaling multiplexed pool of TCP / RadSec upstream connections supporting
+-- more than 256 concurrent in-flight requests per target.
 data StreamClientPool = StreamClientPool
   { scpOpenStream :: IO (Either Text ByteStream)
   , scpMaxSlots :: !Int
   , scpSlots :: !(TVar [StreamSlot])
   }
 
+-- | Create a new 't:StreamClientPool' capped at @maxSlots@ concurrent connections using the given dial action.
 newStreamClientPool :: Int -> IO (Either Text ByteStream) -> IO StreamClientPool
 newStreamClientPool maxSlots openAct = do
   slotsVar <- newTVarIO []
   pure StreamClientPool {scpOpenStream = openAct, scpMaxSlots = max 1 maxSlots, scpSlots = slotsVar}
 
+-- | Immediately close all active slots in a 't:StreamClientPool' and fail any pending requests.
 closeStreamClientPool :: StreamClientPool -> IO ()
 closeStreamClientPool pool = do
   slots <- atomically $ do
@@ -365,6 +390,7 @@ retireStreamPoolSlots pool = do
             closeStreamSlot slot
           pure ()
 
+-- | Return the current number of open upstream connection slots in the pool.
 streamPoolSlotCount :: StreamClientPool -> IO Int
 streamPoolSlotCount pool = length <$> readTVarIO (scpSlots pool)
 
@@ -388,6 +414,7 @@ voidTryPut mv x = do
   _ <- tryPutTMVar mv x
   pure ()
 
+-- | Send a single RADIUS request over a 't:StreamClientPool' with a millisecond response timeout.
 sendViaStreamPool ::
   StreamClientPool ->
   Int ->
@@ -416,7 +443,7 @@ sendViaStreamPool pool timeoutMs buildPkt = do
               Nothing -> pure (Left "Stream upstream timed out")
               Just res -> pure res
 
--- | Send a request over a pooled TCP / RadSec stream following 'RetransmitPolicy'.
+-- | Send a request over a pooled TCP / RadSec stream following 't:RetransmitPolicy'.
 -- On reliable stream transports (RFC 6613 / RFC 6614), TCP handles segment loss;
 -- retries occur only on connection failure or response timeout within @MRC@/@MRD@.
 sendViaStreamPoolWithRetransmit ::

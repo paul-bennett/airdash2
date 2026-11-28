@@ -1,5 +1,14 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- |
+-- Module      : Airdash.Retransmit
+-- Description : RFC 5080 §2.2.1 RADIUS retransmission backoff, jitter, and Acct-Delay-Time
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Pure RFC 5080 §2.2.1 retransmission scheduling (@IRT@, @MRT@, @MRC@, @MRD@,
+-- exponential backoff, and jitter) together with RFC 2866 §5.41
+-- @Acct-Delay-Time@ updates for accounting retransmissions.
 module Airdash.Retransmit
   ( RetransmitPolicy (..)
   , defaultRfc5080Policy

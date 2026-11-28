@@ -1,5 +1,14 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- |
+-- Module      : Airdash.Telemetry.Types
+-- Description : OpenTelemetry span, metric, log, sampler, and configuration types
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Core data types and pure helpers for OpenTelemetry distributed tracing,
+-- metrics, structured logging, trace-ID ratio sampling, and OTLP exporter
+-- configuration.
 module Airdash.Telemetry.Types
   ( TraceId (..)
   , SpanId (..)
@@ -35,12 +44,15 @@ import GHC.Generics (Generic)
 import Numeric (showHex)
 import Airdash.Types (LogLevel)
 
+-- | 32-character lowercase hexadecimal OpenTelemetry trace identifier (16 random bytes).
 newtype TraceId = TraceId {unTraceId :: Text}
   deriving stock (Eq, Ord, Show, Generic)
 
+-- | 16-character lowercase hexadecimal OpenTelemetry span identifier (8 random bytes).
 newtype SpanId = SpanId {unSpanId :: Text}
   deriving stock (Eq, Ord, Show, Generic)
 
+-- | Propagated span context carrying trace/span IDs and the sampling decision.
 data SpanContext = SpanContext
   { scTraceId :: !TraceId
   , scSpanId :: !SpanId
@@ -48,18 +60,21 @@ data SpanContext = SpanContext
   }
   deriving stock (Eq, Show, Generic)
 
+-- | OpenTelemetry span role classification.
 data SpanKind
   = SpanKindInternal
   | SpanKindServer
   | SpanKindClient
   deriving stock (Eq, Ord, Show, Generic)
 
+-- | Final execution status attached to a completed 't:Span'.
 data SpanStatus
   = SpanStatusUnset
   | SpanStatusOk
   | SpanStatusError !Text
   deriving stock (Eq, Show, Generic)
 
+-- | Completed OpenTelemetry span record queued for OTLP / console / in-memory export.
 data Span = Span
   { spanTraceId :: !TraceId
   , spanSpanId :: !SpanId
@@ -73,6 +88,7 @@ data Span = Span
   }
   deriving stock (Eq, Show, Generic)
 
+-- | OpenTelemetry metric instrument kind.
 data MetricKind
   = MetricCounter
   | MetricUpDownCounter
@@ -80,6 +96,7 @@ data MetricKind
   | MetricHistogram
   deriving stock (Eq, Ord, Show, Generic)
 
+-- | Single timestamped metric measurement with key/value attributes.
 data MetricPoint = MetricPoint
   { mpName :: !Text
   , mpKind :: !MetricKind
@@ -89,6 +106,7 @@ data MetricPoint = MetricPoint
   }
   deriving stock (Eq, Show, Generic)
 
+-- | Structured log event optionally correlated with an active trace and span.
 data LogRecord = LogRecord
   { lrTimestampNanos :: !Word64
   , lrLevel :: !LogLevel
@@ -99,12 +117,14 @@ data LogRecord = LogRecord
   }
   deriving stock (Eq, Show, Generic)
 
+-- | Head-based trace sampling strategy.
 data Sampler
   = SampleAlwaysOn
   | SampleAlwaysOff
   | SampleTraceIdRatio !Double
   deriving stock (Eq, Show, Generic)
 
+-- | Configuration for OpenTelemetry tracing, metrics, and log export.
 data TelemetryConfig = TelemetryConfig
   { telServiceName :: !Text
   , telOtlpEndpoint :: !(Maybe Text)
@@ -118,6 +138,7 @@ data TelemetryConfig = TelemetryConfig
   }
   deriving stock (Eq, Show, Generic)
 
+-- | Default 't:TelemetryConfig' (service @"airdash2"@, 100% sample ratio, all sinks disabled).
 defaultTelemetryConfig :: TelemetryConfig
 defaultTelemetryConfig =
   TelemetryConfig
@@ -148,6 +169,7 @@ instance FromJSON TelemetryConfig where
       <*> o .:? "enable_console" .!= False
       <*> o .:? "enable_in_memory" .!= False
 
+-- | Evaluate a 'Sampler' deterministically against raw trace-ID bytes.
 shouldSample :: Sampler -> ByteString -> Bool
 shouldSample SampleAlwaysOn _ = True
 shouldSample SampleAlwaysOff _ = False
@@ -161,21 +183,25 @@ shouldSample (SampleTraceIdRatio r) traceBytes
           ratio = fromIntegral w / fromIntegral (maxBound :: Word64)
        in ratio < r
 
+-- | Generate a cryptographically random 16-byte 't:TraceId' and return both its hex form and raw bytes.
 newTraceId :: IO (TraceId, ByteString)
 newTraceId = do
   bs <- getRandomBytes 16
   pure (TraceId (bytesToHex bs), bs)
 
+-- | Generate a cryptographically random 8-byte 't:SpanId'.
 newSpanId :: IO SpanId
 newSpanId = do
   bs <- getRandomBytes 8
   pure (SpanId (bytesToHex bs))
 
+-- | Return the current POSIX wall-clock timestamp in nanoseconds since the Unix epoch.
 currentEpochNanos :: IO Word64
 currentEpochNanos = do
   t <- getPOSIXTime
   pure (round (t * 1_000_000_000))
 
+-- | Encode a strict 'ByteString' as lowercase hexadecimal 'Text'.
 bytesToHex :: ByteString -> Text
 bytesToHex = T.pack . concatMap toHex2 . BS.unpack
   where

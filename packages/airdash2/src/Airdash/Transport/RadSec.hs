@@ -1,6 +1,15 @@
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 
+-- |
+-- Module      : Airdash.Transport.RadSec
+-- Description : RFC 6614 RadSec (RADIUS over TLS) listeners, mTLS verification, and client pools
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Implements RFC 6614 RadSec TLS 1.2/1.3 parameter construction with mTLS
+-- client-certificate chain validation, handshake timeouts, hot-reloadable
+-- dynamic TLS listeners, and pooled RadSec upstream clients.
 module Airdash.Transport.RadSec
   ( buildServerTlsParams
   , buildClientTlsParams
@@ -78,6 +87,8 @@ validateClientCertificate caStore chain = do
         | otherwise ->
             TLS.CertificateUsageReject (TLS.CertificateRejectOther (show reasons))
 
+-- | Load PEM certificate, private key, and optional mTLS CA store from 't:TlsConfig'
+-- into TLS 1.2/1.3 'TLS.ServerParams'.
 buildServerTlsParams :: TlsConfig -> IO (Either Text TLS.ServerParams)
 buildServerTlsParams cfg =
   case (tlsCertFile cfg, tlsKeyFile cfg) of
@@ -121,6 +132,8 @@ buildServerTlsParams cfg =
               pure (Right params)
     _ -> pure (Left "RadSec listener requires tls.cert_file and tls.key_file")
 
+-- | Build TLS 1.2/1.3 'TLS.ClientParams' for a RadSec upstream using optional client
+-- credentials, CA store, SNI override, and verification settings.
 buildClientTlsParams :: String -> Int -> Maybe TlsConfig -> IO (Either Text TLS.ClientParams)
 buildClientTlsParams host _port mCfg = do
   let cfg = maybe (TlsConfig Nothing Nothing Nothing False False Nothing) id mCfg
@@ -167,9 +180,11 @@ buildClientTlsParams host _port mCfg = do
                 , TLS.clientHooks = hooks
                 }
 
+-- | Perform a server-side RadSec TLS handshake on an accepted 'Socket' with a 10-second timeout.
 acceptRadSec :: TLS.ServerParams -> Socket -> Text -> IO ByteStream
 acceptRadSec = acceptRadSecWithTimeout 10000
 
+-- | Perform a server-side RadSec TLS handshake with an explicit timeout in milliseconds (@0@ = disabled).
 acceptRadSecWithTimeout :: Int -> TLS.ServerParams -> Socket -> Text -> IO ByteStream
 acceptRadSecWithTimeout hsTimeoutMs params sock peer = do
   ctx <- TLS.contextNew sock params
@@ -185,6 +200,7 @@ acceptRadSecWithTimeout hsTimeoutMs params sock peer = do
           ioError (userError "RadSec TLS handshake timed out")
   tlsToByteStream ctx sock peer
 
+-- | Perform a client-side RadSec TLS handshake on a connected 'Socket' and wrap it as a 't:ByteStream'.
 connectRadSec :: TLS.ClientParams -> Socket -> Text -> IO ByteStream
 connectRadSec params sock peer = do
   ctx <- TLS.contextNew sock params
@@ -212,7 +228,7 @@ startRadSecListener ::
 startRadSecListener host port tlsCfg =
   startRadSecListenerWithLimits host port tlsCfg (pure defaultStreamListenerLimits)
 
--- | Start an RFC 6614 RadSec (TLS over TCP) listener enforcing dynamic 'StreamListenerLimits'.
+-- | Start an RFC 6614 RadSec (TLS over TCP) listener enforcing dynamic 't:StreamListenerLimits'.
 startRadSecListenerWithLimits ::
   String ->
   Int ->

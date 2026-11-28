@@ -1,5 +1,14 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- |
+-- Module      : Airdash.Telemetry.OTLP
+-- Description : OTLP/HTTP JSON encoders and HTTP exporter for traces, metrics, and logs
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Serializes OpenTelemetry span, metric, and log batches into OTLP/HTTP JSON
+-- payloads (@ExportTraceServiceRequest@, @ExportMetricsServiceRequest@,
+-- @ExportLogsServiceRequest@) and posts them to an OTLP collector endpoint.
 module Airdash.Telemetry.OTLP
   ( encodeOtlpTraces
   , encodeOtlpMetrics

@@ -1,5 +1,14 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- |
+-- Module      : Airdash.Telemetry
+-- Description : Non-blocking OpenTelemetry span, metric, and log pipeline
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Asynchronous, bounded-queue OpenTelemetry runtime ensuring telemetry
+-- recording never blocks the RADIUS packet hot path, with background batching
+-- to OTLP/HTTP, console stderr JSON, and in-memory test sinks.
 module Airdash.Telemetry
   ( InMemoryTelemetry (..)
   , TelemetryHandle
@@ -37,12 +46,15 @@ import Airdash.Telemetry.OTLP
 import Airdash.Telemetry.Types
 import Airdash.Types (LogLevel)
 
+-- | In-memory telemetry capture buffers used in unit/integration tests when
+-- 'telEnableInMemory' is enabled.
 data InMemoryTelemetry = InMemoryTelemetry
   { imSpans :: !(TVar [Span])
   , imMetrics :: !(TVar [MetricPoint])
   , imLogs :: !(TVar [LogRecord])
   }
 
+-- | Snapshot of dropped telemetry items and OTLP HTTP export failures.
 data TelemetryStats = TelemetryStats
   { tsDroppedSpans :: !Word64
   , tsDroppedMetrics :: !Word64
@@ -51,6 +63,7 @@ data TelemetryStats = TelemetryStats
   }
   deriving stock (Eq, Show)
 
+-- | Opaque handle to a running (or no-op) OpenTelemetry pipeline.
 data TelemetryHandle = TelemetryHandle
   { thConfig :: !TelemetryConfig
   , thSampler :: !Sampler
@@ -67,6 +80,7 @@ data TelemetryHandle = TelemetryHandle
   , thNoop :: !Bool
   }
 
+-- | Create a zero-overhead no-op 't:TelemetryHandle' that spawns no background threads.
 newNoopTelemetry :: IO TelemetryHandle
 newNoopTelemetry = do
   spanQ <- newTBQueueIO 16
@@ -93,6 +107,8 @@ newNoopTelemetry = do
       , thNoop = True
       }
 
+-- | Initialize a 't:TelemetryHandle' from a 't:TelemetryConfig', starting the
+-- background flusher when at least one sink (OTLP, console, or in-memory) is enabled.
 startTelemetry :: TelemetryConfig -> IO TelemetryHandle
 startTelemetry cfg = do
   let cap = fromIntegral (max 16 (telQueueCapacity cfg))
@@ -148,11 +164,13 @@ loopFlusher intervalMs action = go
       action `catch` (\(_ :: SomeException) -> pure ())
       go
 
+-- | Cancel the background flusher and perform one final synchronous flush.
 shutdownTelemetry :: TelemetryHandle -> IO ()
 shutdownTelemetry th = do
   maybe (pure ()) cancel (thFlusher th)
   flushTelemetry th
 
+-- | Immediately drain one batch from the span, metric, and log queues to all enabled sinks.
 flushTelemetry :: TelemetryHandle -> IO ()
 flushTelemetry th
   | thNoop th = pure ()
@@ -233,6 +251,7 @@ tryEnqueue q dropVar item =
       then modifyTVar' dropVar (+ 1)
       else writeTBQueue q item
 
+-- | Create a new root 't:SpanContext' with a fresh 't:TraceId', 't:SpanId', and sampling decision.
 startRootSpanContext :: TelemetryHandle -> IO SpanContext
 startRootSpanContext th = do
   (tid, rawTid) <- newTraceId
@@ -240,6 +259,7 @@ startRootSpanContext th = do
   let sampled = shouldSample (thSampler th) rawTid
   pure (SpanContext tid sid sampled)
 
+-- | Derive a child 't:SpanContext' preserving the parent's trace ID and sampling decision with a fresh 't:SpanId'.
 startChildSpanContext :: SpanContext -> IO SpanContext
 startChildSpanContext parent = do
   sid <- newSpanId
@@ -286,6 +306,7 @@ withSpan th mParent name kind initAttrs action
       when (scSampled ctx) (emitSpan SpanStatusOk)
       pure res
 
+-- | Record a monotonic counter delta metric point without blocking.
 recordCounter :: TelemetryHandle -> Text -> Double -> [(Text, Text)] -> IO ()
 recordCounter th name val attrs
   | thNoop th = pure ()
@@ -293,6 +314,7 @@ recordCounter th name val attrs
       ts <- currentEpochNanos
       tryEnqueue (thMetricQueue th) (thDroppedMetrics th) (MetricPoint name MetricCounter val ts attrs)
 
+-- | Record a signed up-down counter delta metric point without blocking.
 recordUpDownCounter :: TelemetryHandle -> Text -> Double -> [(Text, Text)] -> IO ()
 recordUpDownCounter th name val attrs
   | thNoop th = pure ()
@@ -300,6 +322,7 @@ recordUpDownCounter th name val attrs
       ts <- currentEpochNanos
       tryEnqueue (thMetricQueue th) (thDroppedMetrics th) (MetricPoint name MetricUpDownCounter val ts attrs)
 
+-- | Record an instantaneous gauge observation without blocking.
 recordGauge :: TelemetryHandle -> Text -> Double -> [(Text, Text)] -> IO ()
 recordGauge th name val attrs
   | thNoop th = pure ()
@@ -307,6 +330,7 @@ recordGauge th name val attrs
       ts <- currentEpochNanos
       tryEnqueue (thMetricQueue th) (thDroppedMetrics th) (MetricPoint name MetricGauge val ts attrs)
 
+-- | Record a histogram sample (e.g. latency in milliseconds) without blocking.
 recordHistogram :: TelemetryHandle -> Text -> Double -> [(Text, Text)] -> IO ()
 recordHistogram th name val attrs
   | thNoop th = pure ()
@@ -314,6 +338,7 @@ recordHistogram th name val attrs
       ts <- currentEpochNanos
       tryEnqueue (thMetricQueue th) (thDroppedMetrics th) (MetricPoint name MetricHistogram val ts attrs)
 
+-- | Enqueue a structured log record optionally correlated with an active 't:SpanContext'.
 emitLog :: TelemetryHandle -> Maybe SpanContext -> LogLevel -> Text -> [(Text, Text)] -> IO ()
 emitLog th mCtx lvl body attrs
   | thNoop th = pure ()
@@ -330,6 +355,7 @@ emitLog th mCtx lvl body attrs
               }
       tryEnqueue (thLogQueue th) (thDroppedLogs th) rec
 
+-- | Read the current 't:TelemetryStats' drop and export-error counters.
 getTelemetryStats :: TelemetryHandle -> IO TelemetryStats
 getTelemetryStats th =
   atomically $
@@ -339,5 +365,6 @@ getTelemetryStats th =
       <*> readTVar (thDroppedLogs th)
       <*> readTVar (thExportErrors th)
 
+-- | Access the in-memory telemetry sink if 'telEnableInMemory' was enabled.
 getInMemoryTelemetry :: TelemetryHandle -> Maybe InMemoryTelemetry
 getInMemoryTelemetry = thInMemory

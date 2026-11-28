@@ -1,8 +1,18 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
 
+-- |
+-- Module      : Airdash.Server
+-- Description : Top-level RADIUS server lifecycle, hot-reload, and packet pipeline
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Orchestrates UDP, TCP (RFC 6613), and RadSec (RFC 6614) listeners,
+-- per-client token-bucket rate limiting, RFC 5080 deduplication,
+-- Blast-RADIUS / RFC 5176 security validation, policy execution, and
+-- zero-downtime configuration and TLS certificate reloads.
 module Airdash.Server
-  ( AirdashServer (..)
+  ( AirdashServer
   , runServerFromConfig
   , runServerWithPolicy
   , runServerWithPolicyExt
@@ -83,6 +93,7 @@ type PolicyRunner =
   Packet ->
   IO PacketDecision
 
+-- | Opaque handle to a running Airdash2 RADIUS server instance.
 data AirdashServer = AirdashServer
   { srvConfigStore :: !ConfigStore
   , srvDedup :: !DedupCache
@@ -99,25 +110,31 @@ data AirdashServer = AirdashServer
   , srvWorkers :: ![Async ()]
   }
 
+-- | Return the map from configured listener name to bound OS port number.
 serverBoundPorts :: AirdashServer -> Map Text Int
 serverBoundPorts = srvBoundPorts
 
+-- | Return the server's active 't:TelemetryHandle'.
 serverTelemetry :: AirdashServer -> TelemetryHandle
 serverTelemetry = srvTelemetry
 
+-- | Return the server's upstream 'HealthTracker'.
 serverHealthTracker :: AirdashServer -> HealthTracker
 serverHealthTracker = srvHealth
 
+-- | Return the server's atomic 't:ConfigStore'.
 serverConfigStore :: AirdashServer -> ConfigStore
 serverConfigStore = srvConfigStore
 
+-- | Return the server's 'UpstreamPoolManager'.
 serverPoolManager :: AirdashServer -> UpstreamPoolManager
 serverPoolManager = srvPoolMgr
 
+-- | Return the server's 'BackendRegistry' for dynamic backend inspection or registration.
 serverBackendRegistry :: AirdashServer -> BackendRegistry
 serverBackendRegistry = srvBackends
 
--- | Start an Airdash2 server using the routes compiled from an 'AirdashConfig'.
+-- | Start an Airdash2 server using the routes compiled from an 't:AirdashConfig'.
 runServerFromConfig :: AirdashConfig -> IO (Either Text AirdashServer)
 runServerFromConfig cfg = startServer cfg Nothing
 
@@ -146,6 +163,8 @@ runServerWithPolicyExt cfg runExt extPolicy =
           (extPolicy pkt)
    in startServerWithRunner cfg Nothing runner
 
+-- | Start an Airdash2 server from an 't:AirdashConfig', optionally overriding
+-- the YAML-compiled routes with a custom 'Policy'.
 startServer :: AirdashConfig -> Maybe Policy -> IO (Either Text AirdashServer)
 startServer cfg mCustomPolicy =
   let defaultRunner rcfg muxRt reg ctx spanCtx attrsVar pkt =
@@ -229,6 +248,8 @@ startServerWithDict dict cfg mCustomPolicy runner = do
                 , srvWorkers = sweeper : listenerAsyncs
                 }
 
+-- | Gracefully shut down a running 't:AirdashServer', cancelling listener and
+-- sweeper threads and closing sockets, upstream pools, backends, and telemetry.
 stopServer :: AirdashServer -> IO ()
 stopServer srv = do
   mapM_ cancel (srvWorkers srv)
@@ -238,6 +259,9 @@ stopServer srv = do
   closeBackendRegistry (srvBackends srv)
   shutdownTelemetry (srvTelemetry srv)
 
+-- | Validate and atomically hot-reload configuration, RadSec TLS parameters,
+-- upstream pools, local backends, and security controls without downtime.
+-- Returns the new configuration generation number on success.
 reloadServer :: AirdashServer -> AirdashConfig -> IO (Either Text Int)
 reloadServer srv newCfg = do
   -- Phase 1: Eagerly validate & build all inbound RadSec TLS.ServerParams and
@@ -274,6 +298,7 @@ reloadServer srv newCfg = do
                     recordCounter (srvTelemetry srv) "airdash.tls.reloaded" (fromIntegral tlsCount) []
                   pure (Right gen)
 
+-- | Load an 't:AirdashConfig' YAML file from disk and apply it via 'reloadServer'.
 reloadServerFromFile :: AirdashServer -> FilePath -> IO (Either Text Int)
 reloadServerFromFile srv fp = do
   eCfg <- loadConfigFile fp

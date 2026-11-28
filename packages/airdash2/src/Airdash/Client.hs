@@ -1,5 +1,14 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- |
+-- Module      : Airdash.Client
+-- Description : Programmatic RADIUS client supporting UDP, TCP (RFC 6613), and RadSec (RFC 6614)
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Provides pure RADIUS request construction, @radclient@-compatible attribute
+-- parsing, response formatting (human-readable text and JSON), and live request
+-- execution with RFC 5080 retransmissions and cryptographic verification.
 module Airdash.Client
   ( -- * Client Target & Exchange Result
     ClientTarget (..)
@@ -46,6 +55,7 @@ import Airdash.Transport.RadSec (buildClientTlsParams, connectRadSec)
 import Airdash.Transport.Stream (ByteStream (..), recvFramedRadius, sendFramedRadius, socketToByteStream)
 import Airdash.Types (TlsConfig (..), TransportKind (..))
 
+-- | Remote RADIUS server endpoint, shared secret, transport, and optional TLS configuration.
 data ClientTarget = ClientTarget
   { ctHost :: !String
   , ctPort :: !Int
@@ -55,6 +65,8 @@ data ClientTarget = ClientTarget
   }
   deriving stock (Eq, Show)
 
+-- | Result of a completed RADIUS client request/response exchange, including
+-- timing, retransmission counts, and authenticator validation outcomes.
 data ClientExchangeResult = ClientExchangeResult
   { cerRequest :: !Packet
   , cerResponse :: !Packet
@@ -314,7 +326,7 @@ buildClientRequest dict secret code pid reqAuth forceMa rawPairs = do
     mapLeft _ (Right x) = Right x
 
 -- | Send a crafted RADIUS request to a server over UDP, TCP (RFC 6613), or RadSec (RFC 6614),
--- applying an RFC 5080 'RetransmitPolicy' (with preserved 'PacketId' & 'Authenticator' across
+-- applying an RFC 5080 't:RetransmitPolicy' (with preserved 'PacketId' & 't:Authenticator' across
 -- UDP retransmissions), and verify the server's Response Authenticator and Message-Authenticator.
 sendClientRequest ::
   Dictionary ->

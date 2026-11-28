@@ -1,5 +1,14 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- |
+-- Module      : Airdash.Transport
+-- Description : Unified UDP, TCP, and RadSec upstream connection pool manager
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Manages the live set of pooled upstream RADIUS transports across UDP, TCP
+-- (RFC 6613), and RadSec (RFC 6614), supporting atomic configuration
+-- synchronization and zero-downtime RadSec TLS certificate rotation.
 module Airdash.Transport
   ( UpstreamPool (..)
   , UpstreamPoolManager
@@ -26,6 +35,7 @@ import Airdash.Transport.TCP (newTcpClientPool)
 import Airdash.Transport.UDP
 import Airdash.Types
 
+-- | Transport-tagged upstream connection pool for a single configured target.
 data UpstreamPool
   = PoolUDP !UpstreamDef !UdpClientPool
   | PoolTCP !UpstreamDef !StreamClientPool
@@ -36,8 +46,10 @@ poolDef (PoolUDP d _) = d
 poolDef (PoolTCP d _) = d
 poolDef (PoolRadSec d _ _) = d
 
+-- | Thread-safe registry mapping each upstream 't:TargetId' to its live 'UpstreamPool'.
 newtype UpstreamPoolManager = UpstreamPoolManager (TVar (Map TargetId UpstreamPool))
 
+-- | Initialize an 't:UpstreamPoolManager' for the given list of upstream definitions.
 newUpstreamPoolManager :: [UpstreamDef] -> IO UpstreamPoolManager
 newUpstreamPoolManager defs = do
   pairs <- traverse (\d -> (udId d,) <$> openPoolWithTls Map.empty d) defs
@@ -77,6 +89,7 @@ closePool (PoolUDP _ p) = closeUdpClientPool p
 closePool (PoolTCP _ p) = closeStreamClientPool p
 closePool (PoolRadSec _ _ p) = closeStreamClientPool p
 
+-- | Close all managed upstream pools and clear the manager registry.
 closeUpstreamPoolManager :: UpstreamPoolManager -> IO ()
 closeUpstreamPoolManager (UpstreamPoolManager var) = do
   pools <- atomically $ do
@@ -85,6 +98,7 @@ closeUpstreamPoolManager (UpstreamPoolManager var) = do
     pure (Map.elems m)
   mapM_ closePool pools
 
+-- | Reconcile managed upstream pools against a new list of 't:UpstreamDef' entries.
 syncUpstreamPools :: UpstreamPoolManager -> [UpstreamDef] -> IO ()
 syncUpstreamPools mgr newDefs = syncUpstreamPoolsWithTls mgr newDefs Map.empty
 
@@ -127,6 +141,7 @@ syncUpstreamPoolsWithTls (UpstreamPoolManager var) newDefs tlsMap = do
   atomically $ writeTVar var (Map.fromList rebuilt)
   mapM_ closePool removed
 
+-- | Send a single-shot request to the named upstream target with a millisecond timeout.
 sendToUpstream ::
   UpstreamPoolManager ->
   TargetId ->
@@ -142,7 +157,7 @@ sendToUpstream (UpstreamPoolManager var) tid timeoutMs buildPkt = do
     Just (PoolRadSec _ _ p) -> sendViaStreamPool p timeoutMs buildPkt
 
 -- | Send a request to an upstream using an RFC 5080 'RetransmitPolicy'.
--- On UDP, preserves the exact 'PacketId' and 'Authenticator' across retransmits
+-- On UDP, preserves the exact 'PacketId' and @Authenticator@ across retransmits
 -- on the same socket slot so upstream RFC 5080 dedup caches recognize retries.
 -- Returns @(responsePacket, retransmitCount)@.
 sendToUpstreamWithRetransmit ::
@@ -160,6 +175,7 @@ sendToUpstreamWithRetransmit (UpstreamPoolManager var) tid policy onAttempt buil
     Just (PoolTCP _ p) -> sendViaStreamPoolWithRetransmit p policy onAttempt buildPkt
     Just (PoolRadSec _ _ p) -> sendViaStreamPoolWithRetransmit p policy onAttempt buildPkt
 
+-- | Return the current number of active socket/connection slots for the given upstream target.
 upstreamPoolSlotCount :: UpstreamPoolManager -> TargetId -> IO Int
 upstreamPoolSlotCount (UpstreamPoolManager var) tid = do
   mPool <- Map.lookup tid <$> readTVarIO var

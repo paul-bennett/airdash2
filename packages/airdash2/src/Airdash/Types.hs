@@ -1,5 +1,14 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- |
+-- Module      : Airdash.Types
+-- Description : Core domain types for listeners, clients, upstreams, policies, and auth backends
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Shared configuration and runtime domain types across Airdash2: identifiers,
+-- transport and listener role enumerations, TLS and RFC security hardening
+-- configs, multiplexing plans, policy decisions, health states, and user records.
 module Airdash.Types
   ( TargetId (..)
   , ClientId (..)
@@ -47,24 +56,29 @@ import GHC.Generics (Generic)
 import Network.Radius'.Types
 import Airdash.Retransmit (RetransmitPolicy (..), legacyRetriesPolicy)
 
+-- | Unique logical identifier for a configured upstream RADIUS target.
 newtype TargetId = TargetId {unTargetId :: Text}
   deriving stock (Eq, Ord, Show, Generic)
   deriving newtype (Hashable, FromJSON, ToJSON)
 
+-- | Unique logical identifier for a configured RADIUS client (NAS).
 newtype ClientId = ClientId {unClientId :: Text}
   deriving stock (Eq, Ord, Show, Generic)
   deriving newtype (Hashable, FromJSON, ToJSON)
 
+-- | Unique logical identifier for a registered local/external authentication backend.
 newtype BackendId = BackendId {unBackendId :: Text}
   deriving stock (Eq, Ord, Show, Generic)
   deriving newtype (Hashable, FromJSON, ToJSON)
 
+-- | Remote network peer address (IP literal or hostname and port).
 data PeerAddr = PeerAddr
   { paHost :: !Text
   , paPort :: !Int
   }
   deriving stock (Eq, Ord, Show, Generic)
 
+-- | Transport protocol used by a listener or upstream target.
 data TransportKind
   = TransportUDP
   | TransportTCP
@@ -85,6 +99,7 @@ instance ToJSON TransportKind where
   toJSON TransportTCP = toJSON ("tcp" :: Text)
   toJSON TransportRadSec = toJSON ("radsec" :: Text)
 
+-- | RADIUS listener role restricting which packet codes are accepted on a bound port.
 data ListenerRole
   = RoleAuth
   | RoleAcct
@@ -109,6 +124,7 @@ instance ToJSON ListenerRole where
   toJSON RoleCoA = toJSON ("coa" :: Text)
   toJSON RoleRadSec = toJSON ("radsec" :: Text)
 
+-- | TLS / mTLS certificate and verification configuration for RadSec (RFC 6614).
 data TlsConfig = TlsConfig
   { tlsCertFile :: !(Maybe FilePath)
   , tlsKeyFile :: !(Maybe FilePath)
@@ -129,6 +145,7 @@ instance FromJSON TlsConfig where
       <*> o .:? "insecure_skip_verify" .!= False
       <*> o .:? "server_name"
 
+-- | RFC 5997 @Status-Server@ active health probe configuration for an upstream target.
 data HealthCheckConfig = HealthCheckConfig
   { hcEnabled :: !Bool
   , hcIntervalMs :: !Int
@@ -138,6 +155,7 @@ data HealthCheckConfig = HealthCheckConfig
   }
   deriving stock (Eq, Show, Generic)
 
+-- | Default 't:HealthCheckConfig' (disabled, 5 s interval, 2 s timeout, 3 failures to mark dead, 2 successes to revive).
 defaultHealthCheckConfig :: HealthCheckConfig
 defaultHealthCheckConfig = HealthCheckConfig False 5000 2000 3 2
 
@@ -180,6 +198,7 @@ data SecurityConfig = SecurityConfig
   }
   deriving stock (Eq, Show, Generic)
 
+-- | Default 't:SecurityConfig' with Blast-RADIUS proxy-state protection, CoA replay window, and DoS caps enabled.
 defaultSecurityConfig :: SecurityConfig
 defaultSecurityConfig =
   SecurityConfig
@@ -230,6 +249,7 @@ instance ToJSON SecurityConfig where
       , "client_burst" .= secClientBurst sc
       ]
 
+-- | Configured RADIUS client (NAS) definition with IP/CIDR matcher and shared secret.
 data ClientDef = ClientDef
   { cdId :: !ClientId
   , cdName :: !Text
@@ -247,6 +267,8 @@ instance FromJSON ClientDef where
       <*> o .: "address"
       <*> (SharedSecret . TE.encodeUtf8 <$> o .: "secret")
 
+-- | Configured upstream RADIUS server target (UDP, TCP, or RadSec) with pooling,
+-- health probing, and RFC 5080 retransmission settings.
 data UpstreamDef = UpstreamDef
   { udId :: !TargetId
   , udHost :: !String
@@ -285,6 +307,8 @@ instance FromJSON UpstreamDef where
       <*> pure hc
       <*> o .:? "retransmit"
 
+-- | Resolve the effective 't:SharedSecret' for an upstream, defaulting to @"radsec"@
+-- for 'TransportRadSec' per RFC 6614 §3.4.3.
 upstreamSecret :: UpstreamDef -> SharedSecret
 upstreamSecret ud =
   case (udSecret ud, udTransport ud) of
@@ -301,6 +325,7 @@ effectiveRetransmitPolicy ud =
     Just rp -> rp
     Nothing -> legacyRetriesPolicy (udTimeoutMs ud) (udRetries ud)
 
+-- | Inbound decoded RADIUS request tagged with peer address, transport, and listener role.
 data IncomingRequest = IncomingRequest
   { irPeer :: !PeerAddr
   , irTransport :: !TransportKind
@@ -309,6 +334,7 @@ data IncomingRequest = IncomingRequest
   }
   deriving stock (Eq, Show, Generic)
 
+-- | Authenticated request metadata exposed to @RadiusM@ policies.
 data RequestContext = RequestContext
   { rcClient :: !ClientDef
   , rcPeer :: !PeerAddr
@@ -317,11 +343,13 @@ data RequestContext = RequestContext
   }
   deriving stock (Eq, Show, Generic)
 
+-- | Result of forwarding a request to a single upstream target (response + latency in ms, or error).
 data UpstreamOutcome
   = OutcomeOk !TargetId !Packet !Double
   | OutcomeErr !TargetId !Text
   deriving stock (Eq, Show, Generic)
 
+-- | Structured log severity level for telemetry emission.
 data LogLevel
   = LogDebug
   | LogInfo
@@ -405,6 +433,7 @@ data TargetHealth
   | TargetDead
   deriving stock (Eq, Ord, Show, Generic)
 
+-- | Return 'True' for positive RADIUS response codes ('AccessAccept', 'AccountingResponse', 'DisconnectAck', 'CoAAck').
 isPositiveResponse :: PacketCode -> Bool
 isPositiveResponse AccessAccept = True
 isPositiveResponse AccountingResponse = True
@@ -422,7 +451,7 @@ data UserRecord = UserRecord
   , urEnabled :: !Bool
   , urGroups :: ![Text]
   , urReplyAttrs :: !(Map Text Text)
-  -- ^ Authorization reply attributes (resolved via 'Dictionary').
+  -- ^ Authorization reply attributes (resolved via 't:Network.ProtoDict.Types.Dictionary').
   }
   deriving stock (Eq, Show, Generic)
 
@@ -466,7 +495,7 @@ data AuthOutcome
 -- | How a local authentication route verifies credentials against a backend.
 data AuthMode
   = AuthModeLookup
-  -- ^ Fetch 'UserRecord' via @LookupUser@ and verify PAP/CHAP purely in Haskell.
+  -- ^ Fetch 't:UserRecord' via @LookupUser@ and verify PAP/CHAP purely in Haskell.
   | AuthModeExternalVerify
   -- ^ Delegate verification via @VerifyExternal@ (e.g., LDAP simple bind or REST /verify).
   deriving stock (Eq, Ord, Show, Generic)
