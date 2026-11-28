@@ -1,5 +1,14 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- |
+-- Module      : Network.ProtoDict.Parser
+-- Description : Megaparsec parser for FreeRADIUS-style dictionary files
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Pure parser turning FreeRADIUS-compatible dictionary source text into raw
+-- 'Network.ProtoDict.Types.DictDecl' AST declarations, supporting standard,
+-- VSA, RFC 6929 extended/EVS/TLV, @$INCLUDE@, and @VALUE@ directives.
 module Network.ProtoDict.Parser
   ( parseDictionaryText
   , parseDataTypeSpec

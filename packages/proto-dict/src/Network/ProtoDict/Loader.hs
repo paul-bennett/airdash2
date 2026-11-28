@@ -1,5 +1,14 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- |
+-- Module      : Network.ProtoDict.Loader
+-- Description : Recursive filesystem loader for FreeRADIUS-style dictionaries
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Loads FreeRADIUS-style dictionary file trees from disk (or from the bundled
+-- RADIUS data files), resolving transitive @$INCLUDE@ and @$INCLUDE?@ directives
+-- with include-cycle detection.
 module Network.ProtoDict.Loader
   ( loadDictionary
   , loadDictionaryWithPaths
