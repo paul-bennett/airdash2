@@ -80,7 +80,7 @@ echo "=== [7/9] CoA fan-out (all_ack across UDP + RadSec) ==="
 echo ""
 
 echo "=== [8/9] RFC 5997 Status-Server hop-by-hop health check ==="
-"$CLIENT_BIN" -H 127.0.0.1 -P 1812 -s testing123 -c status-server -v
+"$CLIENT_BIN" -H 127.0.0.1 -P 1812 -s testing123 -c status-server -a "" -v
 echo ""
 
 echo "=== [9/9] Triggering trace-correlated OTLP warning logs in Loki ==="

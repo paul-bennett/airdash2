@@ -74,7 +74,7 @@ printf 'User-Name = alice@corp.example\nUser-Password = secret\n\nPacket-Type = 
 
 # 3. Customize RFC 5080 retransmission timers (IRT, MRT, retries, MRD, backoff, jitter)
 cabal run airdash2-client -- \
-  -H 127.0.0.1 -P 1812 -s testing123 -c status-server \
+  -H 127.0.0.1 -P 1812 -s testing123 -c status-server -a "" \
   --timeout 1000 --max-timeout 8000 --retries 4 --max-duration 20000 --backoff 2.0 --jitter 0.1 -v
 
 # 4. Send over RadSec TLS/TCP (RFC 6614; defaults to port 2083 & secret "radsec")
