@@ -31,9 +31,9 @@ Airdash2 is structured as a multi-package Cabal project (`cabal.project`) consis
 ## Building, Testing & Benchmarking
 
 ### Requirements
-- **GHC 9.10–9.14** (`base` `4.20`–`4.22`, `GHC2021` + `DerivingStrategies`) — recommended via [GHCup](https://www.haskell.org/ghcup/) (e.g. `ghcup install ghc 9.10 && ghcup set ghc 9.10`).
+- **GHC 9.10–9.12** (`base` `4.20`–`4.21`, `GHC2021` + `DerivingStrategies`) — recommended via [GHCup](https://www.haskell.org/ghcup/) (e.g. `ghcup install ghc 9.10 && ghcup set ghc 9.10`).
   - *Lower bound:* Although the `.cabal` files declare `base >= 4.17 && < 5`, the `airdash2` package relies on `Prelude.foldl'` (added in `base-4.20` / GHC 9.10), so GHC 9.4–9.8 require explicit `Data.Foldable (foldl')` imports.
-  - *Upper bound:* Direct and transitive PVP bounds (`ram`, `aeson`, `cborg`/`serialise` via `tls`, and `hedgehog`/`tasty-hedgehog`) currently cap the build at `base < 4.23` (GHC 9.14) without `--allow-newer`.
+  - *Upper bound (why GHC 9.14 is off-limits for now):* Transitive dependencies `cborg-0.2.10.0` (`base < 4.22`, `containers < 0.8`) and `serialise-0.2.6.1` (`base < 4.22`, `containers < 0.8`, `time < 1.15`) — pulled in by `tls` — have not yet published GHC 9.14 (`base-4.22`) bounds to Hackage ([well-typed/cborg#373](https://github.com/well-typed/cborg/issues/373)), so `cabal build all` without `--allow-newer` is currently capped at GHC 9.12.
 - **Cabal 3.10+** (`cabal-version: 3.0`).
 - **System dependencies:** `openssl` CLI (used by RadSec integration tests and `demo/` cert generation) plus standard GHC/Cabal C libraries (`gmp`, `ffi`, `zlib`).
 
