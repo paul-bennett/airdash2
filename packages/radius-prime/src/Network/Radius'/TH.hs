@@ -1,6 +1,16 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TemplateHaskellQuotes #-}
 
+-- |
+-- Module      : Network.Radius'.TH
+-- Description : Template Haskell compile-time RADIUS dictionary binding generator
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Loads FreeRADIUS-style dictionaries at compile time via Template Haskell,
+-- tracks transitive source files for incremental recompilation, lifts the
+-- compiled 't:Dictionary', and generates typed getter, setter, mutator, and
+-- enumerated @VALUE@ bindings.
 module Network.Radius'.TH
   ( CodegenOptions (..)
   , defaultCodegenOptions
@@ -46,13 +56,18 @@ import Network.ProtoDict
 import Network.Radius'.Attribute
 import Network.Radius'.Types
 
+-- | Configuration options controlling Template Haskell dictionary binding generation.
 data CodegenOptions = CodegenOptions
   { cgDictBindingName :: !String
+  -- ^ Haskell identifier name for the lifted 't:Dictionary' binding (default @"radiusDictionary"@).
   , cgIncludeValues :: !Bool
+  -- ^ Whether to emit @val<Attr><Val>@ constants and @<attr>Name@ lookup functions for @VALUE@ enums.
   , cgSearchPaths :: ![FilePath]
+  -- ^ Additional fallback directories searched when resolving @$INCLUDE@ directives.
   }
   deriving stock (Eq, Show)
 
+-- | Default 't:CodegenOptions' emitting @"radiusDictionary"@ and all @VALUE@ bindings.
 defaultCodegenOptions :: CodegenOptions
 defaultCodegenOptions =
   CodegenOptions
@@ -63,7 +78,7 @@ defaultCodegenOptions =
 
 -- | Read a FreeRADIUS-style dictionary file (plus all transitive @$INCLUDE@s)
 -- at compile time, register every source file via 'addDependentFile', lift the
--- compiled 'Dictionary', and generate typed bindings:
+-- compiled 't:Dictionary', and generate typed bindings:
 --
 --   * @attr<Name> :: AttrDef@
 --   * @get<Name> :: Packet -> Either CodecError (Maybe <Type>)@
@@ -76,6 +91,7 @@ defaultCodegenOptions =
 generateDictionaryBindings :: FilePath -> Q [Dec]
 generateDictionaryBindings = generateDictionaryBindingsWith defaultCodegenOptions
 
+-- | Like 'generateDictionaryBindings', parameterized by custom 't:CodegenOptions'.
 generateDictionaryBindingsWith :: CodegenOptions -> FilePath -> Q [Dec]
 generateDictionaryBindingsWith opts entryPath = do
   res <- runIO (loadDictionaryWithPaths (cgSearchPaths opts) entryPath)
@@ -284,82 +300,102 @@ lowerFirst (c : cs) = toLower c : cs
 
 -- Runtime helpers called by generated TH bindings
 
+-- | Runtime helper for generated @get<Attr>@ bindings: decode and unwrap the first matching attribute.
 thGetFirst :: (AttrValue -> Either CodecError a) -> Dictionary -> AttrDef -> Packet -> Either CodecError (Maybe a)
 thGetFirst unwrap dict def pkt = do
   mAv <- getAttrDef dict def pkt
   traverse unwrap mAv
 
+-- | Runtime helper for generated @get<Attr>s@ bindings: decode and unwrap all matching attributes.
 thGetAll :: (AttrValue -> Either CodecError a) -> Dictionary -> AttrDef -> Packet -> Either CodecError [a]
 thGetAll unwrap dict def pkt = do
   avs <- getAttrsDef dict def pkt
   traverse unwrap avs
 
+-- | Runtime helper for generated @set<Attr>@ bindings: wrap and replace all occurrences of an attribute.
 thSetAttr :: (a -> AttrValue) -> Dictionary -> AttrDef -> a -> Packet -> Either CodecError Packet
 thSetAttr wrap dict def val = setAttrDef dict def (wrap val)
 
+-- | Runtime helper for generated @add<Attr>@ bindings: wrap and append an occurrence of an attribute.
 thAddAttr :: (a -> AttrValue) -> Dictionary -> AttrDef -> a -> Packet -> Either CodecError Packet
 thAddAttr wrap dict def val = addAttrDef dict def (wrap val)
 
+-- | Runtime helper for generated @delete<Attr>@ bindings: remove all occurrences of an attribute.
 thDeleteAttr :: Dictionary -> AttrDef -> Packet -> Packet
 thDeleteAttr = deleteAttrDef
 
+-- | Runtime helper for generated @<attr>Name@ bindings: resolve a numeric enum value to its symbolic name.
 thLookupValueName :: Dictionary -> Text -> Word32 -> Maybe Text
 thLookupValueName dict attrN w = Network.ProtoDict.lookupValueName attrN (fromIntegral w) dict
 
+-- | Unwrap a 'ValText' attribute value.
 unwrapText :: AttrValue -> Either CodecError Text
 unwrapText (ValText t) = Right t
 unwrapText other = Left (CodecTypeMismatch "Text" (T.pack (show other)))
 
+-- | Unwrap a 'ValOctets' attribute value.
 unwrapOctets :: AttrValue -> Either CodecError ByteString
 unwrapOctets (ValOctets bs) = Right bs
 unwrapOctets other = Left (CodecTypeMismatch "ByteString" (T.pack (show other)))
 
+-- | Unwrap a 'ValWord32' or 'ValTime' attribute value.
 unwrapWord32 :: AttrValue -> Either CodecError Word32
 unwrapWord32 (ValWord32 w) = Right w
 unwrapWord32 (ValTime w) = Right w
 unwrapWord32 other = Left (CodecTypeMismatch "Word32" (T.pack (show other)))
 
+-- | Unwrap a 'ValWord64' or 'ValIFID' attribute value.
 unwrapWord64 :: AttrValue -> Either CodecError Word64
 unwrapWord64 (ValWord64 w) = Right w
 unwrapWord64 (ValIFID w) = Right w
 unwrapWord64 other = Left (CodecTypeMismatch "Word64" (T.pack (show other)))
 
+-- | Unwrap a 'ValInt32' attribute value.
 unwrapInt32 :: AttrValue -> Either CodecError Int32
 unwrapInt32 (ValInt32 i) = Right i
 unwrapInt32 other = Left (CodecTypeMismatch "Int32" (T.pack (show other)))
 
+-- | Unwrap a 'ValWord16' attribute value.
 unwrapWord16 :: AttrValue -> Either CodecError Word16
 unwrapWord16 (ValWord16 w) = Right w
 unwrapWord16 other = Left (CodecTypeMismatch "Word16" (T.pack (show other)))
 
+-- | Unwrap a 'ValWord8' attribute value.
 unwrapWord8 :: AttrValue -> Either CodecError Word8
 unwrapWord8 (ValWord8 w) = Right w
 unwrapWord8 other = Left (CodecTypeMismatch "Word8" (T.pack (show other)))
 
+-- | Unwrap a 'ValIPv4' attribute value.
 unwrapIPv4 :: AttrValue -> Either CodecError IPv4
 unwrapIPv4 (ValIPv4 ip) = Right ip
 unwrapIPv4 other = Left (CodecTypeMismatch "IPv4" (T.pack (show other)))
 
+-- | Unwrap a 'ValIPv4Prefix' attribute value.
 unwrapIPv4Prefix :: AttrValue -> Either CodecError IPv4Prefix
 unwrapIPv4Prefix (ValIPv4Prefix p) = Right p
 unwrapIPv4Prefix other = Left (CodecTypeMismatch "IPv4Prefix" (T.pack (show other)))
 
+-- | Unwrap a 'ValIPv6' attribute value.
 unwrapIPv6 :: AttrValue -> Either CodecError IPv6
 unwrapIPv6 (ValIPv6 ip) = Right ip
 unwrapIPv6 other = Left (CodecTypeMismatch "IPv6" (T.pack (show other)))
 
+-- | Unwrap a 'ValIPv6Prefix' attribute value.
 unwrapIPv6Prefix :: AttrValue -> Either CodecError IPv6Prefix
 unwrapIPv6Prefix (ValIPv6Prefix p) = Right p
 unwrapIPv6Prefix other = Left (CodecTypeMismatch "IPv6Prefix" (T.pack (show other)))
 
+-- | Unwrap a 'ValEther' MAC address attribute value.
 unwrapMacAddr :: AttrValue -> Either CodecError MacAddr
 unwrapMacAddr (ValEther m) = Right m
 unwrapMacAddr other = Left (CodecTypeMismatch "MacAddr" (T.pack (show other)))
 
+-- | Unwrap a 'ValTlv' attribute value.
 unwrapTlv :: AttrValue -> Either CodecError [TlvEntry]
 unwrapTlv (ValTlv ts) = Right ts
 unwrapTlv other = Left (CodecTypeMismatch "[TlvEntry]" (T.pack (show other)))
 
+-- | Unwrap an RFC 2868 'ValTagged' value (defaulting untagged values to tag @0@) using an inner unwrapper.
 unwrapTagged :: (AttrValue -> Either CodecError a) -> AttrValue -> Either CodecError (Word8, a)
 unwrapTagged inner (ValTagged t v) = (t,) <$> inner v
 unwrapTagged inner v = (0,) <$> inner v

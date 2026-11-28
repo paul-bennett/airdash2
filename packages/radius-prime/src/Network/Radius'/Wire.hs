@@ -1,5 +1,14 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- |
+-- Module      : Network.Radius'.Wire
+-- Description : Zero-copy RADIUS wire framing, VSA, concat, and big-endian codecs
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Low-level RFC 2865 / RFC 2869 wire framing for RADIUS packets, Vendor-Specific
+-- Attributes (Attr 26), concatenated multi-AVP values, and big-endian integer
+-- serialization helpers.
 module Network.Radius'.Wire
   ( -- * Wire Constants
     minPacketLength
@@ -41,12 +50,15 @@ import Data.Word (Word16, Word32, Word64, Word8)
 import Network.ProtoDict.Types (VendorFormat (..))
 import Network.Radius'.Types
 
+-- | Minimum valid RADIUS packet size in octets (RFC 2865 §3 header size: @20@).
 minPacketLength :: Int
 minPacketLength = 20
 
+-- | Maximum valid RADIUS packet size in octets (RFC 2865 §3: @4096@).
 maxPacketLength :: Int
 maxPacketLength = 4096
 
+-- | Maximum payload length of a single AVP value in octets (@255 - 2 = 253@).
 maxAvpValueLength :: Int
 maxAvpValueLength = 253
 
@@ -99,7 +111,7 @@ decodeAvps bs off
   where
     total = BS.length bs
 
--- | Encode a 'Packet' with full validation.
+-- | Encode a 't:Packet' with full validation.
 encodePacketStrict :: Packet -> Either CodecError ByteString
 encodePacketStrict pkt
   | BS.length (unAuthenticator (pktAuthenticator pkt)) /= 16 =
@@ -142,11 +154,13 @@ encodePacketUnsafe totalLen pkt =
         <> B.word8 (fromIntegral (BS.length val + 2))
         <> B.byteString val
 
+-- | Extract the leading 4-byte IANA enterprise ID from a Vendor-Specific (Attr 26) body.
 extractVsaVendorId :: ByteString -> Maybe Word32
 extractVsaVendorId bs
   | BS.length bs < 4 = Nothing
   | otherwise = Just (getWord32BE bs 0)
 
+-- | Decode a Vendor-Specific (Attr 26) value into @(vendorId, [(subType, subValue)])@ using the vendor's 't:VendorFormat'.
 decodeVsa :: VendorFormat -> ByteString -> Either CodecError (Word32, [(Word32, ByteString)])
 decodeVsa fmt bs
   | BS.length bs < 4 = Left (CodecInvalidVsa "VSA shorter than 4-byte vendor ID")
@@ -181,6 +195,7 @@ decodeVsaSubs fmt bs off
   where
     total = BS.length bs
 
+-- | Encode a single vendor sub-attribute into a Vendor-Specific (Attr 26) 't:RawAvp'.
 encodeVsa :: VendorFormat -> Word32 -> Word32 -> ByteString -> Either CodecError RawAvp
 encodeVsa fmt vid vType val = do
   let tLen = fromIntegral (vfTypeLen fmt) :: Int
@@ -210,6 +225,7 @@ writeBEUint 2 w = Right (B.word16BE (fromIntegral w))
 writeBEUint 4 w = Right (B.word32BE w)
 writeBEUint n _ = Left (CodecInvalidVsa ("Unsupported VSA integer width: " <> T.pack (show n)))
 
+-- | Split an arbitrary-length payload into 253-octet RFC 2869 concatenated 't:RawAvp' chunks.
 splitConcat :: Word8 -> ByteString -> [RawAvp]
 splitConcat ty payload
   | BS.null payload = [RawAvp ty BS.empty]
@@ -221,17 +237,20 @@ splitConcat ty payload
           let (chunk, rest) = BS.splitAt maxAvpValueLength bs
            in RawAvp ty chunk : go rest
 
+-- | Reassemble all occurrences of the given attribute type code in order into a single 'ByteString'.
 reassembleConcat :: Word8 -> [RawAvp] -> Maybe ByteString
 reassembleConcat ty avps =
   case [v | RawAvp t v <- avps, t == ty] of
     [] -> Nothing
     chunks -> Just (BS.concat chunks)
 
+-- | Read an unsigned 16-bit big-endian integer starting at the given byte offset.
 getWord16BE :: ByteString -> Int -> Word16
 getWord16BE bs i =
   (fromIntegral (BS.index bs i) `shiftL` 8)
     .|. fromIntegral (BS.index bs (i + 1))
 
+-- | Read an unsigned 32-bit big-endian integer starting at the given byte offset.
 getWord32BE :: ByteString -> Int -> Word32
 getWord32BE bs i =
   (fromIntegral (BS.index bs i) `shiftL` 24)
@@ -239,11 +258,13 @@ getWord32BE bs i =
     .|. (fromIntegral (BS.index bs (i + 2)) `shiftL` 8)
     .|. fromIntegral (BS.index bs (i + 3))
 
+-- | Read an unsigned 64-bit big-endian integer starting at the given byte offset.
 getWord64BE :: ByteString -> Int -> Word64
 getWord64BE bs i =
   (fromIntegral (getWord32BE bs i) `shiftL` 32)
     .|. fromIntegral (getWord32BE bs (i + 4))
 
+-- | Encode a 'Word16' as a 2-octet big-endian 'ByteString'.
 putWord16BE :: Word16 -> ByteString
 putWord16BE w =
   BS.pack
@@ -251,6 +272,7 @@ putWord16BE w =
     , fromIntegral (w .&. 0xff)
     ]
 
+-- | Encode a 'Word32' as a 4-octet big-endian 'ByteString'.
 putWord32BE :: Word32 -> ByteString
 putWord32BE w =
   BS.pack
@@ -260,6 +282,7 @@ putWord32BE w =
     , fromIntegral (w .&. 0xff)
     ]
 
+-- | Encode a 'Word64' as an 8-octet big-endian 'ByteString'.
 putWord64BE :: Word64 -> ByteString
 putWord64BE w =
   putWord32BE (fromIntegral (w `shiftR` 32)) <> putWord32BE (fromIntegral (w .&. 0xffffffff))

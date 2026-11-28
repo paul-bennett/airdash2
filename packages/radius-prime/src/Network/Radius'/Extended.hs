@@ -1,5 +1,14 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- |
+-- Module      : Network.Radius'.Extended
+-- Description : RFC 6929 Extended, Long-Extended, EVS, and recursive TLV framing
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Pure wire encoders and decoders for RFC 6929 Short Extended (types 241–244),
+-- Long Extended (types 245–246 with @M@-bit fragmentation), Extended-Vendor-Specific
+-- (EVS), and bounded-depth nested TLV attribute payloads.
 module Network.Radius'.Extended
   ( -- * RFC 6929 Extended & Long-Extended Framing
     isShortExtended
@@ -14,6 +23,7 @@ module Network.Radius'.Extended
   , decodeTlvEntries
   , encodeNestedTlv
   , decodeNestedTlv
+  , maxTlvNestingDepth
   , NestedTlv (..)
   ) where
 
@@ -36,7 +46,7 @@ isLongExtended :: Word8 -> Bool
 isLongExtended t = t == 245 || t == 246
 
 -- | Encode a Short Extended (241..244) or Long Extended (245..246, auto-fragmented
--- using the RFC 6929 M-bit @0x80@) attribute into one or more 'RawAvp's.
+-- using the RFC 6929 M-bit @0x80@) attribute into one or more 't:RawAvp's.
 encodeExtendedAvp :: Word8 -> Word8 -> ByteString -> Either CodecError [RawAvp]
 encodeExtendedAvp extCode extType val
   | isShortExtended extCode =
@@ -123,7 +133,7 @@ encodeTlvEntries entries = do
       | BS.length val > 253 = Left (CodecInvalidTlv ("TLV child value exceeds 253 bytes for type " <> T.pack (show ty)))
       | otherwise = Right (B.word8 ty <> B.word8 (fromIntegral (BS.length val + 2)) <> B.byteString val)
 
--- | Decode an RFC 6929 TLV container body into its immediate 'TlvEntry' children.
+-- | Decode an RFC 6929 TLV container body into its immediate 't:TlvEntry' children.
 decodeTlvEntries :: ByteString -> Either CodecError [TlvEntry]
 decodeTlvEntries bs = go 0
   where
@@ -147,6 +157,7 @@ data NestedTlv
   | TlvNode !Word8 ![NestedTlv]
   deriving stock (Eq, Ord, Show)
 
+-- | Recursively encode a 'NestedTlv' tree into a single wire-ready 't:TlvEntry'.
 encodeNestedTlv :: NestedTlv -> Either CodecError TlvEntry
 encodeNestedTlv (TlvLeaf ty val) = Right (TlvEntry ty val)
 encodeNestedTlv (TlvNode ty children) = do

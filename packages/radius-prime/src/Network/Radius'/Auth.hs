@@ -1,5 +1,13 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- |
+-- Module      : Network.Radius'.Auth
+-- Description : Pure PAP, CHAP, and stored password hash verification
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Pure, constant-time RFC 2865 §5.2 PAP and §5.3 CHAP credential verification
+-- helpers together with SHA-256 / salted-SHA-256 stored password hash checks.
 module Network.Radius'.Auth
   ( -- * Pure PAP Authentication (RFC 2865 §5.2)
     extractPapPassword
@@ -29,7 +37,7 @@ import Network.Radius'.Types
 import Numeric (showHex)
 
 -- | Decrypt and extract the cleartext PAP @User-Password@ (Attr 2) from an
--- @Access-Request@ packet using the dictionary and client 'SharedSecret'.
+-- @Access-Request@ packet using the dictionary and client 't:SharedSecret'.
 extractPapPassword ::
   Dictionary ->
   SharedSecret ->

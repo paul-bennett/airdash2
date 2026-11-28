@@ -1,5 +1,14 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- |
+-- Module      : Network.Radius'.Types
+-- Description : Core RADIUS packet, RFC 8044 value, and error types
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Core lossless RADIUS wire packet representation, packet code classification
+-- helpers (RFC 2865, 2866, 5176, 5997), RFC 8044 typed attribute values and
+-- IP/MAC primitives, and codec/cryptography error types.
 module Network.Radius'.Types
   ( -- * Packet Codes (RFC 2865, 2866, 5176, 5997)
     PacketCode (..)
@@ -53,6 +62,7 @@ import GHC.Generics (Generic)
 import Network.ProtoDict.Types (AttrDef, AttrOid, EncryptMethod)
 import Numeric (readHex)
 
+-- | RADIUS packet type code (RFC 2865, RFC 2866, RFC 5176, RFC 5997).
 data PacketCode
   = AccessRequest -- ^ 1
   | AccessAccept -- ^ 2
@@ -68,9 +78,10 @@ data PacketCode
   | CoARequest -- ^ 43 (RFC 5176)
   | CoAAck -- ^ 44 (RFC 5176)
   | CoANak -- ^ 45 (RFC 5176)
-  | UnknownCode !Word8
+  | UnknownCode !Word8 -- ^ Unrecognized or experimental wire code
   deriving stock (Eq, Ord, Show, Generic)
 
+-- | Convert a 'PacketCode' to its 1-octet wire value.
 codeToWord8 :: PacketCode -> Word8
 codeToWord8 AccessRequest = 1
 codeToWord8 AccessAccept = 2
@@ -88,6 +99,7 @@ codeToWord8 CoAAck = 44
 codeToWord8 CoANak = 45
 codeToWord8 (UnknownCode c) = c
 
+-- | Decode a 1-octet wire packet code into a 'PacketCode'.
 word8ToCode :: Word8 -> PacketCode
 word8ToCode 1 = AccessRequest
 word8ToCode 2 = AccessAccept
@@ -105,6 +117,7 @@ word8ToCode 44 = CoAAck
 word8ToCode 45 = CoANak
 word8ToCode c = UnknownCode c
 
+-- | Return 'True' if the 'PacketCode' represents a client-originated request.
 isRequestCode :: PacketCode -> Bool
 isRequestCode AccessRequest = True
 isRequestCode AccountingRequest = True
@@ -113,6 +126,7 @@ isRequestCode DisconnectRequest = True
 isRequestCode CoARequest = True
 isRequestCode _ = False
 
+-- | Return 'True' if the 'PacketCode' represents a server-originated response.
 isResponseCode :: PacketCode -> Bool
 isResponseCode AccessAccept = True
 isResponseCode AccessReject = True
@@ -124,12 +138,15 @@ isResponseCode CoAAck = True
 isResponseCode CoANak = True
 isResponseCode _ = False
 
+-- | Return 'True' for request codes whose Request Authenticator is computed as
+-- @MD5(Code + ID + Len + 16*0x00 + Attrs + Secret)@ (RFC 2866 / RFC 5176).
 usesZeroAuthRequestHash :: PacketCode -> Bool
 usesZeroAuthRequestHash AccountingRequest = True
 usesZeroAuthRequestHash DisconnectRequest = True
 usesZeroAuthRequestHash CoARequest = True
 usesZeroAuthRequestHash _ = False
 
+-- | Valid response 'PacketCode's permitted for a given request code.
 expectedResponseCodes :: PacketCode -> [PacketCode]
 expectedResponseCodes AccessRequest = [AccessAccept, AccessReject, AccessChallenge]
 expectedResponseCodes AccountingRequest = [AccountingResponse]
@@ -138,15 +155,18 @@ expectedResponseCodes DisconnectRequest = [DisconnectAck, DisconnectNak]
 expectedResponseCodes CoARequest = [CoAAck, CoANak]
 expectedResponseCodes _ = []
 
+-- | 1-octet RADIUS packet identifier (@0..255@) used to correlate requests and responses.
 type PacketId = Word8
 
 -- | 16-octet RADIUS Request or Response Authenticator.
 newtype Authenticator = Authenticator {unAuthenticator :: ByteString}
   deriving stock (Eq, Ord, Show, Generic)
 
+-- | All-zero 16-octet 't:Authenticator' used during RFC 2866 / RFC 5176 request hashing.
 zeroAuthenticator :: Authenticator
 zeroAuthenticator = Authenticator (BS.replicate 16 0)
 
+-- | Smart constructor validating that an 't:Authenticator' is exactly 16 octets long.
 mkAuthenticator :: ByteString -> Either CodecError Authenticator
 mkAuthenticator bs
   | BS.length bs == 16 = Right (Authenticator bs)
@@ -180,27 +200,32 @@ data Packet = Packet
 
 -- RFC 8044 typed network & structured values
 
+-- | IPv4 address stored as a host-order 'Word32' (RFC 8044 §3.8).
 newtype IPv4 = IPv4 {unIPv4 :: Word32}
   deriving stock (Eq, Ord, Generic)
 
 instance Show IPv4 where
   show (IPv4 w) = T.unpack (formatIPv4 w)
 
+-- | IPv6 address stored as a 16-octet big-endian 'ByteString' (RFC 8044 §3.9).
 newtype IPv6 = IPv6 {unIPv6 :: ByteString}
   deriving stock (Eq, Ord, Show, Generic)
 
+-- | IPv4 CIDR prefix pairing a prefix bit length with an 't:IPv4' address (RFC 8044 §3.11).
 data IPv4Prefix = IPv4Prefix
   { ip4PrefixLen :: !Word8
   , ip4PrefixAddr :: !IPv4
   }
   deriving stock (Eq, Ord, Show, Generic)
 
+-- | IPv6 CIDR prefix pairing a prefix bit length with up to 16 prefix octets (RFC 8044 §3.12).
 data IPv6Prefix = IPv6Prefix
   { ip6PrefixLen :: !Word8
   , ip6PrefixBytes :: !ByteString
   }
   deriving stock (Eq, Ord, Show, Generic)
 
+-- | 6-octet IEEE 802 MAC address (RFC 8044 @ether@).
 newtype MacAddr = MacAddr {unMacAddr :: ByteString}
   deriving stock (Eq, Ord, Show, Generic)
 
@@ -237,6 +262,7 @@ data DecodedAvp
   | DecodedUnknown !RawAvp
   deriving stock (Eq, Show, Generic)
 
+-- | Construct an 't:IPv4' address from four dotted-quad octets @(a, b, c, d)@.
 ipv4FromOctets :: Word8 -> Word8 -> Word8 -> Word8 -> IPv4
 ipv4FromOctets a b c d =
   IPv4 $
@@ -245,6 +271,7 @@ ipv4FromOctets a b c d =
       .|. (fromIntegral c `shiftL` 8)
       .|. fromIntegral d
 
+-- | Decompose a big-endian 'Word32' IPv4 value into its four octets.
 ipv4ToOctets :: Word32 -> (Word8, Word8, Word8, Word8)
 ipv4ToOctets w =
   ( fromIntegral (w `shiftR` 24 .&. 0xff)
@@ -253,11 +280,13 @@ ipv4ToOctets w =
   , fromIntegral (w .&. 0xff)
   )
 
+-- | Format a 'Word32' IPv4 address as dotted-decimal text (e.g. @"192.0.2.1"@).
 formatIPv4 :: Word32 -> Text
 formatIPv4 w =
   let (a, b, c, d) = ipv4ToOctets w
    in T.intercalate "." (map (T.pack . show) [a, b, c, d])
 
+-- | Parse a dotted-decimal IPv4 address string into an 't:IPv4'.
 parseIPv4 :: Text -> Maybe IPv4
 parseIPv4 t =
   case T.splitOn "." (T.strip t) of
@@ -272,7 +301,7 @@ parseIPv4 t =
 
 -- | Parse an RFC 4291 IPv6 address (supporting @::@ compression, leading zeros,
 -- optional @%zone@ suffix, and IPv4-mapped tails such as @::ffff:192.0.2.1@)
--- into a canonical 16-byte 'IPv6'.
+-- into a canonical 16-byte 't:IPv6'.
 parseIPv6 :: Text -> Maybe IPv6
 parseIPv6 raw =
   let stripped = T.takeWhile (/= '%') (T.strip raw)
@@ -318,7 +347,7 @@ parseIPv6 raw =
     groupsToIPv6 gs =
       IPv6 (BS.pack (concatMap (\w -> [fromIntegral (w `shiftR` 8), fromIntegral (w .&. 0xff)]) gs))
 
--- | Convert a 16-byte 'IPv6' into big-endian @(high64, low64)@ for fast prefix masking.
+-- | Convert a 16-byte 't:IPv6' into big-endian @(high64, low64)@ for fast prefix masking.
 ipv6ToWord64Pair :: IPv6 -> (Word64, Word64)
 ipv6ToWord64Pair (IPv6 bs)
   | BS.length bs /= 16 = (0, 0)
@@ -334,6 +363,7 @@ ipv6ToWord64Pair (IPv6 bs)
         .|. (fromIntegral (BS.index bs (off + 6)) `shiftL` 8)
         .|. fromIntegral (BS.index bs (off + 7))
 
+-- | Wire framing and attribute encoding/decoding errors.
 data CodecError
   = CodecPacketTooShort !Int
   | CodecPacketTooLong !Int
@@ -353,6 +383,7 @@ data CodecError
   | CodecCryptoError !CryptoError
   deriving stock (Eq, Show)
 
+-- | Cryptographic verification, encryption, and re-keying errors.
 data CryptoError
   = CryptoInvalidAuthenticatorLength !Int
   | CryptoMissingMessageAuthenticator

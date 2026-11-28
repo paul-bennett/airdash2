@@ -1,5 +1,14 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- |
+-- Module      : Network.Radius'.Attribute
+-- Description : Dictionary-driven RADIUS attribute accessors, mutators, and RFC 8044 codecs
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Dictionary-driven API for reading, writing, deleting, formatting, and parsing
+-- typed RADIUS attributes across standard, VSA, RFC 6929 Extended/EVS/TLV,
+-- RFC 2868 tagged, and RFC 2869 concatenated encodings.
 module Network.Radius'.Attribute
   ( -- * Dictionary-Driven Generic Attribute Accessors
     getAttr
@@ -45,30 +54,35 @@ import Network.Radius'.Extended
 import Network.Radius'.Types
 import Network.Radius'.Wire
 
+-- | Decode the first occurrence of an attribute identified by 'AttrOid'.
 getAttr :: Dictionary -> AttrOid -> Packet -> Either CodecError (Maybe AttrValue)
 getAttr dict oid pkt =
   case lookupByOid oid dict of
     Nothing -> Left (CodecOidNotFoundInDict oid)
     Just def -> getAttrDef dict def pkt
 
+-- | Decode all occurrences of an attribute identified by 'AttrOid'.
 getAttrs :: Dictionary -> AttrOid -> Packet -> Either CodecError [AttrValue]
 getAttrs dict oid pkt =
   case lookupByOid oid dict of
     Nothing -> Left (CodecOidNotFoundInDict oid)
     Just def -> getAttrsDef dict def pkt
 
+-- | Decode the first occurrence of an attribute looked up by case-insensitive name.
 getAttrByName :: Dictionary -> Text -> Packet -> Either CodecError (Maybe AttrValue)
 getAttrByName dict name pkt =
   case lookupByName name dict of
     Nothing -> Left (CodecAttrNotFoundInDict name)
     Just def -> getAttrDef dict def pkt
 
+-- | Decode all occurrences of an attribute looked up by case-insensitive name.
 getAttrsByName :: Dictionary -> Text -> Packet -> Either CodecError [AttrValue]
 getAttrsByName dict name pkt =
   case lookupByName name dict of
     Nothing -> Left (CodecAttrNotFoundInDict name)
     Just def -> getAttrsDef dict def pkt
 
+-- | Decode the first occurrence of an attribute using a pre-resolved 't:AttrDef'.
 getAttrDef :: Dictionary -> AttrDef -> Packet -> Either CodecError (Maybe AttrValue)
 getAttrDef dict def pkt = do
   vals <- getAttrsDef dict def pkt
@@ -76,12 +90,13 @@ getAttrDef dict def pkt = do
     (v : _) -> Just v
     [] -> Nothing
 
+-- | Decode all occurrences of an attribute using a pre-resolved 't:AttrDef'.
 getAttrsDef :: Dictionary -> AttrDef -> Packet -> Either CodecError [AttrValue]
 getAttrsDef dict def pkt = do
   rawVals <- extractRawValues dict def (pktAvps pkt)
   traverse (decodeAttrValue def) rawVals
 
--- | Decode all AVPs in a packet using the 'Dictionary', preserving unknown
+-- | Decode all AVPs in a packet using the 't:Dictionary', preserving unknown
 -- or undecodable AVPs losslessly as 'DecodedUnknown'.
 decodeAllAttrs :: Dictionary -> Packet -> [DecodedAvp]
 decodeAllAttrs dict pkt = concatMap decodeOne (pktAvps pkt)
@@ -113,6 +128,7 @@ decodeAllAttrs dict pkt = concatMap decodeOne (pktAvps pkt)
               [either (const (DecodedUnknown avp)) (DecodedKnown def) (decodeAttrValue def body)]
             Nothing -> [DecodedUnknown avp]
 
+-- | Extract raw wire value payloads matching an 't:AttrDef' from a list of 't:RawAvp's.
 extractRawValues :: Dictionary -> AttrDef -> [RawAvp] -> Either CodecError [ByteString]
 extractRawValues dict def avps =
   case adOid def of
@@ -146,42 +162,49 @@ extractRawValues dict def avps =
     CustomOid _ ->
       Right []
 
+-- | Replace all occurrences of an attribute identified by 'AttrOid' with a new value.
 setAttr :: Dictionary -> AttrOid -> AttrValue -> Packet -> Either CodecError Packet
 setAttr dict oid val pkt =
   case lookupByOid oid dict of
     Nothing -> Left (CodecOidNotFoundInDict oid)
     Just def -> setAttrDef dict def val pkt
 
+-- | Append an encoded occurrence of an attribute identified by 'AttrOid' to a packet.
 addAttr :: Dictionary -> AttrOid -> AttrValue -> Packet -> Either CodecError Packet
 addAttr dict oid val pkt =
   case lookupByOid oid dict of
     Nothing -> Left (CodecOidNotFoundInDict oid)
     Just def -> addAttrDef dict def val pkt
 
+-- | Remove all occurrences of an attribute identified by 'AttrOid' from a packet.
 deleteAttr :: Dictionary -> AttrOid -> Packet -> Packet
 deleteAttr dict oid pkt =
   case lookupByOid oid dict of
     Nothing -> pkt
     Just def -> deleteAttrDef dict def pkt
 
+-- | Replace all occurrences of an attribute looked up by case-insensitive name.
 setAttrByName :: Dictionary -> Text -> AttrValue -> Packet -> Either CodecError Packet
 setAttrByName dict name val pkt =
   case lookupByName name dict of
     Nothing -> Left (CodecAttrNotFoundInDict name)
     Just def -> setAttrDef dict def val pkt
 
+-- | Append an encoded occurrence of an attribute looked up by case-insensitive name.
 addAttrByName :: Dictionary -> Text -> AttrValue -> Packet -> Either CodecError Packet
 addAttrByName dict name val pkt =
   case lookupByName name dict of
     Nothing -> Left (CodecAttrNotFoundInDict name)
     Just def -> addAttrDef dict def val pkt
 
+-- | Remove all occurrences of an attribute looked up by case-insensitive name.
 deleteAttrByName :: Dictionary -> Text -> Packet -> Packet
 deleteAttrByName dict name pkt =
   case lookupByName name dict of
     Nothing -> pkt
     Just def -> deleteAttrDef dict def pkt
 
+-- | Replace all occurrences of an attribute using a pre-resolved 't:AttrDef'.
 setAttrDef :: Dictionary -> AttrDef -> AttrValue -> Packet -> Either CodecError Packet
 setAttrDef dict def val pkt = do
   rawVal <- encodeAttrValue def val
@@ -189,12 +212,14 @@ setAttrDef dict def val pkt = do
   let cleaned = deleteAttrDef dict def pkt
   Right cleaned {pktAvps = pktAvps cleaned <> newAvps}
 
+-- | Append an encoded occurrence of an attribute using a pre-resolved 't:AttrDef'.
 addAttrDef :: Dictionary -> AttrDef -> AttrValue -> Packet -> Either CodecError Packet
 addAttrDef dict def val pkt = do
   rawVal <- encodeAttrValue def val
   newAvps <- encodeRawDefAvps dict def rawVal
   Right pkt {pktAvps = pktAvps pkt <> newAvps}
 
+-- | Frame a pre-encoded raw attribute payload into one or more wire 't:RawAvp's according to its 't:AttrDef'.
 encodeRawDefAvps :: Dictionary -> AttrDef -> ByteString -> Either CodecError [RawAvp]
 encodeRawDefAvps dict def rawVal =
   case adOid def of
@@ -220,6 +245,7 @@ encodeRawDefAvps dict def rawVal =
     CustomOid _ ->
       Left (CodecInvalidExtended "CustomOid requires protocol-specific wire framing")
 
+-- | Remove all occurrences of an attribute using a pre-resolved 't:AttrDef'.
 deleteAttrDef :: Dictionary -> AttrDef -> Packet -> Packet
 deleteAttrDef dict def pkt =
   pkt {pktAvps = filterNotMatching (pktAvps pkt)}
@@ -261,6 +287,8 @@ deleteAttrDef dict def pkt =
 
 -- RFC 8044 & RFC 2868 Typed Value Codecs
 
+-- | Encode a typed 'AttrValue' into raw wire bytes according to its 't:AttrDef'
+-- (enforcing RFC 2868 tags and fixed-length constraints when present).
 encodeAttrValue :: AttrDef -> AttrValue -> Either CodecError ByteString
 encodeAttrValue def val = do
   bs <-
@@ -344,6 +372,8 @@ encodeUntaggedAttrValue def val =
     (_, ValOctets bs) -> Right bs
     _ -> Left (CodecTypeMismatch (adName def) ("Cannot encode value for type " <> T.pack (show (adType def))))
 
+-- | Decode raw wire bytes into a typed 'AttrValue' according to its 't:AttrDef'
+-- (handling RFC 2868 tags and validating fixed-length constraints).
 decodeAttrValue :: AttrDef -> ByteString -> Either CodecError AttrValue
 decodeAttrValue def bs = do
   case adFixedLength def of

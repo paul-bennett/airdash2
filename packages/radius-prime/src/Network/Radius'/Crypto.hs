@@ -1,5 +1,15 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- |
+-- Module      : Network.Radius'.Crypto
+-- Description : RADIUS authenticators, Message-Authenticator, Blast-RADIUS, encryption, and re-keying
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Pure cryptographic operations for RADIUS packets: Request and Response
+-- Authenticators (RFC 2865, RFC 2866, RFC 5176), @Message-Authenticator@
+-- HMAC-MD5 signing and Blast-RADIUS (CVE-2024-3596) enforcement, attribute
+-- encryption (@encrypt=1..3@), and dictionary-driven cross-secret re-keying.
 module Network.Radius'.Crypto
   ( -- * Cryptographic Primitives
     md5
@@ -65,12 +75,15 @@ import Network.Radius'.Extended (isShortExtended)
 import Network.Radius'.Types
 import Network.Radius'.Wire
 
+-- | Compute the 16-octet raw MD5 digest of a 'ByteString'.
 md5 :: ByteString -> ByteString
 md5 bs = convert (hashWith MD5 bs :: Digest MD5)
 
+-- | Compute the 16-octet raw HMAC-MD5 MAC of a message under the given key.
 hmacMd5 :: ByteString -> ByteString -> ByteString
 hmacMd5 key msg = convert (hmacGetDigest (hmac key msg :: HMAC MD5))
 
+-- | Constant-time equality check for two equal-length 'ByteString' values.
 constTimeEq :: ByteString -> ByteString -> Bool
 constTimeEq a b = BS.length a == BS.length b && constEq a b
 
@@ -92,6 +105,8 @@ computeResponseAuth (SharedSecret secret) reqAuth pkt =
   let wire = encodePacket pkt {pktAuthenticator = reqAuth}
    in Authenticator (md5 (wire <> secret))
 
+-- | Verify a request packet's Request Authenticator (validating the MD5 hash for
+-- Accounting, CoA, and Disconnect requests, and 16-byte length for Access/Status).
 verifyRequestAuth :: SharedSecret -> Packet -> Bool
 verifyRequestAuth secret pkt
   | usesZeroAuthRequestHash (pktCode pkt) =
@@ -100,18 +115,21 @@ verifyRequestAuth secret pkt
        in BS.length provided == 16 && constTimeEq provided expected
   | otherwise = BS.length (unAuthenticator (pktAuthenticator pkt)) == 16
 
+-- | Verify a response packet's Response Authenticator against the originating request authenticator in constant time.
 verifyResponseAuth :: SharedSecret -> Authenticator -> Packet -> Bool
 verifyResponseAuth secret reqAuth pkt =
   let provided = unAuthenticator (pktAuthenticator pkt)
       expected = unAuthenticator (computeResponseAuth secret reqAuth pkt)
    in BS.length provided == 16 && constTimeEq provided expected
 
+-- | Populate the Request Authenticator on Accounting, CoA, and Disconnect requests; no-op for Access requests.
 signRequest :: SharedSecret -> Packet -> Packet
 signRequest secret pkt
   | usesZeroAuthRequestHash (pktCode pkt) =
       pkt {pktAuthenticator = computeAccountingRequestAuth secret pkt}
   | otherwise = pkt
 
+-- | Compute and attach the RFC 2865 §3 Response Authenticator to a response packet.
 signResponse :: SharedSecret -> Authenticator -> Packet -> Packet
 signResponse secret reqAuth pkt =
   pkt {pktAuthenticator = computeResponseAuth secret reqAuth pkt}
@@ -136,16 +154,19 @@ resolveProxyStateCode dict =
     Just AttrDef {adOid = StandardAttr w} -> w
     _ -> 33
 
+-- | Return 'True' if the packet contains a @Message-Authenticator@ attribute (Attr 80).
 hasMessageAuthenticator :: Dictionary -> Packet -> Bool
 hasMessageAuthenticator dict pkt =
   let maCode = resolveMsgAuthCode dict
    in any (\a -> avpType a == maCode) (pktAvps pkt)
 
+-- | Return 'True' if the packet contains an @EAP-Message@ attribute (Attr 79).
 hasEapMessage :: Dictionary -> Packet -> Bool
 hasEapMessage dict pkt =
   let eapCode = resolveEapMsgCode dict
    in any (\a -> avpType a == eapCode) (pktAvps pkt)
 
+-- | Return 'True' if the packet contains a @Proxy-State@ attribute (Attr 33).
 hasProxyState :: Dictionary -> Packet -> Bool
 hasProxyState dict pkt =
   let psCode = resolveProxyStateCode dict
@@ -185,6 +206,7 @@ signMessageAuthenticator dict secret authForHmac pkt =
       mac = computeMessageAuthenticator dict secret authForHmac prepPkt
    in pkt {pktAvps = RawAvp maCode mac : withoutMa}
 
+-- | Verify a packet's single 16-octet @Message-Authenticator@ in constant time.
 verifyMessageAuthenticator :: Dictionary -> SharedSecret -> Authenticator -> Packet -> Bool
 verifyMessageAuthenticator dict secret authForHmac pkt =
   let maCode = resolveMsgAuthCode dict
@@ -234,6 +256,8 @@ validateBlastRadius dict secret authForHmac requireMa limitProxyState pkt =
                 else Left CryptoInvalidMessageAuthenticator
             else Right ()
 
+-- | Finalize an outgoing request by signing @Message-Authenticator@ (when requested or required)
+-- and computing the Request Authenticator for Accounting/CoA/Disconnect packets.
 finalizeRequest :: Dictionary -> SharedSecret -> Bool -> Packet -> Packet
 finalizeRequest dict secret includeMa pkt =
   let needMa = includeMa || hasEapMessage dict pkt || pktCode pkt == StatusServer || hasMessageAuthenticator dict pkt
@@ -247,6 +271,8 @@ finalizeRequest dict secret includeMa pkt =
           else pkt
    in signRequest secret withMa
 
+-- | Finalize an outgoing response by signing @Message-Authenticator@ (when requested or required)
+-- and computing the RFC 2865 §3 Response Authenticator.
 finalizeResponse :: Dictionary -> SharedSecret -> Authenticator -> Bool -> Packet -> Packet
 finalizeResponse dict secret reqAuth includeMa pkt =
   let needMa = includeMa || hasEapMessage dict pkt || hasMessageAuthenticator dict pkt
@@ -268,6 +294,7 @@ splitBlocks16 bs
       let (blk, rest) = BS.splitAt 16 bs
        in blk : splitBlocks16 rest
 
+-- | Encrypt a plaintext password using RFC 2865 §5.2 @User-Password@ hiding (@encrypt=1@).
 encryptUserPassword :: SharedSecret -> Authenticator -> ByteString -> Either CryptoError ByteString
 encryptUserPassword (SharedSecret secret) (Authenticator reqAuth) plain
   | BS.length reqAuth /= 16 = Left (CryptoInvalidAuthenticatorLength (BS.length reqAuth))
@@ -286,6 +313,7 @@ encryptUserPassword (SharedSecret secret) (Authenticator reqAuth) plain
           let r = BS.length bs `mod` 16
            in if r == 0 then bs else bs <> BS.replicate (16 - r) 0
 
+-- | Decrypt an RFC 2865 §5.2 @User-Password@ ciphertext (@encrypt=1@) without stripping trailing NUL padding.
 decryptUserPasswordRaw :: SharedSecret -> Authenticator -> ByteString -> Either CryptoError ByteString
 decryptUserPasswordRaw (SharedSecret secret) (Authenticator reqAuth) cipher
   | BS.length reqAuth /= 16 = Left (CryptoInvalidAuthenticatorLength (BS.length reqAuth))
@@ -299,10 +327,12 @@ decryptUserPasswordRaw (SharedSecret secret) (Authenticator reqAuth) cipher
              in p : go c cs
        in Right (BS.concat (go reqAuth (splitBlocks16 cipher)))
 
+-- | Decrypt an RFC 2865 §5.2 @User-Password@ ciphertext (@encrypt=1@) and strip trailing NUL padding.
 decryptUserPassword :: SharedSecret -> Authenticator -> ByteString -> Either CryptoError ByteString
 decryptUserPassword secret reqAuth cipher =
   fst . BS.spanEnd (== 0) <$> decryptUserPasswordRaw secret reqAuth cipher
 
+-- | Encrypt a plaintext secret using RFC 2868 §3.5 / RFC 2548 salted @Tunnel-Password@ hiding (@encrypt=2@).
 encryptTunnelPassword ::
   SharedSecret ->
   Authenticator ->
@@ -329,6 +359,8 @@ encryptTunnelPassword (SharedSecret secret) (Authenticator reqAuth) saltRaw mTag
           encBody = salt <> BS.concat (go True BS.empty (splitBlocks16 padded))
        in Right (maybe encBody (`BS.cons` encBody) mTag)
 
+-- | Decrypt an RFC 2868 §3.5 / RFC 2548 salted @Tunnel-Password@ ciphertext (@encrypt=2@),
+-- returning the optional RFC 2868 tag and recovered plaintext.
 decryptTunnelPassword ::
   Bool ->
   SharedSecret ->
@@ -364,6 +396,7 @@ decryptTunnelPassword hasTag (SharedSecret secret) (Authenticator reqAuth) raw
                     then Left (CryptoInvalidCiphertext EncryptTunnelPassword "Declared plaintext length exceeds block")
                     else Right (mTag, BS.take pLen rest)
 
+-- | Encrypt a plaintext value using Ascend @Send-Secret@ encryption (@encrypt=3@).
 encryptAscendSecret :: SharedSecret -> Authenticator -> ByteString -> Either CryptoError ByteString
 encryptAscendSecret (SharedSecret secret) (Authenticator reqAuth) plain
   | BS.length reqAuth /= 16 = Left (CryptoInvalidAuthenticatorLength (BS.length reqAuth))
@@ -375,6 +408,7 @@ encryptAscendSecret (SharedSecret secret) (Authenticator reqAuth) plain
           c = xorBS p (BS.take (BS.length p) b)
        in c : go c ps
 
+-- | Decrypt an Ascend @Send-Secret@ ciphertext (@encrypt=3@).
 decryptAscendSecret :: SharedSecret -> Authenticator -> ByteString -> Either CryptoError ByteString
 decryptAscendSecret (SharedSecret secret) (Authenticator reqAuth) cipher
   | BS.length reqAuth /= 16 = Left (CryptoInvalidAuthenticatorLength (BS.length reqAuth))
@@ -386,6 +420,7 @@ decryptAscendSecret (SharedSecret secret) (Authenticator reqAuth) cipher
           p = xorBS c (BS.take (BS.length c) b)
        in p : go c cs
 
+-- | Encrypt a raw attribute payload using the 'EncryptMethod' specified in its 't:AttrDef'.
 encryptRawAttr ::
   AttrDef ->
   SharedSecret ->
@@ -403,6 +438,7 @@ encryptRawAttr def secret reqAuth salt2 mTag plain =
        in encryptTunnelPassword secret reqAuth salt2 tagOpt plain
     EncryptAscend -> encryptAscendSecret secret reqAuth plain
 
+-- | Decrypt a raw attribute payload using the 'EncryptMethod' specified in its 't:AttrDef'.
 decryptRawAttr ::
   AttrDef ->
   SharedSecret ->
@@ -421,6 +457,7 @@ decryptRawAttr def secret reqAuth raw =
     EncryptAscend ->
       (Nothing,) <$> decryptAscendSecret secret reqAuth raw
 
+-- | Extract and decrypt the first occurrence of an encrypted attribute identified by 'AttrOid'.
 getDecryptedAttr ::
   Dictionary ->
   AttrOid ->
@@ -437,6 +474,7 @@ getDecryptedAttr dict oid secret reqAuth pkt =
         [] -> Right Nothing
         (r : _) -> Just <$> either (Left . CodecCryptoError) Right (decryptRawAttr def secret reqAuth r)
 
+-- | Encrypt a plaintext payload according to its dictionary 'AttrOid' and replace it in the packet.
 setEncryptedAttr ::
   Dictionary ->
   AttrOid ->
@@ -497,6 +535,7 @@ rekeyResponsePure dict oldSec oldReqAuth newSec newReqAuth saltSeed pkt = do
   let base = pkt {pktAvps = avps'}
   Right (finalizeResponse dict newSec newReqAuth (hasMessageAuthenticator dict pkt) base)
 
+-- | IO wrapper around 'rekeyRequestPure' drawing a fresh CSPRNG salt seed.
 rekeyRequest ::
   Dictionary ->
   SharedSecret ->
@@ -509,6 +548,7 @@ rekeyRequest dict oldSec oldReqAuth newSec newReqAuth pkt = do
   saltSeed <- getRandomBytes 8
   pure (rekeyRequestPure dict oldSec oldReqAuth newSec newReqAuth saltSeed pkt)
 
+-- | IO wrapper around 'rekeyResponsePure' drawing a fresh CSPRNG salt seed.
 rekeyResponse ::
   Dictionary ->
   SharedSecret ->

@@ -1,5 +1,14 @@
 {-# LANGUAGE OverloadedStrings #-}
 
+-- |
+-- Module      : Network.Radius'.NAI
+-- Description : RFC 7542 Network Access Identifier parser, normalizer, and formatter
+-- Copyright   : (c) Paul Bennett
+-- License     : Apache-2.0
+--
+-- Pure parser, canonicalizer, and proxy routing helper for RFC 7542 Network
+-- Access Identifiers, including privacy NAIs (@\@realm@), bare usernames, and
+-- single- or multi-hop @!@-decorated roaming NAIs.
 module Network.Radius'.NAI
   ( NAI (..)
   , NAIError (..)
@@ -27,18 +36,28 @@ data NAI = NAI
   , naiVisitedRealms :: ![Text]
   -- ^ Outer routing realms ordered outermost-first. Empty for undecorated NAIs.
   , naiDecorated :: !Bool
+  -- ^ 'True' when the NAI carried at least one @!@ decoration prefix.
   , naiRaw :: !Text
+  -- ^ Original (or re-formatted) wire text representation.
   }
   deriving stock (Eq, Ord, Show, Generic)
 
+-- | Validation errors returned by 'parseNai'.
 data NAIError
   = NAIEmpty
+  -- ^ Input string was empty.
   | NAITooLong !Int
+  -- ^ UTF-8 byte length exceeded the RFC 7542 limit of 253 octets.
   | NAIControlChar
+  -- ^ Input contained an ASCII/Unicode control character.
   | NAIMultipleAtSigns
+  -- ^ Input contained more than one unescaped @\@@ separator.
   | NAIInvalidUsername !Text
+  -- ^ Username portion contained forbidden whitespace or control characters.
   | NAIInvalidRealm !Text
+  -- ^ Realm failed DNS-label syntax or length validation.
   | NAIEmptyDecoration
+  -- ^ Decorated NAI contained an empty @!@-delimited realm segment.
   deriving stock (Eq, Show)
 
 -- | Parse a UTF-8 NAI according to RFC 7542 (including §2.7 decorated NAIs and bare usernames).
@@ -161,7 +180,7 @@ normalizeNai nai =
 lowerAsciiRealm :: Text -> Text
 lowerAsciiRealm = T.map (\c -> if isAscii c then toLower c else c)
 
--- | Render an 'NAI' back to its canonical RFC 7542 text representation.
+-- | Render an 't:NAI' back to its canonical RFC 7542 text representation.
 formatNai :: NAI -> Text
 formatNai nai =
   let u = maybe "" id (naiUsername nai)
