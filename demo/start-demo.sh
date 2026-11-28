@@ -90,14 +90,43 @@ if [ "$USE_LGTM" -eq 1 ]; then
   fi
 fi
 
-# 2. Generate self-signed RadSec TLS certificate if missing
+# 2. Generate self-signed X.509 v3 RadSec TLS certificate with SAN & EKU if missing or outdated
+NEED_CERT=0
 if [ ! -f demo/certs/server.crt ] || [ ! -f demo/certs/server.key ]; then
-  echo "==> Generating self-signed RadSec TLS certificate in demo/certs/..."
+  NEED_CERT=1
+else
+  CERT_TEXT="$(openssl x509 -in demo/certs/server.crt -noout -text 2>/dev/null || true)"
+  case "$CERT_TEXT" in
+    *"DNS:localhost"*"IP Address:127.0.0.1"*"TLS Web Server Authentication"*|*"IP Address:127.0.0.1"*"DNS:localhost"*"TLS Web Server Authentication"*|*"TLS Web Server Authentication"*"DNS:localhost"*"IP Address:127.0.0.1"*|*"TLS Web Server Authentication"*"IP Address:127.0.0.1"*"DNS:localhost"*) ;;
+    *) NEED_CERT=1 ;;
+  esac
+fi
+
+if [ "$NEED_CERT" -eq 1 ]; then
+  echo "==> Generating self-signed X.509 v3 RadSec TLS certificate in demo/certs/..."
   mkdir -p demo/certs
+  OPENSSL_CNF="$(mktemp)"
+  cat > "$OPENSSL_CNF" <<'EOF'
+[req]
+distinguished_name = dn
+x509_extensions = v3_ext
+prompt = no
+
+[dn]
+CN = localhost
+
+[v3_ext]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, digitalSignature, keyEncipherment, keyCertSign
+extendedKeyUsage = serverAuth, clientAuth
+subjectAltName = DNS:localhost, IP:127.0.0.1
+EOF
   openssl req -x509 -newkey rsa:2048 -nodes \
     -keyout demo/certs/server.key \
     -out demo/certs/server.crt \
-    -days 30 -subj "/CN=127.0.0.1" 2>/dev/null
+    -days 30 \
+    -config "$OPENSSL_CNF" 2>/dev/null
+  rm -f "$OPENSSL_CNF"
 fi
 
 # 3. Build Airdash2 server & client binaries

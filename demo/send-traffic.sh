@@ -65,7 +65,7 @@ echo ""
 
 echo "=== [5/9] RadSec TLS/TCP (RFC 6614 on :2083, CA-verified) ==="
 "$CLIENT_BIN" -H 127.0.0.1 -P 2083 -T radsec -s testing123 \
-  --ca-file demo/certs/server.crt --server-name 127.0.0.1 \
+  --ca-file demo/certs/server.crt --server-name localhost \
   -a 'User-Name = "alice@corp.demo", User-Password = "secret"'
 echo ""
 

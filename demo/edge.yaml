@@ -77,7 +77,7 @@ upstreams:
     retries: 1
     tls:
       ca_file: demo/certs/server.crt
-      server_name: "127.0.0.1"
+      server_name: "localhost"
     status_server_probe:
       enabled: true
       interval_ms: 3000
