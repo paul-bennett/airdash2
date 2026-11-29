@@ -1,0 +1,41 @@
+# 3GPP Vendor-Specific RADIUS Attributes (IANA PEN 10415, 3GPP TS 29.061)
+
+VENDOR		3GPP				10415
+
+BEGIN-VENDOR	3GPP
+
+ATTRIBUTE	3GPP-IMSI			1	string
+ATTRIBUTE	3GPP-Charging-ID		2	integer
+ATTRIBUTE	3GPP-PDP-Type			3	integer
+ATTRIBUTE	3GPP-CG-Address			4	ipaddr
+ATTRIBUTE	3GPP-GPRS-Negotiated-QoS-Profile	5	string
+ATTRIBUTE	3GPP-SGSN-Address		6	ipaddr
+ATTRIBUTE	3GPP-GGSN-Address		7	ipaddr
+ATTRIBUTE	3GPP-IMSI-MCC-MNC		8	string
+ATTRIBUTE	3GPP-GGSN-MCC-MNC		9	string
+ATTRIBUTE	3GPP-NSAPI			10	string
+ATTRIBUTE	3GPP-Session-Stop-Indicator	11	byte
+ATTRIBUTE	3GPP-Selection-Mode		12	string
+ATTRIBUTE	3GPP-Charging-Characteristics	13	string
+ATTRIBUTE	3GPP-CG-IPv6-Address		14	ipv6addr
+ATTRIBUTE	3GPP-SGSN-IPv6-Address		15	ipv6addr
+ATTRIBUTE	3GPP-GGSN-IPv6-Address		16	ipv6addr
+ATTRIBUTE	3GPP-IPv6-DNS-Servers		17	octets
+ATTRIBUTE	3GPP-SGSN-MCC-MNC		18	string
+ATTRIBUTE	3GPP-Teardown-Indicator		19	byte
+ATTRIBUTE	3GPP-IMEISV			20	string
+ATTRIBUTE	3GPP-RAT-Type			21	octets
+ATTRIBUTE	3GPP-User-Location-Info		22	octets
+ATTRIBUTE	3GPP-MS-TimeZone		23	octets
+ATTRIBUTE	3GPP-Allocate-IP-Type		24	byte
+ATTRIBUTE	3GPP-Camel-Charging-Info	25	octets
+ATTRIBUTE	3GPP-Packet-Filter		26	octets
+ATTRIBUTE	3GPP-Negotiated-DSCP		27	byte
+ATTRIBUTE	3GPP-User-Location-Info-Time	28	date
+
+VALUE	3GPP-PDP-Type	IPv4			0
+VALUE	3GPP-PDP-Type	PPP			1
+VALUE	3GPP-PDP-Type	IPv6			2
+VALUE	3GPP-PDP-Type	IPv4v6			3
+
+END-VENDOR	3GPP

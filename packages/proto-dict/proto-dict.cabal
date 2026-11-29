@@ -13,23 +13,40 @@ category:           Network
 build-type:         Simple
 data-files:
     dictionaries/radius/dictionary
+    dictionaries/radius/dictionary.3gpp
+    dictionaries/radius/dictionary.aruba
+    dictionaries/radius/dictionary.cisco
+    dictionaries/radius/dictionary.juniper
     dictionaries/radius/dictionary.microsoft
+    dictionaries/radius/dictionary.mikrotik
     dictionaries/radius/dictionary.rfc2865
     dictionaries/radius/dictionary.rfc2866
     dictionaries/radius/dictionary.rfc2867
     dictionaries/radius/dictionary.rfc2868
     dictionaries/radius/dictionary.rfc2869
     dictionaries/radius/dictionary.rfc3162
+    dictionaries/radius/dictionary.rfc4072
     dictionaries/radius/dictionary.rfc4372
     dictionaries/radius/dictionary.rfc4675
+    dictionaries/radius/dictionary.rfc4679
     dictionaries/radius/dictionary.rfc4818
+    dictionaries/radius/dictionary.rfc4849
     dictionaries/radius/dictionary.rfc5176
     dictionaries/radius/dictionary.rfc5580
+    dictionaries/radius/dictionary.rfc5607
     dictionaries/radius/dictionary.rfc5997
+    dictionaries/radius/dictionary.rfc6158
+    dictionaries/radius/dictionary.rfc6519
+    dictionaries/radius/dictionary.rfc6572
     dictionaries/radius/dictionary.rfc6911
     dictionaries/radius/dictionary.rfc6929
+    dictionaries/radius/dictionary.rfc7155
     dictionaries/radius/dictionary.rfc7268
     dictionaries/radius/dictionary.rfc8044
+    dictionaries/radius/dictionary.rfc8045
+    dictionaries/radius/dictionary.rfc8559
+    dictionaries/radius/dictionary.rfc9445
+    dictionaries/radius/dictionary.wimax
 
 common shared-options
     default-language:   GHC2021

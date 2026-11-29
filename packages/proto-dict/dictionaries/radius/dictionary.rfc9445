@@ -1,0 +1,5 @@
+# RFC 9445 - RADIUS Extensions for DHCP-Configured Services
+# Uses Long Extended Type (245.*) for binary DHCP option payloads (RFC 8044 string = octets).
+
+ATTRIBUTE	DHCPv6-Options			245.3	octets
+ATTRIBUTE	DHCPv4-Options			245.4	octets

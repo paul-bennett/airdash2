@@ -41,7 +41,7 @@ module Network.Radius'.TH
   ) where
 
 import Data.ByteString (ByteString)
-import Data.Char (isAlphaNum, toLower, toUpper)
+import Data.Char (isAlpha, isAlphaNum, toLower, toUpper)
 import Data.Int (Int32)
 import Data.List (sortOn)
 import Data.Map.Strict qualified as Map
@@ -296,7 +296,9 @@ pascalIdent =
 
 lowerFirst :: String -> String
 lowerFirst [] = []
-lowerFirst (c : cs) = toLower c : cs
+lowerFirst (c : cs)
+  | isAlpha c = toLower c : cs
+  | otherwise = 'v' : c : cs
 
 -- Runtime helpers called by generated TH bindings
 

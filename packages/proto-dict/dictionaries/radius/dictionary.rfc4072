@@ -1,0 +1,3 @@
+# RFC 4072 - Diameter Extensible Authentication Protocol (EAP) Application
+
+ATTRIBUTE	EAP-Key-Name			102	octets

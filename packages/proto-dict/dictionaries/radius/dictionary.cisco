@@ -1,0 +1,34 @@
+# Cisco Systems Vendor-Specific RADIUS Attributes (IANA PEN 9)
+
+VENDOR		Cisco				9
+
+BEGIN-VENDOR	Cisco
+
+ATTRIBUTE	Cisco-AVPair			1	string
+ATTRIBUTE	Cisco-NAS-Port			2	string
+ATTRIBUTE	Cisco-Multilink-ID		187	integer
+ATTRIBUTE	Cisco-Num-In-Multilink		188	integer
+ATTRIBUTE	Cisco-Pre-Input-Octets		190	integer
+ATTRIBUTE	Cisco-Pre-Output-Octets		191	integer
+ATTRIBUTE	Cisco-Pre-Input-Packets		192	integer
+ATTRIBUTE	Cisco-Pre-Output-Packets	193	integer
+ATTRIBUTE	Cisco-Maximum-Time		194	integer
+ATTRIBUTE	Cisco-Disconnect-Cause		195	integer
+ATTRIBUTE	Cisco-Data-Rate			197	integer
+ATTRIBUTE	Cisco-PreSession-Time		198	integer
+ATTRIBUTE	Cisco-Data-Filter		242	string
+ATTRIBUTE	Cisco-Call-Filter		243	string
+ATTRIBUTE	Cisco-Idle-Limit		244	integer
+ATTRIBUTE	Cisco-Subscriber-Password	249	string
+ATTRIBUTE	Cisco-Account-Info		250	string
+ATTRIBUTE	Cisco-Service-Info		251	string
+ATTRIBUTE	Cisco-Command-Code		252	octets
+ATTRIBUTE	Cisco-Control-Info		253	string
+
+VALUE	Cisco-Disconnect-Cause	Unknown				2
+VALUE	Cisco-Disconnect-Cause	CLID-Authentication-Failure	4
+VALUE	Cisco-Disconnect-Cause	No-Carrier			10
+VALUE	Cisco-Disconnect-Cause	Lost-Carrier			11
+VALUE	Cisco-Disconnect-Cause	User-Ends-Session		45
+
+END-VENDOR	Cisco

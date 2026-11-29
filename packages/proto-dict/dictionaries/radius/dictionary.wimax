@@ -1,0 +1,30 @@
+# WiMAX Forum Vendor-Specific RADIUS Attributes (IANA PEN 24757)
+# Uses 1-octet Type, 1-octet Length, and 1-octet Continuation byte (format=1,1,c).
+
+VENDOR		WiMAX				24757	format=1,1,c
+
+BEGIN-VENDOR	WiMAX
+
+ATTRIBUTE	WiMAX-Capability			1	tlv
+ATTRIBUTE	WiMAX-Device-Authentication-Indicator	2	byte
+ATTRIBUTE	WiMAX-GMT-Timezone-Offset		3	signed
+ATTRIBUTE	WiMAX-AAA-Session-Id			4	octets
+ATTRIBUTE	WiMAX-MSK				5	octets	encrypt=2
+ATTRIBUTE	WiMAX-hHA-IP-MIP4			6	ipaddr
+ATTRIBUTE	WiMAX-hHA-IP-MIP6			7	ipv6addr
+ATTRIBUTE	WiMAX-MN-hHA-MIP4-Key			10	octets	encrypt=2
+ATTRIBUTE	WiMAX-MN-hHA-MIP6-Key			12	octets	encrypt=2
+ATTRIBUTE	WiMAX-Session-Continue			21	byte
+ATTRIBUTE	WiMAX-Beginning-Of-Session		22	byte
+ATTRIBUTE	WiMAX-IP-Technology			23	integer
+ATTRIBUTE	WiMAX-BS-Id				46	octets
+ATTRIBUTE	WiMAX-Packet-Data-Inactivity-Timer	54	short
+
+VALUE	WiMAX-IP-Technology	Reserved-0		0
+VALUE	WiMAX-IP-Technology	Reserved-1		1
+VALUE	WiMAX-IP-Technology	PMIP4			2
+VALUE	WiMAX-IP-Technology	CMIP4			3
+VALUE	WiMAX-IP-Technology	CMIP6			4
+VALUE	WiMAX-IP-Technology	Ethernet-CS		5
+
+END-VENDOR	WiMAX

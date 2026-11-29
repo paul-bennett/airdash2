@@ -1,0 +1,3 @@
+# RFC 4849 - RADIUS Filter Rule Attribute
+
+ATTRIBUTE	NAS-Filter-Rule			92	string

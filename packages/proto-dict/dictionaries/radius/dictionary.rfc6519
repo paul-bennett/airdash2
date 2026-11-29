@@ -1,0 +1,3 @@
+# RFC 6519 - RADIUS Extensions for Dual-Stack Lite
+
+ATTRIBUTE	DS-Lite-Tunnel-Name		144	string

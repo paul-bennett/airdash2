@@ -18,16 +18,17 @@ import Test.Tasty
 import Test.Tasty.Hedgehog (testProperty)
 import Test.Tasty.HUnit
 
--- Compile-time Lift check for LoadedDictionary / Dictionary / AttrDef
-liftedMiniDict :: Dictionary
-liftedMiniDict =
+-- Compile-time Lift check for LoadedDictionary / Dictionary / AttrDef on full bundled dictionary
+liftedFullDict :: Dictionary
+liftedFullDict =
   $( do
-       let dictPath = "dictionaries/radius/dictionary.rfc2865"
-       addDependentFile dictPath
+       let dictPath = "dictionaries/radius/dictionary"
        res <- runIO (loadDictionary dictPath)
        case res of
-         Left err -> fail ("Failed to load dictionary at compile time: " <> show err)
-         Right ld -> lift (ldDictionary ld)
+         Left err -> fail ("Failed to load bundled dictionary at compile time: " <> show err)
+         Right ld -> do
+           mapM_ addDependentFile (ldSourceFiles ld)
+           lift (ldDictionary ld)
    )
 
 main :: IO ()
@@ -43,13 +44,13 @@ unitTests :: TestTree
 unitTests =
   testGroup
     "Unit Tests"
-    [ testCase "loads bundled RADIUS master dictionary with all RFCs and Microsoft" $ do
+    [ testCase "loads bundled RADIUS master dictionary with all RFCs and vendor VSAs" $ do
         res <- loadBundledRadiusDictionary
         loaded <- either (assertFailure . show) pure res
         let dict = ldDictionary loaded
         assertBool
-          ("Expected >= 18 source files, got " <> show (length (ldSourceFiles loaded)))
-          (length (ldSourceFiles loaded) >= 18)
+          ("Expected >= 35 source files, got " <> show (length (ldSourceFiles loaded)))
+          (length (ldSourceFiles loaded) >= 35)
         -- RFC 2865
         Just un <- pure (lookupByName "User-Name" dict)
         adOid un @?= StandardAttr 1
@@ -68,6 +69,8 @@ unitTests =
         lookupEncryptMethod (VsaAttr 311 16) dict @?= EncryptTunnelPassword
         assertBool "MS-CHAP-MPPE-Keys should be encrypted" (isEncryptedOid (VsaAttr 311 12) dict)
         lookupEncryptMethod (VsaAttr 311 12) dict @?= EncryptUserPassword
+        assertBool "WiMAX-MSK should be encrypted" (isEncryptedOid (VsaAttr 24757 5) dict)
+        lookupEncryptMethod (VsaAttr 24757 5) dict @?= EncryptTunnelPassword
         assertBool "User-Name should NOT be encrypted" (not (isEncryptedOid (StandardAttr 1) dict))
         -- Concat & has_tag flags
         assertBool "EAP-Message should have concat flag" (isConcatOid (StandardAttr 79) dict)
@@ -83,21 +86,58 @@ unitTests =
         (adType <$> lookupStandardAttr 97 dict) @?= Just DtIPv6Prefix
         (adType <$> lookupStandardAttr 123 dict) @?= Just DtIPv6Prefix
         (adType <$> lookupStandardAttr 168 dict) @?= Just DtIPv6Addr
+        -- RFC 4072, 4679, 4849, 5607, 6519, 6572, 7155, 8045, 8559, 9445
+        (adOid <$> lookupByName "EAP-Key-Name" dict) @?= Just (StandardAttr 102)
+        (adOid <$> lookupByName "Agent-Circuit-Id" dict) @?= Just (VsaAttr 3561 1)
+        (adOid <$> lookupByName "NAS-Filter-Rule" dict) @?= Just (StandardAttr 92)
+        (adOid <$> lookupByName "Management-Policy-Id" dict) @?= Just (StandardAttr 135)
+        lookupValueName "Framed-Management-Protocol" 3 dict @?= Just "NETCONF"
+        (adOid <$> lookupByName "DS-Lite-Tunnel-Name" dict) @?= Just (StandardAttr 144)
+        (adOid <$> lookupByName "PMIP6-Home-LMA-IPv6-Address" dict) @?= Just (StandardAttr 147)
+        (adOid <$> lookupByName "Originating-Line-Info" dict) @?= Just (StandardAttr 94)
+        (adOid <$> lookupByName "IP-Port-Limit-Limit" dict) @?= Just (TlvChild (ExtendedAttr 241 5) 1)
+        (adOid <$> lookupByName "Operator-NAS-Identifier" dict) @?= Just (ExtendedAttr 241 8)
+        (adOid <$> lookupByName "DHCPv6-Options" dict) @?= Just (ExtendedAttr 245 3)
+        (adOid <$> lookupByName "DHCPv4-Options" dict) @?= Just (ExtendedAttr 245 4)
         -- RFC 6929 Extended attributes
         Just fs <- pure (lookupByName "Frag-Status" dict)
         adOid fs @?= ExtendedAttr 241 1
         lookupExtendedAttr 241 1 dict @?= Just fs
-        -- Microsoft VSA
+        -- Vendor VSAs (Microsoft, Cisco, Juniper, Aruba, 3GPP, WiMAX, Mikrotik)
         Just ms <- pure (lookupVendorById 311 dict)
         vdName ms @?= "Microsoft"
         lookupVendorByName "microsoft" dict @?= Just ms
         Just msk <- pure (lookupVsaAttr 311 16 dict)
         adName msk @?= "MS-MPPE-Send-Key"
-    , testCase "Template Haskell Lift preserves Dictionary accurately" $ do
-        Just un <- pure (lookupByName "User-Name" liftedMiniDict)
+        (adName <$> lookupVsaAttr 9 1 dict) @?= Just "Cisco-AVPair"
+        (adName <$> lookupVsaAttr 2636 1 dict) @?= Just "Juniper-Local-User-Name"
+        (adName <$> lookupVsaAttr 14823 1 dict) @?= Just "Aruba-User-Role"
+        (adName <$> lookupVsaAttr 10415 1 dict) @?= Just "3GPP-IMSI"
+        lookupValueName "3GPP-PDP-Type" 3 dict @?= Just "IPv4v6"
+        Just wimax <- pure (lookupVendorById 24757 dict)
+        vdFormat wimax @?= VendorFormat 1 1 True
+        (adName <$> lookupVsaAttr 24757 1 dict) @?= Just "WiMAX-Capability"
+        (adName <$> lookupVsaAttr 14988 8 dict) @?= Just "Mikrotik-Rate-Limit"
+    , testCase "bundled RADIUS dictionaries have zero OID or name collisions" $ do
+        loaded <- either (assertFailure . show) pure =<< loadBundledRadiusDictionary
+        let dict = ldDictionary loaded
+        assertBool "source files non-empty" (length (ldSourceFiles loaded) >= 35)
+        -- Every attribute in dictByOid must round-trip cleanly to dictByName and vice versa
+        Map.size (dictByOid dict) @?= Map.size (dictByName dict)
+        -- Verify raw parsed ATTRIBUTE declarations across all files have zero duplicate names
+        allDecls <- concat <$> mapM (\fp -> either (assertFailure . show) pure . parseDictionaryText fp =<< TIO.readFile fp) (ldSourceFiles loaded)
+        let attrNames = [T.toLower n | DeclAttribute n _ _ _ _ <- allDecls]
+        length attrNames @?= Set.size (Set.fromList attrNames)
+        length attrNames @?= Map.size (dictByOid dict)
+    , testCase "Template Haskell Lift preserves full bundled Dictionary accurately" $ do
+        loaded <- either (assertFailure . show) pure =<< loadBundledRadiusDictionary
+        liftedFullDict @?= ldDictionary loaded
+        Just un <- pure (lookupByName "User-Name" liftedFullDict)
         adOid un @?= StandardAttr 1
-        assertBool "User-Password encrypted in lifted dict" (isEncryptedOid (StandardAttr 2) liftedMiniDict)
-        lookupValueNumber "Service-Type" "Framed-User" liftedMiniDict @?= Just 2
+        assertBool "User-Password encrypted in lifted dict" (isEncryptedOid (StandardAttr 2) liftedFullDict)
+        lookupValueNumber "Service-Type" "Framed-User" liftedFullDict @?= Just 2
+        (adName <$> lookupVsaAttr 9 1 liftedFullDict) @?= Just "Cisco-AVPair"
+        (adOid <$> lookupByName "DHCPv4-Options" liftedFullDict) @?= Just (ExtendedAttr 245 4)
     , testCase "detects recursive $INCLUDE cycles" $
         withSystemTempDirectory "protodict-cycle" $ \dir -> do
           let fA = dir </> "a.dict"

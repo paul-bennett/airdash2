@@ -1,0 +1,36 @@
+# RFC 8045 - RADIUS Extensions for IP Port Configuration and Reporting (CGNAT)
+
+ATTRIBUTE	IP-Port-Limit-Info		241.5	tlv
+
+BEGIN-TLV	IP-Port-Limit-Info
+ATTRIBUTE	IP-Port-Limit-Limit		1	integer
+ATTRIBUTE	IP-Port-Limit-Type		2	integer
+END-TLV		IP-Port-Limit-Info
+
+VALUE	IP-Port-Limit-Type	UDP			1
+VALUE	IP-Port-Limit-Type	TCP			2
+VALUE	IP-Port-Limit-Type	UDP-and-TCP		3
+VALUE	IP-Port-Limit-Type	ICMP			4
+
+ATTRIBUTE	IP-Port-Range			241.6	tlv
+
+BEGIN-TLV	IP-Port-Range
+ATTRIBUTE	IP-Port-Range-Type		1	integer
+ATTRIBUTE	IP-Port-Range-Start		2	short
+ATTRIBUTE	IP-Port-Range-End		3	short
+ATTRIBUTE	IP-Port-Range-Local-IP		4	ipaddr
+ATTRIBUTE	IP-Port-Range-Ext-IP		5	ipaddr
+ATTRIBUTE	IP-Port-Range-Ext-IPv6		6	ipv6addr
+END-TLV		IP-Port-Range
+
+ATTRIBUTE	IP-Port-Forwarding-Map		241.7	tlv
+
+BEGIN-TLV	IP-Port-Forwarding-Map
+ATTRIBUTE	IP-Port-Fwd-Type		1	integer
+ATTRIBUTE	IP-Port-Fwd-Int-Port		2	short
+ATTRIBUTE	IP-Port-Fwd-Ext-Port		3	short
+ATTRIBUTE	IP-Port-Fwd-Int-IP		4	ipaddr
+ATTRIBUTE	IP-Port-Fwd-Ext-IP		5	ipaddr
+ATTRIBUTE	IP-Port-Fwd-Ext-IPv6		6	ipv6addr
+ATTRIBUTE	IP-Port-Fwd-Int-IPv6		7	ipv6addr
+END-TLV		IP-Port-Forwarding-Map

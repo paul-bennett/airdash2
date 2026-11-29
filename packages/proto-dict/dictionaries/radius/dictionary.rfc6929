@@ -18,9 +18,6 @@ ATTRIBUTE	Frag-Status			241.1	integer
 ATTRIBUTE	Proxy-State-Length		241.2	integer
 ATTRIBUTE	Response-Length			241.3	integer
 ATTRIBUTE	Original-Packet-Code		241.4	integer
-ATTRIBUTE	IP-Port-Limit-Info		241.5	tlv
-ATTRIBUTE	IP-Port-Range			241.6	tlv
-ATTRIBUTE	IP-Port-Forwarding-Map		241.7	tlv
 
 VALUE	Frag-Status	Fragmentation-Supported		1
 VALUE	Frag-Status	More-Data-Pending		2

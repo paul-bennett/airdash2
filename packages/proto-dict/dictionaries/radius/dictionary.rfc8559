@@ -1,0 +1,3 @@
+# RFC 8559 - Dynamic Authorization Proxying in RADIUS
+
+ATTRIBUTE	Operator-NAS-Identifier		241.8	string

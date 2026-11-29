@@ -1,0 +1,20 @@
+# RFC 5607 - Remote Authentication Dial-In User Service (RADIUS)
+# Authorization for Network Access Server (NAS) Management
+
+ATTRIBUTE	Framed-Management-Protocol		133	integer
+ATTRIBUTE	Management-Transport-Protection		134	integer
+ATTRIBUTE	Management-Policy-Id			135	string
+ATTRIBUTE	Management-Privilege-Level		136	integer
+
+VALUE	Framed-Management-Protocol	SNMP				1
+VALUE	Framed-Management-Protocol	Web-Based			2
+VALUE	Framed-Management-Protocol	NETCONF				3
+VALUE	Framed-Management-Protocol	FTP				4
+VALUE	Framed-Management-Protocol	TFTP				5
+VALUE	Framed-Management-Protocol	SFTP				6
+VALUE	Framed-Management-Protocol	RCP				7
+VALUE	Framed-Management-Protocol	SCP				8
+
+VALUE	Management-Transport-Protection	No-Protection			1
+VALUE	Management-Transport-Protection	Integrity-Protection		2
+VALUE	Management-Transport-Protection	Integrity-Confidentiality-Protection	3
