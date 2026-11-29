@@ -137,6 +137,8 @@ data TelemetryConfig = TelemetryConfig
   , telEnableInMemory :: !Bool
   , telLogRequests :: !Bool
   -- ^ Emit structured, trace-correlated @INFO@ access logs for normal handled packets (default @True@).
+  , telPrometheusListen :: !(Maybe Text)
+  -- ^ Optional @host:port@ bind address for the Prometheus @/metrics@ HTTP scrape listener (e.g. @"127.0.0.1:9464"@).
   }
   deriving stock (Eq, Show, Generic)
 
@@ -154,6 +156,7 @@ defaultTelemetryConfig =
     , telEnableConsole = False
     , telEnableInMemory = False
     , telLogRequests = True
+    , telPrometheusListen = Nothing
     }
 
 instance FromJSON TelemetryConfig where
@@ -172,6 +175,7 @@ instance FromJSON TelemetryConfig where
       <*> o .:? "enable_console" .!= False
       <*> o .:? "enable_in_memory" .!= False
       <*> o .:? "log_requests" .!= True
+      <*> o .:? "prometheus_listen"
 
 -- | Evaluate a 'Sampler' deterministically against raw trace-ID bytes.
 shouldSample :: Sampler -> ByteString -> Bool

@@ -50,6 +50,7 @@ import Airdash.Retransmit
 import Airdash.Server
 import Airdash.StatusServer
 import Airdash.Telemetry
+import Airdash.Telemetry.Prometheus
 import Airdash.Telemetry.Types
 import Airdash.Transport
 import Airdash.Transport.RadSec
@@ -2805,6 +2806,80 @@ liveIntegrationTests dict =
                   , "sensitive-user" `T.isInfixOf` v || "AA-BB-CC" `T.isInfixOf` v || "127.0.0.1" `T.isInfixOf` v
                   ]
             leaked @?= []
+    , testCase "Issue #106: Prometheus /metrics HTTP scrape endpoint renders counters, up-down gauges, gauges, and histograms" $ do
+        -- 1. Pure registry aggregation, label canonicalization, escaping, and exposition rendering
+        reg <- newPrometheusRegistry
+        observePrometheusMetric reg (MetricPoint "airdash.packets.received" MetricCounter 1.0 0 [("code", "AccessRequest"), ("client", "nas\"1")])
+        observePrometheusMetric reg (MetricPoint "airdash.packets.received" MetricCounter 2.0 0 [("client", "nas\"1"), ("code", "AccessRequest")])
+        observePrometheusMetric reg (MetricPoint "airdash.server.inflight_requests" MetricUpDownCounter 3.0 0 [])
+        observePrometheusMetric reg (MetricPoint "airdash.server.inflight_requests" MetricUpDownCounter (-1.0) 0 [])
+        observePrometheusMetric reg (MetricPoint "airdash.config.generation" MetricGauge 2.0 0 [])
+        observePrometheusMetric reg (MetricPoint "airdash.request.duration_ms" MetricHistogram 4.2 0 [("client", "nas1")])
+        observePrometheusMetric reg (MetricPoint "airdash.request.duration_ms" MetricHistogram 12.0 0 [("client", "nas1")])
+        snap <- snapshotPrometheusRegistry reg
+        let rendered = renderPrometheusMetrics snap
+        assertBool "renders counter TYPE header" ("# TYPE airdash_packets_received counter" `T.isInfixOf` rendered)
+        assertBool "aggregates counter with canonical sorted escaped labels" ("airdash_packets_received{client=\"nas\\\"1\",code=\"AccessRequest\"} 3.0" `T.isInfixOf` rendered)
+        assertBool "renders up-down counter as gauge with net value 2.0" ("airdash_server_inflight_requests 2.0" `T.isInfixOf` rendered)
+        assertBool "renders gauge value" ("airdash_config_generation 2.0" `T.isInfixOf` rendered)
+        assertBool "renders histogram TYPE header" ("# TYPE airdash_request_duration_ms histogram" `T.isInfixOf` rendered)
+        assertBool "renders cumulative bucket le=5.0 == 1" ("airdash_request_duration_ms_bucket{client=\"nas1\",le=\"5.0\"} 1" `T.isInfixOf` rendered)
+        assertBool "renders cumulative bucket le=25.0 == 2" ("airdash_request_duration_ms_bucket{client=\"nas1\",le=\"25.0\"} 2" `T.isInfixOf` rendered)
+        assertBool "renders +Inf bucket == 2" ("airdash_request_duration_ms_bucket{client=\"nas1\",le=\"+Inf\"} 2" `T.isInfixOf` rendered)
+        assertBool "renders histogram count == 2" ("airdash_request_duration_ms_count{client=\"nas1\"} 2" `T.isInfixOf` rendered)
+
+        -- 2. YAML parsing of telemetry.prometheus_listen
+        let promYaml = "telemetry:\n  prometheus_listen: 127.0.0.1:9464\n"
+        case parseConfigYaml promYaml of
+          Left err -> assertFailure ("Expected prometheus_listen YAML to parse: " <> T.unpack err)
+          Right c -> telPrometheusListen (cfgTelemetry c) @?= Just "127.0.0.1:9464"
+
+        -- 3. Live AirdashServer with Prometheus /metrics scrape endpoint on ephemeral port
+        let sec = SharedSecret "0123456789abcdef0123456789abcdef"
+            cfg =
+              AirdashConfig
+                { cfgDictionaries = []
+                , cfgListeners = [ListenerConfig "auth-udp" "127.0.0.1" 0 TransportUDP RoleAuth Nothing]
+                , cfgClients = [ClientDef (ClientId "prom-nas") "Prom NAS" "127.0.0.1" sec]
+                , cfgUpstreams = []
+                , cfgBackends = []
+                , cfgRoutes = []
+                , cfgDedup = defaultDedupConfig
+                , cfgStatePin = defaultStatePinConfig
+                , cfgSecurity = defaultSecurityConfig
+                , cfgTelemetry = defaultTelemetryConfig {telPrometheusListen = Just "127.0.0.1:0", telSampleRatio = 1.0}
+                }
+            acceptAll _ = pure (DecisionAccept [])
+        srv <- either (assertFailure . T.unpack) pure =<< runServerWithPolicy cfg acceptAll
+        bracket (pure srv) stopServer $ \s -> do
+          promPort <- maybe (assertFailure "Expected Prometheus listener port") pure (telemetryPrometheusPort (serverTelemetry s))
+          let authPort = serverBoundPorts s Map.! "auth-udp"
+          req <- either (assertFailure . T.unpack) pure $ buildClientRequest dict sec AccessRequest 1 (Authenticator (BS.replicate 16 0x91)) True [("User-Name", "prom-user")]
+          resp <- sendUdpOnce authPort (encodePacket req)
+          pktCode resp @?= AccessAccept
+
+          let httpGet port path = do
+                let hints = Sock.defaultHints {addrSocketType = Stream}
+                ai <- resolveAddrOne hints "127.0.0.1" (show port)
+                bracket (Sock.openSocket ai) Sock.close $ \sock -> do
+                  Sock.connect sock (addrAddress ai)
+                  SB.sendAll sock ("GET " <> path <> " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                  let recvAll acc = do
+                        chunk <- SB.recv sock 4096
+                        if BS.null chunk then pure acc else recvAll (acc <> chunk)
+                  recvAll BS.empty
+
+          rawMetricsResp <- httpGet promPort "/metrics"
+          let respTxt = TE.decodeUtf8 rawMetricsResp
+          assertBool "GET /metrics returns HTTP 200 OK" ("HTTP/1.1 200 OK" `T.isPrefixOf` respTxt)
+          assertBool "GET /metrics has Prometheus text/plain content-type" ("text/plain; version=0.0.4" `T.isInfixOf` respTxt)
+          assertBool "GET /metrics exposes airdash_packets_received" ("airdash_packets_received{client=\"prom-nas\",code=\"AccessRequest\"} 1.0" `T.isInfixOf` respTxt)
+          assertBool "GET /metrics exposes airdash_packets_sent" ("airdash_packets_sent{client=\"prom-nas\",code=\"AccessAccept\"} 1.0" `T.isInfixOf` respTxt)
+          assertBool "GET /metrics exposes airdash_config_generation" ("airdash_config_generation 1.0" `T.isInfixOf` respTxt)
+          assertBool "GET /metrics exposes airdash_request_duration_ms histogram" ("airdash_request_duration_ms_count{client=\"prom-nas\"} 1" `T.isInfixOf` respTxt)
+
+          rawNotFound <- httpGet promPort "/unknown"
+          assertBool "GET /unknown returns HTTP 404" ("HTTP/1.1 404 Not Found" `BS.isPrefixOf` rawNotFound)
     ]
   where
     sendUdpOnceMaybe _ port wire =

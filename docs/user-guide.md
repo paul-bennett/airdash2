@@ -330,6 +330,7 @@ telemetry:
   enable_console: false
   enable_in_memory: false
   log_requests: true                     # Emit structured INFO access logs for normal handled packets
+  prometheus_listen: 127.0.0.1:9464      # Optional Prometheus /metrics HTTP scrape listener
 ```
 
 ---

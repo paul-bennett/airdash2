@@ -30,6 +30,7 @@ library
         Airdash.Telemetry
         Airdash.Telemetry.Types
         Airdash.Telemetry.OTLP
+        Airdash.Telemetry.Prometheus
         Airdash.Transport
         Airdash.Transport.UDP
         Airdash.Transport.Stream

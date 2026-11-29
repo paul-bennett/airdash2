@@ -19,6 +19,8 @@ module Airdash.Telemetry
   , flushTelemetry
   , getTelemetryStats
   , getInMemoryTelemetry
+  , getPrometheusRegistry
+  , telemetryPrometheusPort
   , withSpan
   , recordCounter
   , recordUpDownCounter
@@ -32,7 +34,7 @@ module Airdash.Telemetry
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, async, cancel)
 import Control.Concurrent.STM
-import Control.Exception (SomeException, catch, onException)
+import Control.Exception (SomeException, catch, onException, try)
 import Control.Monad (unless, when)
 import Data.Aeson qualified as Aeson
 import Data.ByteString.Lazy.Char8 qualified as BL8
@@ -41,8 +43,11 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Word (Word64)
 import Network.HTTP.Client (Manager, defaultManagerSettings, newManager)
+import Network.Socket (Socket)
+import Network.Socket qualified as Sock
 import System.IO (hFlush, stderr)
 import Airdash.Telemetry.OTLP
+import Airdash.Telemetry.Prometheus
 import Airdash.Telemetry.Types
 import Airdash.Types (LogLevel)
 
@@ -75,6 +80,8 @@ data TelemetryHandle = TelemetryHandle
   , thDroppedLogs :: !(TVar Word64)
   , thExportErrors :: !(TVar Word64)
   , thInMemory :: !(Maybe InMemoryTelemetry)
+  , thPromRegistry :: !(Maybe PrometheusRegistry)
+  , thPromServer :: !(Maybe (Int, Socket, Async ()))
   , thHttpManager :: !(Maybe Manager)
   , thFlusher :: !(Maybe (Async ()))
   , thNoop :: !Bool
@@ -102,13 +109,16 @@ newNoopTelemetry = do
       , thDroppedLogs = dLogs
       , thExportErrors = errCount
       , thInMemory = Nothing
+      , thPromRegistry = Nothing
+      , thPromServer = Nothing
       , thHttpManager = Nothing
       , thFlusher = Nothing
       , thNoop = True
       }
 
 -- | Initialize a 't:TelemetryHandle' from a 't:TelemetryConfig', starting the
--- background flusher when at least one sink (OTLP, console, or in-memory) is enabled.
+-- background flusher and optional Prometheus @/metrics@ HTTP listener when
+-- enabled.
 startTelemetry :: TelemetryConfig -> IO TelemetryHandle
 startTelemetry cfg = do
   let cap = fromIntegral (max 16 (telQueueCapacity cfg))
@@ -119,7 +129,9 @@ startTelemetry cfg = do
             if telSampleRatio cfg >= 1
               then SampleAlwaysOn
               else SampleTraceIdRatio (telSampleRatio cfg)
-      hasAnySink = telEnableInMemory cfg || telEnableConsole cfg || maybe False (const True) (telOtlpEndpoint cfg)
+      hasProm = maybe False (const True) (telPrometheusListen cfg)
+      hasBatchSink = telEnableInMemory cfg || telEnableConsole cfg || maybe False (const True) (telOtlpEndpoint cfg)
+      hasAnySink = hasBatchSink || hasProm
   spanQ <- newTBQueueIO cap
   metricQ <- newTBQueueIO cap
   logQ <- newTBQueueIO cap
@@ -131,12 +143,28 @@ startTelemetry cfg = do
     if telEnableInMemory cfg
       then Just <$> (InMemoryTelemetry <$> newTVarIO [] <*> newTVarIO [] <*> newTVarIO [])
       else pure Nothing
+  (mPromReg, mPromSrv) <-
+    case telPrometheusListen cfg of
+      Nothing -> pure (Nothing, Nothing)
+      Just listenAddr ->
+        case parseListenHostPort listenAddr of
+          Left _ -> do
+            atomically (modifyTVar' errCount (+ 1))
+            pure (Nothing, Nothing)
+          Right (host, port) -> do
+            reg <- newPrometheusRegistry
+            eSrv <- try (startPrometheusServer host port reg)
+            case eSrv of
+              Left (_ :: SomeException) -> do
+                atomically (modifyTVar' errCount (+ 1))
+                pure (Just reg, Nothing)
+              Right srv -> pure (Just reg, Just srv)
   mMgr <-
     case telOtlpEndpoint cfg of
       Just _ -> Just <$> newManager defaultManagerSettings
       Nothing -> pure Nothing
   mFlusher <-
-    if hasAnySink
+    if hasBatchSink
       then Just <$> async (loopFlusher (max 50 (telFlushIntervalMs cfg)) (flushQueues cfg spanQ metricQ logQ mMem mMgr errCount))
       else pure Nothing
   pure
@@ -151,6 +179,8 @@ startTelemetry cfg = do
       , thDroppedLogs = dLogs
       , thExportErrors = errCount
       , thInMemory = mMem
+      , thPromRegistry = mPromReg
+      , thPromServer = mPromSrv
       , thHttpManager = mMgr
       , thFlusher = mFlusher
       , thNoop = not hasAnySink
@@ -164,10 +194,16 @@ loopFlusher intervalMs action = go
       action `catch` (\(_ :: SomeException) -> pure ())
       go
 
--- | Cancel the background flusher and perform one final synchronous flush.
+-- | Cancel the background flusher, stop the Prometheus HTTP listener if running,
+-- and perform one final synchronous flush.
 shutdownTelemetry :: TelemetryHandle -> IO ()
 shutdownTelemetry th = do
   maybe (pure ()) cancel (thFlusher th)
+  case thPromServer th of
+    Nothing -> pure ()
+    Just (_, sock, worker) -> do
+      cancel worker
+      Sock.close sock `catch` (\(_ :: SomeException) -> pure ())
   flushTelemetry th
 
 -- | Immediately drain one batch from the span, metric, and log queues to all enabled sinks.
@@ -306,13 +342,20 @@ withSpan th mParent name kind initAttrs action
       when (scSampled ctx) (emitSpan SpanStatusOk)
       pure res
 
+emitMetricPoint :: TelemetryHandle -> MetricPoint -> IO ()
+emitMetricPoint th mp = do
+  maybe (pure ()) (`observePrometheusMetric` mp) (thPromRegistry th)
+  case thFlusher th of
+    Just _ -> tryEnqueue (thMetricQueue th) (thDroppedMetrics th) mp
+    Nothing -> pure ()
+
 -- | Record a monotonic counter delta metric point without blocking.
 recordCounter :: TelemetryHandle -> Text -> Double -> [(Text, Text)] -> IO ()
 recordCounter th name val attrs
   | thNoop th = pure ()
   | otherwise = do
       ts <- currentEpochNanos
-      tryEnqueue (thMetricQueue th) (thDroppedMetrics th) (MetricPoint name MetricCounter val ts attrs)
+      emitMetricPoint th (MetricPoint name MetricCounter val ts attrs)
 
 -- | Record a signed up-down counter delta metric point without blocking.
 recordUpDownCounter :: TelemetryHandle -> Text -> Double -> [(Text, Text)] -> IO ()
@@ -320,7 +363,7 @@ recordUpDownCounter th name val attrs
   | thNoop th = pure ()
   | otherwise = do
       ts <- currentEpochNanos
-      tryEnqueue (thMetricQueue th) (thDroppedMetrics th) (MetricPoint name MetricUpDownCounter val ts attrs)
+      emitMetricPoint th (MetricPoint name MetricUpDownCounter val ts attrs)
 
 -- | Record an instantaneous gauge observation without blocking.
 recordGauge :: TelemetryHandle -> Text -> Double -> [(Text, Text)] -> IO ()
@@ -328,7 +371,7 @@ recordGauge th name val attrs
   | thNoop th = pure ()
   | otherwise = do
       ts <- currentEpochNanos
-      tryEnqueue (thMetricQueue th) (thDroppedMetrics th) (MetricPoint name MetricGauge val ts attrs)
+      emitMetricPoint th (MetricPoint name MetricGauge val ts attrs)
 
 -- | Record a histogram sample (e.g. latency in milliseconds) without blocking.
 recordHistogram :: TelemetryHandle -> Text -> Double -> [(Text, Text)] -> IO ()
@@ -336,7 +379,7 @@ recordHistogram th name val attrs
   | thNoop th = pure ()
   | otherwise = do
       ts <- currentEpochNanos
-      tryEnqueue (thMetricQueue th) (thDroppedMetrics th) (MetricPoint name MetricHistogram val ts attrs)
+      emitMetricPoint th (MetricPoint name MetricHistogram val ts attrs)
 
 -- | Enqueue a structured log record optionally correlated with an active 't:SpanContext'.
 emitLog :: TelemetryHandle -> Maybe SpanContext -> LogLevel -> Text -> [(Text, Text)] -> IO ()
@@ -368,3 +411,11 @@ getTelemetryStats th =
 -- | Access the in-memory telemetry sink if 'telEnableInMemory' was enabled.
 getInMemoryTelemetry :: TelemetryHandle -> Maybe InMemoryTelemetry
 getInMemoryTelemetry = thInMemory
+
+-- | Access the in-process 'PrometheusRegistry' if 'telPrometheusListen' was enabled.
+getPrometheusRegistry :: TelemetryHandle -> Maybe PrometheusRegistry
+getPrometheusRegistry = thPromRegistry
+
+-- | Return the bound TCP port of the Prometheus @/metrics@ HTTP listener if running.
+telemetryPrometheusPort :: TelemetryHandle -> Maybe Int
+telemetryPrometheusPort th = (\(p, _, _) -> p) <$> thPromServer th
