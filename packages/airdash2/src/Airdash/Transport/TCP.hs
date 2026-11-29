@@ -79,7 +79,9 @@ startTcpListenerWithLimits host port getLimits onPacket = do
           let peer = sockAddrToPeer peerSa
           allowed <- sllAllowPeer limits peer `catch` (\(_ :: SomeException) -> pure False)
           if not allowed
-            then closeQuietly connSock
+            then do
+              sllOnConnRejected limits "unauthorized" `catch` (\(_ :: SomeException) -> pure ())
+              closeQuietly connSock
             else do
               let maxConns = sllMaxConnections limits
               (admitted, didCount) <-
@@ -93,8 +95,11 @@ startTcpListenerWithLimits host port getLimits onPacket = do
                         writeTVar activeConns (cur + 1)
                         pure (True, True)
               if not admitted
-                then closeQuietly connSock
-                else
+                then do
+                  sllOnConnRejected limits "max_connections" `catch` (\(_ :: SomeException) -> pure ())
+                  closeQuietly connSock
+                else do
+                  sllOnConnOpen limits `catch` (\(_ :: SomeException) -> pure ())
                   spawnTrackedConn connReg connSock $
                     ( do
                         Sock.setSocketOption connSock Sock.NoDelay 1
@@ -102,7 +107,9 @@ startTcpListenerWithLimits host port getLimits onPacket = do
                         runStreamServerLoopWithTimeout (sllReadTimeoutMs limits) bs (onPacket peer)
                     )
                       `catch` (\(_ :: SomeException) -> closeQuietly connSock)
-                      `finally` when didCount (atomically (modifyTVar' activeConns (\c -> max 0 (c - 1))))
+                      `finally` do
+                        sllOnConnClose limits `catch` (\(_ :: SomeException) -> pure ())
+                        when didCount (atomically (modifyTVar' activeConns (\c -> max 0 (c - 1))))
           acceptLoop sock activeConns connReg
 
 -- | Open a connected TCP 't:ByteStream' with @TCP_NODELAY@ for RFC 6613 upstreams.

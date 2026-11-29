@@ -16,6 +16,7 @@ module Airdash.Mux.ChallengePin
   , lookupChallengePinCache
   , insertChallengePinCache
   , sweepChallengePinCache
+  , challengePinEntryCount
   ) where
 
 import Control.Concurrent.STM
@@ -146,3 +147,8 @@ sweepChallengePinCache cache = do
         writeTVar var PinShard {psByKey = liveMap, psByExpiry = liveSet}
         pure (Set.size expiredSet)
       pure (acc + removed)
+
+-- | Return the current total number of pinned @State@ entries across all shards.
+challengePinEntryCount :: ChallengePinCache -> IO Int
+challengePinEntryCount cache =
+  V.foldM (\acc var -> (+ acc) . Map.size . psByKey <$> readTVarIO var) 0 (cpShardsVec cache)

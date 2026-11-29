@@ -226,7 +226,8 @@ startServerWithDict dict cfg mCustomPolicy runner = do
 
       inFlightVar <- newTVarIO (0 :: Int)
       rateLimiter <- newTVarIO Map.empty
-      sweeper <- async (cacheSweeperLoop dedup pinCache)
+      startNs <- getMonotonicTimeNSec
+      sweeper <- async (cacheSweeperLoop tel startNs dedup pinCache)
 
       eListeners <- startAllListeners store dedup muxRt backendReg tel inFlightVar rateLimiter runner (cfgListeners cfg)
       case eListeners of
@@ -237,7 +238,9 @@ startServerWithDict dict cfg mCustomPolicy runner = do
           closeBackendRegistry backendReg
           shutdownTelemetry tel
           pure (Left err)
-        Right (portsMap, radSecTlsMap, socks, listenerAsyncs) ->
+        Right (portsMap, radSecTlsMap, socks, listenerAsyncs) -> do
+          recordGauge tel "airdash.config.generation" 1.0 []
+          emitRuntimeGauges tel startNs dedup pinCache
           pure $
             Right
               AirdashServer
@@ -304,6 +307,7 @@ reloadServer srv newCfg = do
                   let tlsCount = length srvTlsUpdates + Map.size cliTlsMap
                   when (tlsCount > 0) $
                     recordCounter (srvTelemetry srv) "airdash.tls.reloaded" (fromIntegral tlsCount) []
+                  recordGauge (srvTelemetry srv) "airdash.config.generation" (fromIntegral gen) []
                   pure (Right gen)
 
 -- | Load an 't:AirdashConfig' YAML file from disk and apply it via 'reloadServer'.
@@ -359,13 +363,24 @@ buildRadSecListenerTlsUpdates activeVars newListeners = go [] (Map.toList active
                 Left err -> pure (Left ("RadSec listener " <> lName <> ": " <> err))
                 Right params -> go ((tlsVar, params) : acc) rest
 
-cacheSweeperLoop :: DedupCache -> ChallengePinCache -> IO ()
-cacheSweeperLoop dedup pinCache = go
+emitRuntimeGauges :: TelemetryHandle -> Word64 -> DedupCache -> ChallengePinCache -> IO ()
+emitRuntimeGauges tel startNs dedup pinCache = do
+  dCount <- dedupEntryCount dedup `catch` (\(_ :: SomeException) -> pure 0)
+  pCount <- challengePinEntryCount pinCache `catch` (\(_ :: SomeException) -> pure 0)
+  nowNs <- getMonotonicTimeNSec
+  let upSec = if nowNs >= startNs then fromIntegral (nowNs - startNs) / 1.0e9 else 0.0
+  recordGauge tel "airdash.cache.entries" (fromIntegral dCount) [("cache", "dedup")]
+  recordGauge tel "airdash.cache.entries" (fromIntegral pCount) [("cache", "challenge_pin")]
+  recordGauge tel "airdash.server.uptime_seconds" upSec []
+
+cacheSweeperLoop :: TelemetryHandle -> Word64 -> DedupCache -> ChallengePinCache -> IO ()
+cacheSweeperLoop tel startNs dedup pinCache = go
   where
     go = do
       threadDelay 5_000_000
       _ <- sweepDedup dedup `catch` (\(_ :: SomeException) -> pure 0)
       _ <- sweepChallengePinCache pinCache `catch` (\(_ :: SomeException) -> pure 0)
+      emitRuntimeGauges tel startNs dedup pinCache `catch` (\(_ :: SomeException) -> pure ())
       go
 
 startAllListeners ::
@@ -406,6 +421,11 @@ startOneListener ::
   IO (Either Text (Int, Socket, Async (), Maybe (TVar TLS.ServerParams)))
 startOneListener store dedup muxRt reg tel inFlightVar rateLimiter runner lc =
   let handler peer raw = handleRawPacket store dedup muxRt reg tel inFlightVar rateLimiter runner (lcTransport lc) (lcRole lc) peer raw
+      transportLabel :: Text
+      transportLabel =
+        case lcTransport lc of
+          TransportRadSec -> "radsec"
+          _ -> "tcp"
       getLimits = do
         rcfg <- readConfigStore store
         let sec = cfgSecurity (rcfgRaw rcfg)
@@ -419,6 +439,12 @@ startOneListener store dedup muxRt reg tel inFlightVar rateLimiter runner lc =
                 let ok = isJust (matchClient clients peer (lcTransport lc) (lcRole lc))
                 when (not ok) $ recordCounter tel "airdash.connections.unauthorized" 1 []
                 pure ok
+            , sllOnConnOpen =
+                recordUpDownCounter tel "airdash.connections.active" 1 [("transport", transportLabel)]
+            , sllOnConnClose =
+                recordUpDownCounter tel "airdash.connections.active" (-1) [("transport", transportLabel)]
+            , sllOnConnRejected = \reason ->
+                recordCounter tel "airdash.connections.rejected" 1 [("transport", transportLabel), ("reason", reason)]
             }
    in case lcTransport lc of
         TransportUDP -> do
@@ -506,9 +532,12 @@ handleRawPacket store dedup muxRt reg tel inFlightVar rateLimiter runner transpo
       recordCounter tel "airdash.packets.overloaded" 1 []
       recordCounter tel "airdash.packets.dropped" 1 [("client", "unknown"), ("code", "unknown"), ("reason", "overloaded")]
       pure Nothing
-    else
+    else do
+      recordUpDownCounter tel "airdash.server.inflight_requests" 1 []
       handleRawPacketBody rcfg dedup muxRt reg tel rateLimiter runner transport role peer raw
-        `finally` when didAcquire (atomically (modifyTVar' inFlightVar (\n -> max 0 (n - 1))))
+        `finally` do
+          recordUpDownCounter tel "airdash.server.inflight_requests" (-1) []
+          when didAcquire (atomically (modifyTVar' inFlightVar (\n -> max 0 (n - 1))))
 
 handleRawPacketBody ::
   RuntimeConfig ->

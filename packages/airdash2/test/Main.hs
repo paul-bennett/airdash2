@@ -2631,6 +2631,76 @@ liveIntegrationTests dict =
                   hasMetric "airdash.upstream.packets_dropped" [("target", "up-late"), ("reason", "unmatched_id")]
                 assertBool "upstream.packets_dropped records malformed" $
                   hasMetric "airdash.upstream.packets_dropped" [("target", "up-late"), ("reason", "malformed")]
+    , testCase "Issue #28: server capacity, active/rejected connections, cache occupancy, uptime, and config generation gauges" $ do
+        -- 1. Pure ChallengePinCache count check
+        sp <- newChallengePinCache 8 60
+        challengePinEntryCount sp >>= (@?= 0)
+        insertChallengePinCache sp "st-1" (TargetId "up-a")
+        insertChallengePinCache sp "st-2" (TargetId "up-b")
+        challengePinEntryCount sp >>= (@?= 2)
+
+        -- 2. Live server gauges across TCP connections, max_connections rejection, inflight requests, and hot-reload
+        let sec = SharedSecret "0123456789abcdef0123456789abcdef"
+            cfg =
+              AirdashConfig
+                { cfgDictionaries = []
+                , cfgListeners = [ListenerConfig "tcp-auth" "127.0.0.1" 0 TransportTCP RoleAuth Nothing]
+                , cfgClients = [ClientDef (ClientId "gauge-nas") "Gauge NAS" "127.0.0.1" sec]
+                , cfgUpstreams = []
+                , cfgBackends = []
+                , cfgRoutes = []
+                , cfgDedup = defaultDedupConfig
+                , cfgStatePin = defaultStatePinConfig
+                , cfgSecurity = defaultSecurityConfig {secMaxTcpConnections = 1}
+                , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True, telSampleRatio = 1.0, telBatchSize = 512}
+                }
+            acceptAll _ = pure (DecisionAccept [])
+        srv <- either (assertFailure . T.unpack) pure =<< runServerWithPolicy cfg acceptAll
+        bracket (pure srv) stopServer $ \s -> do
+          let tcpPort = serverBoundPorts s Map.! "tcp-auth"
+          -- Open first TCP connection, send a request, and hold it open while opening a 2nd connection (rejected by max_connections=1)
+          let hints = Sock.defaultHints {addrSocketType = Stream}
+          ai <- resolveAddrOne hints "127.0.0.1" (show tcpPort)
+          bracket (Sock.openSocket ai) Sock.close $ \sock1 -> do
+            Sock.connect sock1 (addrAddress ai)
+            bs1 <- socketToByteStream sock1 "127.0.0.1"
+            req <- either (assertFailure . T.unpack) pure $ buildClientRequest dict sec AccessRequest 1 (Authenticator (BS.replicate 16 0x71)) True [("User-Name", "alice")]
+            sendFramedRadius bs1 (encodePacket req)
+            eRaw <- recvFramedRadius bs1
+            raw <- either (assertFailure . T.unpack) pure eRaw
+            resp <- either (assertFailure . show) pure (decodePacket raw)
+            pktCode resp @?= AccessAccept
+
+            -- 2nd concurrent connection exceeds secMaxTcpConnections = 1 -> connections.rejected(max_connections)
+            bracket (Sock.openSocket ai) Sock.close $ \sock2 -> do
+              Sock.connect sock2 (addrAddress ai)
+              threadDelay 80_000
+          -- Wait briefly for sock1 close handler to emit connections.active (-1)
+          threadDelay 80_000
+
+          -- Hot-reload server -> config.generation advances to 2
+          eGen <- reloadServer s cfg
+          eGen @?= Right 2
+
+          flushTelemetry (serverTelemetry s)
+          im <- maybe (assertFailure "Expected in-memory telemetry") pure (getInMemoryTelemetry (serverTelemetry s))
+          metrics <- readTVarIO (imMetrics im)
+          let hasMetric name reqAttrs =
+                any (\m -> mpName m == name && all (`elem` mpAttributes m) reqAttrs) metrics
+              sumMetric name reqAttrs =
+                sum [mpValue m | m <- metrics, mpName m == name, all (`elem` mpAttributes m) reqAttrs]
+              genValues = [mpValue m | m <- metrics, mpName m == "airdash.config.generation"]
+
+          assertBool "config.generation records 1.0 on startup and 2.0 after reload" (1.0 `elem` genValues && 2.0 `elem` genValues)
+          assertBool "cache.entries emitted for dedup" (hasMetric "airdash.cache.entries" [("cache", "dedup")])
+          assertBool "cache.entries emitted for challenge_pin" (hasMetric "airdash.cache.entries" [("cache", "challenge_pin")])
+          assertBool "server.uptime_seconds gauge emitted" (any (\m -> mpName m == "airdash.server.uptime_seconds" && mpValue m >= 0.0) metrics)
+          assertBool "server.inflight_requests recorded" (any (\m -> mpName m == "airdash.server.inflight_requests") metrics)
+          sumMetric "airdash.server.inflight_requests" [] @?= 0.0
+          assertBool "connections.active recorded for tcp" (hasMetric "airdash.connections.active" [("transport", "tcp")])
+          sumMetric "airdash.connections.active" [("transport", "tcp")] @?= 0.0
+          assertBool "connections.rejected recorded for max_connections" $
+            hasMetric "airdash.connections.rejected" [("transport", "tcp"), ("reason", "max_connections")]
     ]
   where
     sendUdpOnceMaybe _ port wire =

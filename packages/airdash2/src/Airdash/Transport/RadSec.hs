@@ -284,7 +284,9 @@ startRadSecListenerDynamic host port tlsParamsVar getLimits onPacket = do
           let peer = sockAddrToPeer peerSa
           allowed <- sllAllowPeer limits peer `catch` (\(_ :: SomeException) -> pure False)
           if not allowed
-            then closeQuietly connSock
+            then do
+              sllOnConnRejected limits "unauthorized" `catch` (\(_ :: SomeException) -> pure ())
+              closeQuietly connSock
             else do
               let maxConns = sllMaxConnections limits
               (admitted, didCount) <-
@@ -298,8 +300,11 @@ startRadSecListenerDynamic host port tlsParamsVar getLimits onPacket = do
                         writeTVar activeConns (cur + 1)
                         pure (True, True)
               if not admitted
-                then closeQuietly connSock
-                else
+                then do
+                  sllOnConnRejected limits "max_connections" `catch` (\(_ :: SomeException) -> pure ())
+                  closeQuietly connSock
+                else do
+                  sllOnConnOpen limits `catch` (\(_ :: SomeException) -> pure ())
                   spawnTrackedConn connReg connSock $
                     ( do
                         Sock.setSocketOption connSock Sock.NoDelay 1
@@ -313,7 +318,9 @@ startRadSecListenerDynamic host port tlsParamsVar getLimits onPacket = do
                         runStreamServerLoopWithTimeout (sllReadTimeoutMs limits) bs (onPacket peer)
                     )
                       `catch` (\(_ :: SomeException) -> closeQuietly connSock)
-                      `finally` when didCount (atomically (modifyTVar' activeConns (\c -> max 0 (c - 1))))
+                      `finally` do
+                        sllOnConnClose limits `catch` (\(_ :: SomeException) -> pure ())
+                        when didCount (atomically (modifyTVar' activeConns (\c -> max 0 (c - 1))))
           acceptLoop sock activeConns connReg
 
 -- | Create an auto-scaling RFC 6614 RadSec TLS/TCP upstream client pool.

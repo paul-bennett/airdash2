@@ -154,6 +154,9 @@ data StreamListenerLimits = StreamListenerLimits
   , sllReadTimeoutMs :: !Int
   , sllTlsHandshakeTimeoutMs :: !Int
   , sllAllowPeer :: PeerAddr -> IO Bool
+  , sllOnConnOpen :: IO ()
+  , sllOnConnClose :: IO ()
+  , sllOnConnRejected :: Text -> IO ()
   }
 
 -- | Default 't:StreamListenerLimits' (512 connections, 30 s frame timeout, 10 s TLS handshake timeout, allow all peers).
@@ -164,6 +167,9 @@ defaultStreamListenerLimits =
     , sllReadTimeoutMs = 30000
     , sllTlsHandshakeTimeoutMs = 10000
     , sllAllowPeer = \_ -> pure True
+    , sllOnConnOpen = pure ()
+    , sllOnConnClose = pure ()
+    , sllOnConnRejected = \_ -> pure ()
     }
 
 -- | Registry of accepted client stream sockets and worker asyncs so listener
