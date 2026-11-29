@@ -60,6 +60,7 @@ main = do
               putStrLn ("  Routes:      " <> show (length (cfgRoutes cfg)))
               putStrLn ("  Attributes:  " <> show (length (allAttributes dict)))
               putStrLn ("  Encrypted:   " <> show (Map.size (dictEncryptedMap dict)))
+              mapM_ (\w -> TIO.hPutStrLn stderr ("Warning: " <> w)) (auditConfigWarnings cfg)
     OptDumpDict cfgPath -> do
       eCfg <- loadConfigFile cfgPath
       cfg <- case eCfg of

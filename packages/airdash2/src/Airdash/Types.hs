@@ -21,6 +21,7 @@ module Airdash.Types
   , defaultHealthCheckConfig
   , SecurityConfig (..)
   , defaultSecurityConfig
+  , strictSecurityConfig
   , ClientDef (..)
   , UpstreamDef (..)
   , upstreamSecret
@@ -195,6 +196,15 @@ data SecurityConfig = SecurityConfig
   -- ^ Per-client sustained packet rate limit in packets/sec (@0@ = unlimited; default @0@).
   , secClientBurst :: !Int
   -- ^ Per-client token-bucket burst capacity (@0@ = defaults to @max_client_pps@ when enabled; default @0@).
+  , secRequireMessageAuthenticatorAll :: !Bool
+  -- ^ @draft-ietf-radext-deprecating-radius@: require valid @Message-Authenticator@ on **all** packet
+  -- types including @Accounting-*@, @CoA-*@, and @Disconnect-*@ (default @False@).
+  , secDisableUdp :: !Bool
+  -- ^ Reject plaintext UDP listeners and UDP upstreams globally in favor of RadSec/TCP (default @False@).
+  , secMinUdpSecretBytes :: !Int
+  -- ^ Minimum shared secret length in octets enforced by @validateConfig@ for UDP peers (@0@ = warn only in audit; @16@ in strict profile).
+  , secAllowedRealms :: ![Text]
+  -- ^ Optional realm allowlist (exact domain like @\"example.com\"@ or suffix like @\".example.com\"@) enforced before routing/proxying; empty disables filtering.
   }
   deriving stock (Eq, Show, Generic)
 
@@ -214,23 +224,45 @@ defaultSecurityConfig =
     , secMaxAvpsPerPacket = 256
     , secMaxClientPps = 0
     , secClientBurst = 0
+    , secRequireMessageAuthenticatorAll = False
+    , secDisableUdp = False
+    , secMinUdpSecretBytes = 0
+    , secAllowedRealms = []
+    }
+
+-- | Opt-in strict @draft-ietf-radext-deprecating-radius@ hardening profile:
+-- requires @Message-Authenticator@ on all packet types, disables plaintext UDP,
+-- enforces @>= 16@-octet shared secrets, and enables Blast-RADIUS proxy-state checks.
+strictSecurityConfig :: SecurityConfig
+strictSecurityConfig =
+  defaultSecurityConfig
+    { secRequireMessageAuthenticator = True
+    , secRequireMessageAuthenticatorAll = True
+    , secDisableUdp = True
+    , secMinUdpSecretBytes = 16
     }
 
 instance FromJSON SecurityConfig where
-  parseJSON = withObject "SecurityConfig" $ \o ->
+  parseJSON = withObject "SecurityConfig" $ \o -> do
+    useStrict <- o .:? "strict_profile" .!= False
+    let baseCfg = if useStrict then strictSecurityConfig else defaultSecurityConfig
     SecurityConfig
-      <$> o .:? "require_message_authenticator" .!= secRequireMessageAuthenticator defaultSecurityConfig
-      <*> o .:? "limit_proxy_state" .!= secLimitProxyState defaultSecurityConfig
-      <*> o .:? "coa_replay_window_seconds" .!= secCoaReplayWindowSec defaultSecurityConfig
-      <*> o .:? "reject_delay_ms" .!= secRejectDelayMs defaultSecurityConfig
-      <*> o .:? "max_proxy_hops" .!= secMaxProxyHops defaultSecurityConfig
-      <*> o .:? "max_inflight_requests" .!= secMaxInFlightRequests defaultSecurityConfig
-      <*> o .:? "max_tcp_connections" .!= secMaxTcpConnections defaultSecurityConfig
-      <*> o .:? "stream_read_timeout_ms" .!= secStreamReadTimeoutMs defaultSecurityConfig
-      <*> o .:? "tls_handshake_timeout_ms" .!= secTlsHandshakeTimeoutMs defaultSecurityConfig
-      <*> o .:? "max_avps_per_packet" .!= secMaxAvpsPerPacket defaultSecurityConfig
-      <*> o .:? "max_client_pps" .!= secMaxClientPps defaultSecurityConfig
-      <*> o .:? "client_burst" .!= secClientBurst defaultSecurityConfig
+      <$> o .:? "require_message_authenticator" .!= secRequireMessageAuthenticator baseCfg
+      <*> o .:? "limit_proxy_state" .!= secLimitProxyState baseCfg
+      <*> o .:? "coa_replay_window_seconds" .!= secCoaReplayWindowSec baseCfg
+      <*> o .:? "reject_delay_ms" .!= secRejectDelayMs baseCfg
+      <*> o .:? "max_proxy_hops" .!= secMaxProxyHops baseCfg
+      <*> o .:? "max_inflight_requests" .!= secMaxInFlightRequests baseCfg
+      <*> o .:? "max_tcp_connections" .!= secMaxTcpConnections baseCfg
+      <*> o .:? "stream_read_timeout_ms" .!= secStreamReadTimeoutMs baseCfg
+      <*> o .:? "tls_handshake_timeout_ms" .!= secTlsHandshakeTimeoutMs baseCfg
+      <*> o .:? "max_avps_per_packet" .!= secMaxAvpsPerPacket baseCfg
+      <*> o .:? "max_client_pps" .!= secMaxClientPps baseCfg
+      <*> o .:? "client_burst" .!= secClientBurst baseCfg
+      <*> o .:? "require_message_authenticator_all" .!= secRequireMessageAuthenticatorAll baseCfg
+      <*> o .:? "disable_udp" .!= secDisableUdp baseCfg
+      <*> o .:? "min_udp_secret_bytes" .!= secMinUdpSecretBytes baseCfg
+      <*> o .:? "allowed_realms" .!= secAllowedRealms baseCfg
 
 instance ToJSON SecurityConfig where
   toJSON sc =
@@ -247,6 +279,10 @@ instance ToJSON SecurityConfig where
       , "max_avps_per_packet" .= secMaxAvpsPerPacket sc
       , "max_client_pps" .= secMaxClientPps sc
       , "client_burst" .= secClientBurst sc
+      , "require_message_authenticator_all" .= secRequireMessageAuthenticatorAll sc
+      , "disable_udp" .= secDisableUdp sc
+      , "min_udp_secret_bytes" .= secMinUdpSecretBytes sc
+      , "allowed_realms" .= secAllowedRealms sc
       ]
 
 -- | Configured RADIUS client (NAS) definition with IP/CIDR matcher and shared secret.

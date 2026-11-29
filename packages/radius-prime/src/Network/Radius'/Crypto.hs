@@ -35,6 +35,7 @@ module Network.Radius'.Crypto
   , verifyMessageAuthenticator
   , validateEapSecurity
   , validateBlastRadius
+  , validateStrictMessageAuthenticator
   , finalizeRequest
   , finalizeResponse
 
@@ -239,11 +240,32 @@ validateBlastRadius ::
   Packet ->
   Either CryptoError ()
 validateBlastRadius dict secret authForHmac requireMa limitProxyState pkt =
+  validateStrictMessageAuthenticator dict secret authForHmac requireMa False limitProxyState pkt
+
+-- | Strict post-Blast-RADIUS (@draft-ietf-radext-deprecating-radius@) @Message-Authenticator@
+-- validation extending 'validateBlastRadius':
+--
+--   * When @requireMaAll@ is @True@, requires a valid @Message-Authenticator@ on **all** packet
+--     codes (including @Accounting-*@, @CoA-*@, and @Disconnect-*@, not only @Access-*@).
+--   * When @requireMaAccess@ is @True@, requires it on all @Access-*@ packets.
+--   * When @limitProxyState@ is @True@, rejects @Access-Request@ carrying @Proxy-State@ without
+--     @Message-Authenticator@.
+validateStrictMessageAuthenticator ::
+  Dictionary ->
+  SharedSecret ->
+  Authenticator ->
+  Bool ->
+  Bool ->
+  Bool ->
+  Packet ->
+  Either CryptoError ()
+validateStrictMessageAuthenticator dict secret authForHmac requireMaAccess requireMaAll limitProxyState pkt =
   let isAccess = pktCode pkt `elem` [AccessRequest, AccessAccept, AccessReject, AccessChallenge]
       required =
-        hasEapMessage dict pkt
+        requireMaAll
+          || hasEapMessage dict pkt
           || pktCode pkt == StatusServer
-          || (requireMa && isAccess)
+          || (requireMaAccess && isAccess)
           || (limitProxyState && pktCode pkt == AccessRequest && hasProxyState dict pkt)
       present = hasMessageAuthenticator dict pkt
    in if required && not present

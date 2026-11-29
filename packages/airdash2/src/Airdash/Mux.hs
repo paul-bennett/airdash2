@@ -306,7 +306,10 @@ realizeDecision dict upMap mr ctx spanCtx req decision = do
   secCfg <- readTVarIO (mrSecurity mr)
   let secret = cdSecret (rcClient ctx)
       reqAuth = pktAuthenticator req
-      needMa = hasMessageAuthenticator dict req || secRequireMessageAuthenticator secCfg
+      needMa =
+        hasMessageAuthenticator dict req
+          || secRequireMessageAuthenticator secCfg
+          || secRequireMessageAuthenticatorAll secCfg
   mPkt <-
     case decision of
       DecisionDrop reason -> do
@@ -533,9 +536,12 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
           Left err -> ioError (userError ("Re-key request failed: " <> show err))
           Right rekeyed -> do
             let needOutMa =
-                  pktCode rekeyed == AccessRequest
-                    && not (hasMessageAuthenticator dict rekeyed)
-                    && (secRequireMessageAuthenticator secCfg || addProxyState)
+                  not (hasMessageAuthenticator dict rekeyed)
+                    && ( secRequireMessageAuthenticatorAll secCfg
+                          || ( pktCode rekeyed == AccessRequest
+                                && (secRequireMessageAuthenticator secCfg || addProxyState)
+                             )
+                       )
                 finalReq =
                   if needOutMa
                     then finalizeRequest dict upSec True rekeyed
@@ -549,7 +555,7 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
           let codeOk = pktCode upResp `elem` expectedResponseCodes (pktCode reqPkt)
               authOk = verifyResponseAuth upSec actualUpAuth upResp
               maOk =
-                case validateBlastRadius dict upSec actualUpAuth (secRequireMessageAuthenticator secCfg) False upResp of
+                case validateStrictMessageAuthenticator dict upSec actualUpAuth (secRequireMessageAuthenticator secCfg) (secRequireMessageAuthenticatorAll secCfg) False upResp of
                   Right () -> True
                   Left _ -> False
           if not codeOk

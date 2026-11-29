@@ -29,6 +29,7 @@ module Airdash.Config
   , loadConfigFile
   , parseConfigYaml
   , validateConfig
+  , auditConfigWarnings
   , loadConfiguredDictionaries
   , loadConfiguredBackends
   , compileConfigPolicy
@@ -58,7 +59,7 @@ import Data.Word (Word32, Word64)
 import Data.Yaml qualified as Yaml
 import GHC.Generics (Generic)
 import Network.ProtoDict
-import Network.Radius'.Types (IPv4 (..), PacketCode (..), ipv6ToWord64Pair, parseIPv4, parseIPv6)
+import Network.Radius'.Types (IPv4 (..), PacketCode (..), SharedSecret (..), ipv6ToWord64Pair, parseIPv4, parseIPv6)
 import Airdash.Auth.Backend
 import Airdash.Pipeline
 import Airdash.Policy (Policy)
@@ -380,12 +381,17 @@ loadConfigFile path = do
   bs <- BS.readFile path
   pure (parseConfigYaml bs)
 
--- | Validate referential integrity and shard bounds of a parsed 't:AirdashConfig'.
+-- | Validate referential integrity, shard bounds, and strict security policy
+-- constraints (@disable_udp@, @min_udp_secret_bytes@) of a parsed 't:AirdashConfig'.
 validateConfig :: AirdashConfig -> Either Text ()
 validateConfig cfg = do
   let knownTargets = map udId (cfgUpstreams cfg)
       knownBackends = map backendConfigId (cfgBackends cfg)
+      sec = cfgSecurity cfg
+      hasUdpListener = any (\l -> lcTransport l == TransportUDP) (cfgListeners cfg)
   mapM_ (validateRoute knownTargets knownBackends) (cfgRoutes cfg)
+  whenStrictUdpDisabled sec
+  whenShortUdpSecrets sec hasUdpListener
   if dcShards (cfgDedup cfg) < 1
     then Left "dedup.shards must be >= 1"
     else
@@ -393,6 +399,57 @@ validateConfig cfg = do
         then Left "state_pinning.shards must be >= 1"
         else Right ()
   where
+    whenStrictUdpDisabled sec
+      | not (secDisableUdp sec) = Right ()
+      | otherwise = do
+          case [lcName l | l <- cfgListeners cfg, lcTransport l == TransportUDP] of
+            (lname : _) ->
+              Left ("Plaintext UDP listener '" <> lname <> "' is forbidden when security.disable_udp is enabled")
+            [] -> Right ()
+          case [unTargetId (udId u) | u <- cfgUpstreams cfg, udTransport u == TransportUDP] of
+            (uname : _) ->
+              Left ("Plaintext UDP upstream '" <> uname <> "' is forbidden when security.disable_udp is enabled")
+            [] -> Right ()
+
+    whenShortUdpSecrets sec hasUdpListener
+      | secMinUdpSecretBytes sec <= 0 = Right ()
+      | otherwise = do
+          let minLen = secMinUdpSecretBytes sec
+          if hasUdpListener
+            then
+              case [ (unClientId (cdId c), BS.length (unSharedSecret (cdSecret c)))
+                   | c <- cfgClients cfg
+                   , BS.length (unSharedSecret (cdSecret c)) < minLen
+                   ] of
+                ((cid, n) : _) ->
+                  Left
+                    ( "UDP client '"
+                        <> cid
+                        <> "' shared secret length ("
+                        <> T.pack (show n)
+                        <> " bytes) is below security.min_udp_secret_bytes ("
+                        <> T.pack (show minLen)
+                        <> ")"
+                    )
+                [] -> Right ()
+            else Right ()
+          case [ (unTargetId (udId u), BS.length (unSharedSecret (upstreamSecret u)))
+               | u <- cfgUpstreams cfg
+               , udTransport u == TransportUDP
+               , BS.length (unSharedSecret (upstreamSecret u)) < minLen
+               ] of
+            ((uid, n) : _) ->
+              Left
+                ( "UDP upstream '"
+                    <> uid
+                    <> "' shared secret length ("
+                    <> T.pack (show n)
+                    <> " bytes) is below security.min_udp_secret_bytes ("
+                    <> T.pack (show minLen)
+                    <> ")"
+                )
+            [] -> Right ()
+
     validateRoute knownTargets knownBackends route =
       case rcAction route of
         ActionForward fac ->
@@ -408,6 +465,38 @@ validateConfig cfg = do
             then Right ()
             else Left ("Route " <> rcName route <> " references unknown backend: " <> unBackendId bid)
         _ -> Right ()
+
+-- | Produce non-fatal @draft-ietf-radext-deprecating-radius@ security audit
+-- warnings for an 't:AirdashConfig' (e.g., UDP shared secrets shorter than
+-- 16 octets), suitable for @airdash2 --check-config@.
+auditConfigWarnings :: AirdashConfig -> [Text]
+auditConfigWarnings cfg =
+  let hasUdpListener = any (\l -> lcTransport l == TransportUDP) (cfgListeners cfg)
+      clientWarns =
+        if hasUdpListener
+          then
+            [ "Client '"
+                <> unClientId (cdId c)
+                <> "' uses a weak UDP shared secret ("
+                <> T.pack (show len)
+                <> " bytes; draft-ietf-radext-deprecating-radius recommends >= 16 octets)"
+            | c <- cfgClients cfg
+            , let len = BS.length (unSharedSecret (cdSecret c))
+            , len < 16
+            ]
+          else []
+      upstreamWarns =
+        [ "UDP upstream '"
+            <> unTargetId (udId u)
+            <> "' uses a weak shared secret ("
+            <> T.pack (show len)
+            <> " bytes; draft-ietf-radext-deprecating-radius recommends >= 16 octets)"
+        | u <- cfgUpstreams cfg
+        , udTransport u == TransportUDP
+        , let len = BS.length (unSharedSecret (upstreamSecret u))
+        , len < 16
+        ]
+   in clientWarns <> upstreamWarns
 
 -- | Load and register all YAML-configured auth/directory backends into a 'BackendRegistry'.
 loadConfiguredBackends :: BackendRegistry -> [BackendConfig] -> IO (Either Text ())

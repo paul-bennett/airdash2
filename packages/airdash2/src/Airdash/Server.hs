@@ -32,6 +32,8 @@ module Airdash.Server
   , isPacketAllowedForRole
   , validateCoaEventTimestamp
   , detectProxyLoop
+  , isValidRealmSyntax
+  , isRealmAllowed
   ) where
 
 import Control.Concurrent (threadDelay)
@@ -41,6 +43,7 @@ import Control.Exception (SomeException, catch, finally, onException)
 import Control.Monad (when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.Char (isAscii, isAsciiLower, isAsciiUpper, isDigit)
 import Data.List (find)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -55,6 +58,7 @@ import Network.ProtoDict.Compile (lookupByName)
 import Network.ProtoDict.Types (AttrDef (..), AttrOid (..), Dictionary)
 import Network.Radius'.Attribute (getAttrByName, setAttrByName)
 import Network.Radius'.Crypto
+import Network.Radius'.NAI (naiRoutingRealm, normalizeNai, parseNai)
 import Network.Radius'.Types
 import Network.Radius'.Wire (decodePacket, encodePacket)
 import Network.Socket (Socket)
@@ -578,7 +582,7 @@ handleRawPacketBody rcfg dedup muxRt reg tel rateLimiter runner transport role p
                               then zeroAuthenticator
                               else pktAuthenticator pkt
                           maOk =
-                            case validateBlastRadius dict secret authForHmac (secRequireMessageAuthenticator secCfg) (secLimitProxyState secCfg) pkt of
+                            case validateStrictMessageAuthenticator dict secret authForHmac (secRequireMessageAuthenticator secCfg) (secRequireMessageAuthenticatorAll secCfg) (secLimitProxyState secCfg) pkt of
                               Right () -> True
                               Left _ -> False
                       if not (authOk && maOk)
@@ -597,7 +601,8 @@ handleRawPacketBody rcfg dedup muxRt reg tel rateLimiter runner transport role p
                                     either (const (Packet nakCode (pktId pkt) (pktAuthenticator pkt) [])) id $
                                       setAttrByName dict "Error-Cause" (ValWord32 404) $
                                         Packet nakCode (pktId pkt) (pktAuthenticator pkt) (echoInboundProxyState dict pkt [])
-                                  signedNak = finalizeResponse dict secret (pktAuthenticator pkt) (hasMessageAuthenticator dict pkt) baseNak
+                                  needNakMa = hasMessageAuthenticator dict pkt || secRequireMessageAuthenticatorAll secCfg
+                                  signedNak = finalizeResponse dict secret (pktAuthenticator pkt) needNakMa baseNak
                               pure (Just (encodePacket signedNak))
                             Right () ->
                               case detectProxyLoop dict (mrInstanceTag muxRt) (secMaxProxyHops secCfg) pkt of
@@ -607,50 +612,56 @@ handleRawPacketBody rcfg dedup muxRt reg tel rateLimiter runner transport role p
                                   if pktCode pkt == AccessRequest
                                     then do
                                       let rejAvps = echoInboundProxyState dict pkt [RawAvp 18 "RADIUS proxy loop detected"]
-                                          needMa = hasMessageAuthenticator dict pkt || secRequireMessageAuthenticator secCfg
+                                          needMa = hasMessageAuthenticator dict pkt || secRequireMessageAuthenticator secCfg || secRequireMessageAuthenticatorAll secCfg
                                           rejPkt = finalizeResponse dict secret (pktAuthenticator pkt) needMa (Packet AccessReject (pktId pkt) (pktAuthenticator pkt) rejAvps)
                                       pure (Just (encodePacket rejPkt))
                                     else pure Nothing
-                                Nothing -> do
-                                  let dKey =
-                                        DedupKey
-                                          { dkClientAddr = paHost peer
-                                          , dkClientPort = paPort peer
-                                          , dkPacketCode = codeToWord8 (pktCode pkt)
-                                          , dkPacketId = pktId pkt
-                                          , dkAuthenticator = unAuthenticator (pktAuthenticator pkt)
-                                          }
-                                  dRes <- checkAndRegister dedup dKey
-                                  case dRes of
-                                    DedupDuplicateInFlight -> do
-                                      recordCounter tel "airdash.dedup.inflight_drop" 1 []
+                                Nothing ->
+                                  case checkPacketRealmAllowlist dict (secAllowedRealms secCfg) pkt of
+                                    Left realmErr -> do
+                                      recordCounter tel "airdash.packets.realm_rejected" 1 [("client", unClientId (cdId (rcClient ctx)))]
+                                      emitLog tel (Just spanCtx) LogWarn realmErr []
                                       pure Nothing
-                                    DedupCachedReply cached -> do
-                                      recordCounter tel "airdash.dedup.cache_hit" 1 []
-                                      tEnd <- getMonotonicTimeNSec
-                                      let latMs = if tEnd >= tStart then fromIntegral (tEnd - tStart) / 1_000_000.0 else 0.0
-                                          cachedCode = either (const (UnknownCode 0)) pktCode (decodePacket cached)
-                                      emitAccessLog tel (cfgTelemetry (rcfgRaw rcfg)) dict ctx spanCtx pkt cachedCode latMs (Just "cache_hit")
-                                      pure (Just cached)
-                                    DedupNew ->
-                                      ( do
-                                          decision <- runner rcfg muxRt reg ctx spanCtx attrsVar pkt
-                                          mReplyPkt <- realizeDecision dict (rcfgUpstreams rcfg) muxRt ctx spanCtx pkt decision
+                                    Right () -> do
+                                      let dKey =
+                                            DedupKey
+                                              { dkClientAddr = paHost peer
+                                              , dkClientPort = paPort peer
+                                              , dkPacketCode = codeToWord8 (pktCode pkt)
+                                              , dkPacketId = pktId pkt
+                                              , dkAuthenticator = unAuthenticator (pktAuthenticator pkt)
+                                              }
+                                      dRes <- checkAndRegister dedup dKey
+                                      case dRes of
+                                        DedupDuplicateInFlight -> do
+                                          recordCounter tel "airdash.dedup.inflight_drop" 1 []
+                                          pure Nothing
+                                        DedupCachedReply cached -> do
+                                          recordCounter tel "airdash.dedup.cache_hit" 1 []
                                           tEnd <- getMonotonicTimeNSec
                                           let latMs = if tEnd >= tStart then fromIntegral (tEnd - tStart) / 1_000_000.0 else 0.0
-                                          recordHistogram tel "airdash.request.duration_ms" latMs [("client", unClientId (cdId (rcClient ctx)))]
-                                          case mReplyPkt of
-                                            Nothing -> do
-                                              cancelDedup dedup dKey
-                                              pure Nothing
-                                            Just replyPkt -> do
-                                              let encoded = encodePacket replyPkt
-                                              completeDedup dedup dKey encoded
-                                              recordCounter tel "airdash.packets.sent" 1 [("code", T.pack (show (pktCode replyPkt)))]
-                                              emitAccessLog tel (cfgTelemetry (rcfgRaw rcfg)) dict ctx spanCtx pkt (pktCode replyPkt) latMs Nothing
-                                              pure (Just encoded)
-                                      )
-                                        `onException` cancelDedup dedup dKey
+                                              cachedCode = either (const (UnknownCode 0)) pktCode (decodePacket cached)
+                                          emitAccessLog tel (cfgTelemetry (rcfgRaw rcfg)) dict ctx spanCtx pkt cachedCode latMs (Just "cache_hit")
+                                          pure (Just cached)
+                                        DedupNew ->
+                                          ( do
+                                              decision <- runner rcfg muxRt reg ctx spanCtx attrsVar pkt
+                                              mReplyPkt <- realizeDecision dict (rcfgUpstreams rcfg) muxRt ctx spanCtx pkt decision
+                                              tEnd <- getMonotonicTimeNSec
+                                              let latMs = if tEnd >= tStart then fromIntegral (tEnd - tStart) / 1_000_000.0 else 0.0
+                                              recordHistogram tel "airdash.request.duration_ms" latMs [("client", unClientId (cdId (rcClient ctx)))]
+                                              case mReplyPkt of
+                                                Nothing -> do
+                                                  cancelDedup dedup dKey
+                                                  pure Nothing
+                                                Just replyPkt -> do
+                                                  let encoded = encodePacket replyPkt
+                                                  completeDedup dedup dKey encoded
+                                                  recordCounter tel "airdash.packets.sent" 1 [("code", T.pack (show (pktCode replyPkt)))]
+                                                  emitAccessLog tel (cfgTelemetry (rcfgRaw rcfg)) dict ctx spanCtx pkt (pktCode replyPkt) latMs Nothing
+                                                  pure (Just encoded)
+                                          )
+                                            `onException` cancelDedup dedup dKey
 
 emitAccessLog ::
   TelemetryHandle ->
@@ -752,3 +763,59 @@ detectProxyLoop dict instanceTag maxHops pkt =
           if maxHops > 0 && length psVals > maxHops
             then Just ("Proxy loop detected: Proxy-State hop count (" <> T.pack (show (length psVals)) <> ") exceeds max_proxy_hops (" <> T.pack (show maxHops) <> ")")
             else Nothing
+
+-- | Validate RFC 1035 / RFC 7542 DNS-style realm syntax prior to routing or dynamic
+-- peer discovery (RFC 7585 / @draft-ietf-radext-deprecating-radius@) to prevent DNS
+-- amplification and realm probing with malformed labels.
+isValidRealmSyntax :: Text -> Bool
+isValidRealmSyntax raw =
+  let r = T.toLower raw
+      labels = T.splitOn "." r
+   in not (T.null r)
+        && T.length r <= 253
+        && not ("." `T.isPrefixOf` r)
+        && not ("." `T.isSuffixOf` r)
+        && all isValidLabel labels
+  where
+    isValidLabel lbl =
+      let n = T.length lbl
+       in n >= 1
+            && n <= 63
+            && T.all isLabelChar lbl
+            && isAlphaNumAscii (T.head lbl)
+            && isAlphaNumAscii (T.last lbl)
+    isAlphaNumAscii c = isAscii c && (isAsciiLower c || isAsciiUpper c || isDigit c)
+    isLabelChar c = isAlphaNumAscii c || c == '-'
+
+-- | Check whether a realm satisfies an allowlist of exact domains (e.g. @\"example.com\"@)
+-- or suffix wildcards (e.g. @\".example.com\"@ matching both @\"example.com\"@ and
+-- subdomains like @\"sub.example.com\"@). Always validates syntax via 'isValidRealmSyntax'.
+-- An empty allowlist permits all syntactically valid realms.
+isRealmAllowed :: [Text] -> Text -> Bool
+isRealmAllowed allowlist rawRealm
+  | not (isValidRealmSyntax rawRealm) = False
+  | null allowlist = True
+  | otherwise =
+      let r = T.toLower rawRealm
+       in any (matchesRule r . T.toLower) allowlist
+  where
+    matchesRule r rule
+      | "." `T.isPrefixOf` rule =
+          let bare = T.drop 1 rule
+           in r == bare || rule `T.isSuffixOf` r
+      | otherwise = r == rule
+
+checkPacketRealmAllowlist :: Dictionary -> [Text] -> Packet -> Either Text ()
+checkPacketRealmAllowlist _ [] _ = Right ()
+checkPacketRealmAllowlist dict allowlist pkt =
+  case getAttrByName dict "User-Name" pkt of
+    Right (Just (ValText uname)) ->
+      case parseNai uname of
+        Left err -> Left ("Malformed NAI in User-Name: " <> T.pack (show err))
+        Right nai ->
+          case naiRoutingRealm (normalizeNai nai) of
+            Nothing -> Left "User-Name has no realm while security.allowed_realms is enforced"
+            Just realm
+              | isRealmAllowed allowlist realm -> Right ()
+              | otherwise -> Left ("Realm '" <> realm <> "' is not permitted by security.allowed_realms")
+    _ -> Right ()

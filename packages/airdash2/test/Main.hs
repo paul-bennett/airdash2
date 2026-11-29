@@ -2087,7 +2087,145 @@ liveIntegrationTests dict =
           im <- maybe (assertFailure "Expected in-memory telemetry") pure (getInMemoryTelemetry (serverTelemetry s))
           logs <- readTVarIO (imLogs im)
           filter (\r -> lrLevel r == LogInfo) logs @?= []
+    , testCase "Issue #22: draft-ietf-radext-deprecating-radius strict hardening profile" $ do
+        -- 1. strict_profile: true YAML preset enables all strict flags & rejects UDP listeners
+        let strictUdpYaml =
+              BS.intercalate
+                "\n"
+                [ "security:"
+                , "  strict_profile: true"
+                , "listeners:"
+                , "  - name: udp-auth"
+                , "    port: 1812"
+                , "    transport: udp"
+                ]
+        case parseConfigYaml strictUdpYaml of
+          Left err -> assertBool ("Expected disable_udp error, got: " <> T.unpack err) ("disable_udp" `T.isInfixOf` err)
+          Right _ -> assertFailure "Expected strict_profile: true to reject UDP listener"
+
+        let strictRadSecYaml =
+              BS.intercalate
+                "\n"
+                [ "security:"
+                , "  strict_profile: true"
+                , "  allowed_realms:"
+                , "    - example.org"
+                , "    - .corp.example"
+                , "listeners:"
+                , "  - name: radsec-in"
+                , "    port: 2083"
+                , "    transport: radsec"
+                ]
+        case parseConfigYaml strictRadSecYaml of
+          Left err -> assertFailure ("Expected strict RadSec YAML to parse cleanly: " <> T.unpack err)
+          Right c -> do
+            secRequireMessageAuthenticator (cfgSecurity c) @?= True
+            secRequireMessageAuthenticatorAll (cfgSecurity c) @?= True
+            secDisableUdp (cfgSecurity c) @?= True
+            secMinUdpSecretBytes (cfgSecurity c) @?= 16
+            secAllowedRealms (cfgSecurity c) @?= ["example.org", ".corp.example"]
+
+        -- 2. Weak UDP secret (<16 octets): auditConfigWarnings warns, min_udp_secret_bytes rejects
+        let weakCfg =
+              AirdashConfig
+                { cfgDictionaries = []
+                , cfgListeners = [ListenerConfig "udp-in" "127.0.0.1" 0 TransportUDP RoleAuth Nothing]
+                , cfgClients = [ClientDef (ClientId "weak-nas") "Weak" "127.0.0.1" (SharedSecret "short")]
+                , cfgUpstreams = []
+                , cfgBackends = []
+                , cfgRoutes = []
+                , cfgDedup = defaultDedupConfig
+                , cfgStatePin = defaultStatePinConfig
+                , cfgSecurity = defaultSecurityConfig
+                , cfgTelemetry = defaultTelemetryConfig
+                }
+        assertBool "auditConfigWarnings flags <16-byte UDP secret" (any ("weak UDP shared secret" `T.isInfixOf`) (auditConfigWarnings weakCfg))
+        case validateConfig (weakCfg {cfgSecurity = defaultSecurityConfig {secMinUdpSecretBytes = 16}}) of
+          Left err -> assertBool ("Expected min_udp_secret_bytes error, got: " <> T.unpack err) ("min_udp_secret_bytes" `T.isInfixOf` err)
+          Right () -> assertFailure "Expected short UDP secret to fail validateConfig when min_udp_secret_bytes=16"
+
+        -- 3. Pure RFC realm syntax & allowlist validation
+        assertBool "valid domain" (isValidRealmSyntax "sub.example.com")
+        assertBool "reject empty" (not (isValidRealmSyntax ""))
+        assertBool "reject leading dot" (not (isValidRealmSyntax ".example.com"))
+        assertBool "reject leading hyphen label" (not (isValidRealmSyntax "-bad.example.com"))
+        assertBool "reject whitespace" (not (isValidRealmSyntax "bad realm.com"))
+        assertBool "exact allow" (isRealmAllowed ["example.org"] "EXAMPLE.ORG")
+        assertBool "suffix allow bare" (isRealmAllowed [".corp.example"] "corp.example")
+        assertBool "suffix allow subdomain" (isRealmAllowed [".corp.example"] "wifi.corp.example")
+        assertBool "suffix deny lookalike" (not (isRealmAllowed [".corp.example"] "evilcorp.example"))
+
+        -- 4. Live strict Message-Authenticator on Accounting-Request + allowed_realms enforcement
+        let strongSec = SharedSecret "0123456789abcdef0123456789abcdef"
+            liveCfg =
+              AirdashConfig
+                { cfgDictionaries = []
+                , cfgListeners =
+                    [ ListenerConfig "udp-auth" "127.0.0.1" 0 TransportUDP RoleAuth Nothing
+                    , ListenerConfig "udp-acct" "127.0.0.1" 0 TransportUDP RoleAcct Nothing
+                    ]
+                , cfgClients = [ClientDef (ClientId "strict-nas") "Strict NAS" "127.0.0.1" strongSec]
+                , cfgUpstreams = []
+                , cfgBackends = []
+                , cfgRoutes = []
+                , cfgDedup = defaultDedupConfig
+                , cfgStatePin = defaultStatePinConfig
+                , cfgSecurity =
+                    defaultSecurityConfig
+                      { secRequireMessageAuthenticator = True
+                      , secRequireMessageAuthenticatorAll = True
+                      , secMinUdpSecretBytes = 16
+                      , secAllowedRealms = [".allowed.example"]
+                      }
+                , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True, telSampleRatio = 1.0}
+                }
+            acceptAll _ = pure (DecisionAccept [])
+        srv <- either (assertFailure . T.unpack) pure =<< runServerWithPolicy liveCfg acceptAll
+        bracket (pure srv) stopServer $ \s -> do
+          let authPort = serverBoundPorts s Map.! "udp-auth"
+              acctPort = serverBoundPorts s Map.! "udp-acct"
+          -- Accounting-Request WITHOUT Message-Authenticator -> silently dropped
+          acctNoMa <-
+            either (assertFailure . T.unpack) pure $
+              buildClientRequest dict strongSec AccountingRequest 10 (Authenticator (BS.replicate 16 0)) False [("User-Name", "bob@sub.allowed.example"), ("Acct-Status-Type", "1")]
+          let acctUnsignedMa = acctNoMa {pktAvps = filter (\a -> avpType a /= 80) (pktAvps acctNoMa)}
+              acctNoMaFinal = signRequest strongSec acctUnsignedMa
+          mNoReply <- sendUdpOnceMaybe authPort acctPort (encodePacket acctNoMaFinal)
+          mNoReply @?= Nothing
+
+          -- Accounting-Request WITH valid Message-Authenticator -> Accounting-Response with valid Message-Authenticator
+          acctWithMa <-
+            either (assertFailure . T.unpack) pure $
+              buildClientRequest dict strongSec AccountingRequest 11 (Authenticator (BS.replicate 16 0)) True [("User-Name", "bob@sub.allowed.example"), ("Acct-Status-Type", "1")]
+          acctResp <- sendUdpOnce acctPort (encodePacket acctWithMa)
+          pktCode acctResp @?= AccountingResponse
+          assertBool "Accounting-Response must carry valid Message-Authenticator in strict mode" (hasMessageAuthenticator dict acctResp && verifyMessageAuthenticator dict strongSec (pktAuthenticator acctWithMa) acctResp)
+
+          -- Access-Request for disallowed realm -> dropped & counted
+          badRealmPkt <-
+            either (assertFailure . T.unpack) pure $
+              buildClientRequest dict strongSec AccessRequest 12 (Authenticator (BS.replicate 16 0x55)) True [("User-Name", "mallory@evil.invalid")]
+          mBadRealmReply <- sendUdpOnceMaybe authPort authPort (encodePacket badRealmPkt)
+          mBadRealmReply @?= Nothing
+
+          -- Access-Request for allowed realm -> Access-Accept
+          goodRealmPkt <-
+            either (assertFailure . T.unpack) pure $
+              buildClientRequest dict strongSec AccessRequest 13 (Authenticator (BS.replicate 16 0x56)) True [("User-Name", "alice@sub.allowed.example")]
+          goodResp <- sendUdpOnce authPort (encodePacket goodRealmPkt)
+          pktCode goodResp @?= AccessAccept
+
+          flushTelemetry (serverTelemetry s)
+          im <- maybe (assertFailure "Expected in-memory telemetry") pure (getInMemoryTelemetry (serverTelemetry s))
+          metrics <- readTVarIO (imMetrics im)
+          assertBool "realm_rejected metric emitted" (any (\m -> mpName m == "airdash.packets.realm_rejected") metrics)
     ]
+  where
+    sendUdpOnceMaybe _ port wire =
+      bracket (Sock.socket Sock.AF_INET Sock.Datagram Sock.defaultProtocol) Sock.close $ \sock -> do
+        Sock.connect sock (Sock.SockAddrInet (fromIntegral port) (Sock.tupleToHostAddress (127, 0, 0, 1)))
+        SB.sendAll sock wire
+        timeout 250_000 (SB.recv sock 4096)
 
 waitUntil :: Int -> IO Bool -> IO ()
 waitUntil maxMs cond = go 0
