@@ -62,13 +62,13 @@ module Network.Radius'.Crypto
 import Crypto.Hash (Digest, MD5 (..), hashWith)
 import Crypto.MAC.HMAC (HMAC, hmac, hmacGetDigest)
 import Crypto.Random (getRandomBytes)
-import Data.Bits (xor, (.|.))
+import Data.Bits (shiftL, shiftR, xor, (.&.), (.|.))
 import Data.ByteArray (constEq, convert)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Set qualified as Set
 import Data.Text qualified as T
-import Data.Word (Word8)
+import Data.Word (Word16, Word8)
 import Network.ProtoDict.Compile
 import Network.ProtoDict.Types
 import Network.Radius'.Attribute (deleteAttrDef, encodeRawDefAvps, extractRawValues)
@@ -604,54 +604,72 @@ rekeyAvpsFast dict oldSec oldReqAuth newSec newReqAuth saltSeed avps
     mayBeEncrypted (RawAvp ty _) =
       ty == 26 || isShortExtended ty || isEncryptedOid (StandardAttr ty) dict
 
+    -- Derive a single random 15-bit starting salt per packet and increment
+    -- monotonically across every re-keyed attribute and packed VSA sub-attribute
+    -- (guaranteeing zero collisions for up to 32,768 attributes per packet,
+    -- per RFC 2868 §3.5 / RFC 2548 §2.4.2).
+    baseSalt15 :: Word16
+    baseSalt15 =
+      let h = md5 saltSeed
+       in ((fromIntegral (BS.index h 0) `shiftL` 8) .|. fromIntegral (BS.index h 1)) .&. 0x7fff
+
+    deriveSalt :: Int -> ByteString
     deriveSalt idx =
-      BS.take 2 (md5 (saltSeed <> BS.pack [fromIntegral (idx `mod` 256), fromIntegral ((idx `div` 256) `mod` 256)]))
+      let s :: Word16
+          s = ((baseSalt15 + fromIntegral idx) .&. 0x7fff) .|. 0x8000
+       in BS.pack [fromIntegral (s `shiftR` 8), fromIntegral (s .&. 0xff)]
 
     go _ [] = Right []
     go idx (avp@(RawAvp ty val) : rest)
       | ty == 26 = do
-          out <- rekeyVsa idx avp
-          restOut <- go (idx + 1) rest
+          (nextIdx, out) <- rekeyVsa idx avp
+          restOut <- go nextIdx rest
           Right (out <> restOut)
       | isShortExtended ty && BS.length val >= 1 = do
           let sub = BS.index val 0
               oid = ExtendedAttr ty sub
-          avp' <-
+          (nextIdx, avp') <-
             case lookupByOid oid dict of
               Just def | flagEncrypt (adFlags def) /= EncryptNone -> do
                 (mTag, plain) <- decryptRawAttr def oldSec oldReqAuth (BS.drop 1 val)
                 enc <- encryptRawAttr def newSec newReqAuth (deriveSalt idx) mTag plain
-                Right (RawAvp ty (BS.cons sub enc))
-              _ -> Right avp
-          (avp' :) <$> go (idx + 1) rest
+                Right (idx + 1, RawAvp ty (BS.cons sub enc))
+              _ -> Right (idx, avp)
+          (avp' :) <$> go nextIdx rest
       | otherwise = do
           let oid = StandardAttr ty
-          avp' <-
+          (nextIdx, avp') <-
             case lookupByOid oid dict of
               Just def | flagEncrypt (adFlags def) /= EncryptNone -> do
                 (mTag, plain) <- decryptRawAttr def oldSec oldReqAuth val
                 enc <- encryptRawAttr def newSec newReqAuth (deriveSalt idx) mTag plain
-                Right (RawAvp ty enc)
-              _ -> Right avp
-          (avp' :) <$> go (idx + 1) rest
+                Right (idx + 1, RawAvp ty enc)
+              _ -> Right (idx, avp)
+          (avp' :) <$> go nextIdx rest
 
     rekeyVsa idx avp@(RawAvp _ val) =
       case extractVsaVendorId val of
-        Nothing -> Right [avp]
+        Nothing -> Right (idx, [avp])
         Just vid ->
           let fmt = maybe defaultVendorFormat vdFormat (lookupVendorById vid dict)
            in case decodeVsa fmt val of
-                Left _ -> Right [avp]
+                Left _ -> Right (idx, [avp])
                 Right (_, subs) ->
                   if not (any (\(vt, _) -> isEncryptedOid (VsaAttr vid vt) dict) subs)
-                    then Right [avp]
-                    else traverse (rekeySub fmt vid) (zip [idx ..] subs)
+                    then Right (idx, [avp])
+                    else rekeySubs fmt vid idx subs
 
-    rekeySub fmt vid (sIdx, (vType, subVal)) =
-      case lookupVsaAttr vid vType dict of
-        Just def | flagEncrypt (adFlags def) /= EncryptNone -> do
-          (mTag, plain) <- decryptRawAttr def oldSec oldReqAuth subVal
-          enc <- encryptRawAttr def newSec newReqAuth (deriveSalt sIdx) mTag plain
-          either (Left . CryptoCodecError . T.pack . show) Right (encodeVsa fmt vid vType enc)
-        _ ->
-          either (Left . CryptoCodecError . T.pack . show) Right (encodeVsa fmt vid vType subVal)
+    rekeySubs _ _ idx [] = Right (idx, [])
+    rekeySubs fmt vid idx ((vType, subVal) : more) = do
+      (idx', avp') <-
+        case lookupVsaAttr vid vType dict of
+          Just def | flagEncrypt (adFlags def) /= EncryptNone -> do
+            (mTag, plain) <- decryptRawAttr def oldSec oldReqAuth subVal
+            enc <- encryptRawAttr def newSec newReqAuth (deriveSalt idx) mTag plain
+            encoded <- either (Left . CryptoCodecError . T.pack . show) Right (encodeVsa fmt vid vType enc)
+            Right (idx + 1, encoded)
+          _ -> do
+            encoded <- either (Left . CryptoCodecError . T.pack . show) Right (encodeVsa fmt vid vType subVal)
+            Right (idx, encoded)
+      (finalIdx, restAvps) <- rekeySubs fmt vid idx' more
+      Right (finalIdx, avp' : restAvps)

@@ -3,9 +3,11 @@
 module Main (main) where
 
 import CustomVendorBindings qualified as CVB
+import Data.Bits (testBit)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Char (digitToInt)
+import Data.List (nub)
 import Data.Text qualified as T
 import GeneratedBindings qualified as GB
 import Hedgehog
@@ -151,6 +153,48 @@ dictAndCryptoTests =
         cliResp <- either (assertFailure . show) pure (rekeyResponsePure GB.radiusDictionary newSec newAuth oldSec oldAuth "resp-seed" upResp)
         assertBool "Re-keyed response auth verifies" (verifyResponseAuth oldSec oldAuth cliResp)
         assertBool "Re-keyed response MA verifies" (verifyMessageAuthenticator GB.radiusDictionary oldSec oldAuth cliResp)
+    , testCase "Issue #123: rekeyResponsePure generates strictly unique encrypt=2 salts across packed VSAs and Tunnel-Password" $ do
+        let upSec = "upstream-secret-123" :: SharedSecret
+            cliSec = "client-secret-123" :: SharedSecret
+            upAuth = Authenticator (BS.pack [1 .. 16])
+            cliAuth = Authenticator (BS.pack [17 .. 32])
+        encSend <- either (assertFailure . show) pure (encryptTunnelPassword upSec upAuth (BS.pack [0x80, 0x01]) Nothing "mppe-send-key-16")
+        encRecv <- either (assertFailure . show) pure (encryptTunnelPassword upSec upAuth (BS.pack [0x80, 0x02]) Nothing "mppe-recv-key-16")
+        encTun1 <- either (assertFailure . show) pure (encryptTunnelPassword upSec upAuth (BS.pack [0x80, 0x03]) (Just 1) "tunnel-pw-one")
+        encTun2 <- either (assertFailure . show) pure (encryptTunnelPassword upSec upAuth (BS.pack [0x80, 0x04]) (Just 2) "tunnel-pw-two")
+        -- Pack both MS-MPPE-Send-Key (16) and MS-MPPE-Recv-Key (17) into a SINGLE Attr 26 VSA
+        let packedMsVsa =
+              RawAvp
+                26
+                ( putWord32BE 311
+                    <> BS.pack [16, fromIntegral (BS.length encSend + 2)]
+                    <> encSend
+                    <> BS.pack [17, fromIntegral (BS.length encRecv + 2)]
+                    <> encRecv
+                )
+            upResp =
+              finalizeResponse
+                GB.radiusDictionary
+                upSec
+                upAuth
+                True
+                (Packet AccessAccept 7 zeroAuthenticator [packedMsVsa, RawAvp 69 encTun1, RawAvp 69 encTun2])
+        cliResp <- either (assertFailure . show) pure (rekeyResponsePure GB.radiusDictionary upSec upAuth cliSec cliAuth "packed-seed" upResp)
+        -- Extract all 4 re-keyed encrypt=2 salts
+        let vsaSalts =
+              [ BS.take 2 subV
+              | RawAvp 26 v <- pktAvps cliResp
+              , Right (311, subs) <- [decodeVsa defaultVendorFormat v]
+              , (_, subV) <- subs
+              ]
+            tpSalts = [BS.take 2 (BS.drop 1 v) | RawAvp 69 v <- pktAvps cliResp]
+            allSalts = vsaSalts <> tpSalts
+        length allSalts @?= 4
+        length (nub allSalts) @?= 4
+        assertBool "All salts must have MSB=1 per RFC 2868 §3.5" (all (\s -> BS.length s == 2 && testBit (BS.index s 0) 7) allSalts)
+        getDecryptedAttr GB.radiusDictionary (VsaAttr 311 16) cliSec cliAuth cliResp @?= Right (Just (Nothing, "mppe-send-key-16"))
+        getDecryptedAttr GB.radiusDictionary (VsaAttr 311 17) cliSec cliAuth cliResp @?= Right (Just (Nothing, "mppe-recv-key-16"))
+        getDecryptedAttr GB.radiusDictionary (StandardAttr 69) cliSec cliAuth cliResp @?= Right (Just (Just 1, "tunnel-pw-one"))
     , testCase "decodeAllAttrs preserves unknown raw AVPs losslessly" $ do
         let unknownAvp = RawAvp 222 "opaque-vendor-bytes"
             pkt0 = Packet AccessRequest 3 (Authenticator (BS.replicate 16 0x42)) [unknownAvp]

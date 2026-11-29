@@ -352,18 +352,37 @@ prop_rekeyResponseRoundTrip dict = property $ do
   let resp0 = Packet AccessAccept pid zeroAuthenticator []
   resp1 <- evalEither (setAttrByName dict "Session-Timeout" (ValWord32 3600) resp0)
   resp2 <- evalEither (setEncryptedAttr dict (VsaAttr 311 16) upSec upAuth saltA Nothing mppeKey resp1)
-  resp3 <- evalEither (setEncryptedAttr dict (StandardAttr 69) upSec upAuth saltB (Just tpTag) tpPlain resp2)
-  let upResp = finalizeResponse dict upSec upAuth True resp3
+  resp3 <- evalEither (setEncryptedAttr dict (VsaAttr 311 17) upSec upAuth saltB Nothing mppeKey resp2)
+  resp4 <- evalEither (setEncryptedAttr dict (StandardAttr 69) upSec upAuth saltB (Just tpTag) tpPlain resp3)
+  let upResp = finalizeResponse dict upSec upAuth True resp4
   rekeyed0 <- evalEither (rekeyResponsePure dict upSec upAuth cliSec cliAuth saltSeed upResp)
   let rekeyed = finalizeResponse dict cliSec cliAuth True rekeyed0
   _ <- evalEither (encodePacketStrict rekeyed)
   assert (verifyResponseAuth cliSec cliAuth rekeyed)
   assert (isMessageAuthenticatorFirst dict rekeyed)
   assert (verifyMessageAuthenticator dict cliSec cliAuth rekeyed)
-  decMppe <- evalEither (getDecryptedAttr dict (VsaAttr 311 16) cliSec cliAuth rekeyed)
-  decMppe === Just (Nothing, mppeKey)
+  decMppeSend <- evalEither (getDecryptedAttr dict (VsaAttr 311 16) cliSec cliAuth rekeyed)
+  decMppeSend === Just (Nothing, mppeKey)
+  decMppeRecv <- evalEither (getDecryptedAttr dict (VsaAttr 311 17) cliSec cliAuth rekeyed)
+  decMppeRecv === Just (Nothing, mppeKey)
   decTp <- evalEither (getDecryptedAttr dict (StandardAttr 69) cliSec cliAuth rekeyed)
   decTp === Just (Just tpTag, tpPlain)
+  -- Verify all three encrypt=2 salts are strictly distinct (#123)
+  let extractVsaSalt v =
+        case decodeVsa defaultVendorFormat v of
+          Right (311, [(_, subV)]) -> Just (BS.take 2 subV)
+          _ -> Nothing
+      vsaSalts = [s | RawAvp 26 v <- pktAvps rekeyed, Just s <- [extractVsaSalt v]]
+      tpSalts = [BS.take 2 (BS.drop 1 v) | RawAvp 69 v <- pktAvps rekeyed]
+      allSalts = vsaSalts <> tpSalts
+  length allSalts === 3
+  assert (all (\s -> BS.length s == 2 && BS.index s 0 >= 0x80) allSalts)
+  case allSalts of
+    [s1, s2, s3] -> do
+      assert (s1 /= s2)
+      assert (s1 /= s3)
+      assert (s2 /= s3)
+    _ -> failure
 
 prop_cryptoTamperDetection :: Dictionary -> Property
 prop_cryptoTamperDetection dict = property $ do
