@@ -135,10 +135,12 @@ data TelemetryConfig = TelemetryConfig
   , telFlushIntervalMs :: !Int
   , telEnableConsole :: !Bool
   , telEnableInMemory :: !Bool
+  , telLogRequests :: !Bool
+  -- ^ Emit structured, trace-correlated @INFO@ access logs for normal handled packets (default @True@).
   }
   deriving stock (Eq, Show, Generic)
 
--- | Default 't:TelemetryConfig' (service @"airdash2"@, 100% sample ratio, all sinks disabled).
+-- | Default 't:TelemetryConfig' (service @"airdash2"@, 100% sample ratio, request access logs enabled, all sinks disabled).
 defaultTelemetryConfig :: TelemetryConfig
 defaultTelemetryConfig =
   TelemetryConfig
@@ -151,6 +153,7 @@ defaultTelemetryConfig =
     , telFlushIntervalMs = 1000
     , telEnableConsole = False
     , telEnableInMemory = False
+    , telLogRequests = True
     }
 
 instance FromJSON TelemetryConfig where
@@ -168,6 +171,7 @@ instance FromJSON TelemetryConfig where
       <*> o .:? "flush_interval_ms" .!= 1000
       <*> o .:? "enable_console" .!= False
       <*> o .:? "enable_in_memory" .!= False
+      <*> o .:? "log_requests" .!= True
 
 -- | Evaluate a 'Sampler' deterministically against raw trace-ID bytes.
 shouldSample :: Sampler -> ByteString -> Bool

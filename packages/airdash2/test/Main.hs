@@ -2005,6 +2005,88 @@ liveIntegrationTests dict =
 
             eCa1After <- tryRadSecRequest port (Just (cli1Cert, cli1Key)) 6
             assertBool ("Expected old CA1-signed client cert to be rejected after CA rotation, got: " <> show (fmap pktCode eCa1After)) (either (\(_ :: SomeException) -> True) (const False) eCa1After)
+    , testCase "Issue #104: structured trace-correlated INFO access logs for normal packets and log_requests toggle" $ do
+        -- 1. YAML config parsing defaults log_requests to True and honors explicit false
+        case parseConfigYaml "telemetry:\n  service_name: log-test\n" of
+          Left err -> assertFailure ("Expected YAML parse success: " <> T.unpack err)
+          Right c -> telLogRequests (cfgTelemetry c) @?= True
+        case parseConfigYaml "telemetry:\n  service_name: log-test\n  log_requests: false\n" of
+          Left err -> assertFailure ("Expected YAML parse success: " <> T.unpack err)
+          Right c -> telLogRequests (cfgTelemetry c) @?= False
+
+        -- 2. Enabled (default): Access-Request and Status-Server emit trace-correlated LogInfo without leaking credentials
+        let sec = SharedSecret "log-secret"
+            mkCfg logReqs =
+              AirdashConfig
+                { cfgDictionaries = []
+                , cfgListeners = [ListenerConfig "udp-log" "127.0.0.1" 0 TransportUDP RoleAuth Nothing]
+                , cfgClients = [ClientDef (ClientId "nas-log") "Log NAS" "127.0.0.1" sec]
+                , cfgUpstreams = []
+                , cfgBackends = []
+                , cfgRoutes = []
+                , cfgDedup = defaultDedupConfig
+                , cfgStatePin = defaultStatePinConfig
+                , cfgSecurity = defaultSecurityConfig
+                , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True, telSampleRatio = 1.0, telLogRequests = logReqs}
+                }
+            acceptAll _ = pure (DecisionAccept [])
+        srvOn <- either (assertFailure . T.unpack) pure =<< runServerWithPolicy (mkCfg True) acceptAll
+        bracket (pure srvOn) stopServer $ \s -> do
+          let port = serverBoundPorts s Map.! "udp-log"
+              reqAuth1 = Authenticator (BS.replicate 16 0x41)
+              statusAuth = Authenticator (BS.replicate 16 0x42)
+              statusPkt = finalizeRequest dict sec True (Packet StatusServer 43 statusAuth [])
+          pkt1 <-
+            either (assertFailure . T.unpack) pure $
+              buildClientRequest
+                dict
+                sec
+                AccessRequest
+                42
+                reqAuth1
+                True
+                [("User-Name", "alice@log.test"), ("User-Password", "super-secret-pw")]
+          resp1 <- sendUdpOnce port (encodePacket pkt1)
+          pktCode resp1 @?= AccessAccept
+          respStatus <- sendUdpOnce port (encodePacket statusPkt)
+          pktCode respStatus @?= AccessAccept
+          flushTelemetry (serverTelemetry s)
+          im <- maybe (assertFailure "Expected in-memory telemetry") pure (getInMemoryTelemetry (serverTelemetry s))
+          logs <- readTVarIO (imLogs im)
+          let infoLogs = filter (\r -> lrLevel r == LogInfo) logs
+          assertBool ("Expected at least 2 INFO access logs, got " <> show (length infoLogs)) (length infoLogs >= 2)
+          let mAuthLog =
+                case filter (\r -> lookup "radius.request.code" (lrAttributes r) == Just "AccessRequest") infoLogs of
+                  (r : _) -> Just r
+                  [] -> Nothing
+          case mAuthLog of
+            Nothing -> assertFailure ("Missing AccessRequest INFO log in: " <> show infoLogs)
+            Just r -> do
+              assertBool "AccessRequest INFO log has traceId" (isJust (lrTraceId r))
+              assertBool "AccessRequest INFO log has spanId" (isJust (lrSpanId r))
+              lookup "radius.response.code" (lrAttributes r) @?= Just "AccessAccept"
+              lookup "radius.client" (lrAttributes r) @?= Just "nas-log"
+              lookup "radius.user" (lrAttributes r) @?= Just "alice@log.test"
+              lookup "radius.packet.id" (lrAttributes r) @?= Just "42"
+              assertBool "Body mentions AccessRequest -> AccessAccept" ("AccessRequest -> AccessAccept" `T.isInfixOf` lrBody r)
+              assertBool "Must never log password in body" (not ("super-secret-pw" `T.isInfixOf` lrBody r))
+              assertBool "Must never log password in attributes" (all (\(_, v) -> not ("super-secret-pw" `T.isInfixOf` v)) (lrAttributes r))
+          assertBool
+            "StatusServer INFO log emitted"
+            (any (\r -> lookup "radius.request.code" (lrAttributes r) == Just "StatusServer" && lookup "radius.response.code" (lrAttributes r) == Just "AccessAccept") infoLogs)
+
+        -- 3. Disabled (log_requests = False): normal packets do not emit LogInfo
+        srvOff <- either (assertFailure . T.unpack) pure =<< runServerWithPolicy (mkCfg False) acceptAll
+        bracket (pure srvOff) stopServer $ \s -> do
+          let port = serverBoundPorts s Map.! "udp-log"
+              reqAuth2 = Authenticator (BS.replicate 16 0x43)
+              pkt2 = finalizeRequest dict sec True (Packet AccessRequest 44 reqAuth2 [])
+          resp2 <- sendUdpOnce port (encodePacket pkt2)
+          pktCode resp2 @?= AccessAccept
+          flushTelemetry (serverTelemetry s)
+          im <- maybe (assertFailure "Expected in-memory telemetry") pure (getInMemoryTelemetry (serverTelemetry s))
+          logs <- readTVarIO (imLogs im)
+          filter (\r -> lrLevel r == LogInfo) logs @?= []
     ]
 
 waitUntil :: Int -> IO Bool -> IO ()
