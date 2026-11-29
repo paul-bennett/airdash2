@@ -251,6 +251,146 @@ configAndReloadTests dict =
         case dec2 of
           DecisionAccept _ -> pure ()
           other -> assertFailure ("Expected DecisionAccept after hot-reload, got " <> show other)
+    , testCase "Consistent-hash & weighted Policy combinators: stickiness, health-aware failover, State pinning, sequential failover, and YAML load_balance" $ do
+        let t1 = TargetId "up-1"
+            t2 = TargetId "up-2"
+            t3 = TargetId "up-3"
+            pool = [t1, t2, t3]
+            baseEnv = defaultPureEnv dict sampleContext sampleTime
+        pktAlice <- either (assertFailure . show) pure $ setAttrByName dict "User-Name" (ValText "alice@example.org") (Packet AccessRequest 1 (Authenticator (BS.replicate 16 0x01)) [])
+        pktAliceDiffAuth <- either (assertFailure . show) pure $ setAttrByName dict "User-Name" (ValText "alice@example.org") (Packet AccessRequest 2 (Authenticator (BS.replicate 16 0x99)) [])
+        -- Deterministic stickiness across different authenticators/IDs for same User-Name
+        let (decA1, trA1) = runPolicyPure baseEnv (routeConsistentHash ["User-Name"] True pool) pktAlice
+            (decA2, _) = runPolicyPure baseEnv (routeConsistentHash ["User-Name"] True pool) pktAliceDiffAuth
+        primaryTarget <- case (decA1, decA2) of
+          (DecisionMux p1, DecisionMux p2) -> do
+            mpTargets p1 @?= mpTargets p2
+            assertBool "span attr records consistent_hash strategy" (("airdash.lb.strategy", "consistent_hash") `elem` ptSpanAttrs trA1)
+            case mpTargets p1 of
+              [p] -> pure p
+              other -> assertFailure ("Expected single primary target, got " <> show other)
+          other -> assertFailure ("Expected DecisionMux pair, got " <> show other)
+
+        -- Health-aware failover: marking primary TargetDead routes to next-ranked healthy target
+        let deadEnv = baseEnv {peTargetHealth = Map.singleton primaryTarget TargetDead}
+            (decDead, _) = runPolicyPure deadEnv (routeConsistentHash ["User-Name"] True pool) pktAlice
+        case decDead of
+          DecisionMux p ->
+            assertBool "TargetDead primary must be skipped" (mpTargets p /= [primaryTarget] && length (mpTargets p) == 1)
+          other -> assertFailure ("Expected failover DecisionMux, got " <> show other)
+
+        -- Zombie deprioritization: Healthy preferred over Zombie, Zombie preferred over Dead
+        let zombieEnv =
+              baseEnv
+                { peTargetHealth =
+                    Map.fromList
+                      [ (t1, TargetDead)
+                      , (t2, TargetZombie 1)
+                      , (t3, TargetHealthy)
+                      ]
+                }
+            (decZombie, _) = runPolicyPure zombieEnv (routeConsistentHash ["User-Name"] True pool) pktAlice
+        case decZombie of
+          DecisionMux p -> mpTargets p @?= [t3]
+          other -> assertFailure ("Expected healthy target t3, got " <> show other)
+
+        -- All-dead fallback preserves reachability
+        let allDeadEnv = baseEnv {peTargetHealth = Map.fromList [(t1, TargetDead), (t2, TargetDead), (t3, TargetDead)]}
+            (decAllDead, _) = runPolicyPure allDeadEnv (routeConsistentHash ["User-Name"] True pool) pktAlice
+        case decAllDead of
+          DecisionMux p -> mpTargets p @?= [primaryTarget]
+          other -> assertFailure ("Expected all-dead fallback DecisionMux, got " <> show other)
+
+        -- Challenge State pinning overrides consistent hash within candidate pool
+        pinnedTarget <- case filter (/= primaryTarget) pool of
+          (p : _) -> pure p
+          [] -> assertFailure "Expected non-empty alternate target"
+        pktWithState <- either (assertFailure . show) pure $ setAttrByName dict "State" (ValOctets "eap-round-2") pktAlice
+        let pinEnv = baseEnv {peChallengePins = Map.singleton "eap-round-2" pinnedTarget}
+            (decPin, _) = runPolicyPure pinEnv (routeConsistentHash ["User-Name"] True pool) pktWithState
+        case decPin of
+          DecisionMux p -> mpTargets p @?= [pinnedTarget]
+          other -> assertFailure ("Expected State-pinned DecisionMux, got " <> show other)
+
+        -- Sequential failover via forwardFailover tries candidates in order until one succeeds
+        let failFirstEnv =
+              baseEnv
+                { peMockMux = \plan ->
+                    case mpTargets plan of
+                      [tid] | tid == primaryTarget -> Left "timeout"
+                      _ -> Right (Packet AccessAccept 1 (pktAuthenticator pktAlice) [RawAvp 18 "failover-ok"])
+                }
+            failoverPol pkt = do
+              ordered <- consistentHashTargets ["User-Name"] True pool pkt
+              forwardFailover ordered False True False pkt
+            (decFo, trFo) = runPolicyPure failFirstEnv failoverPol pktAlice
+        case decFo of
+          DecisionRespond r -> pktCode r @?= AccessAccept
+          other -> assertFailure ("Expected DecisionRespond after sequential failover, got " <> show other)
+        length (ptMuxPlans trFo) @?= 2
+
+        -- Weighted distribution sanity check (3:1 ratio over 1000 users)
+        let wPool = [WeightedTarget t1 3, WeightedTarget t2 1]
+            winners = [w0 | i <- [1 .. 1000 :: Int], (w0 : _) <- [weightedHashOrder ("user-" <> T.pack (show i)) wPool]]
+            t1Count = length (filter (== t1) winners)
+        assertBool ("Expected 3:1 weighted target t1 in [680..820], got " <> show t1Count) (t1Count >= 680 && t1Count <= 820)
+
+        -- YAML type: load_balance parsing, validation, and compilation
+        let lbYaml =
+              BS.intercalate
+                "\n"
+                [ "upstreams:"
+                , "  - id: up-1"
+                , "    host: 127.0.0.1"
+                , "    port: 18120"
+                , "    secret: secret-1"
+                , "  - id: up-2"
+                , "    host: 127.0.0.1"
+                , "    port: 18121"
+                , "    secret: secret-2"
+                , "routes:"
+                , "  - name: weighted-pool"
+                , "    match:"
+                , "      packet_codes: [access-request]"
+                , "    action:"
+                , "      type: load_balance"
+                , "      strategy: weighted"
+                , "      weights:"
+                , "        up-1: 4"
+                , "        up-2: 1"
+                , "      hash_attrs: [Calling-Station-Id, User-Name]"
+                , "      health_aware: true"
+                ]
+        case parseConfigYaml lbYaml of
+          Left err -> assertFailure ("Expected load_balance YAML to parse: " <> T.unpack err)
+          Right cfg -> do
+            let pol = compileConfigPolicy cfg
+                (decYaml, trYaml) = runPolicyPure baseEnv pol pktAlice
+            case decYaml of
+              DecisionMux p -> assertBool "YAML weighted route picks valid target" (mpTargets p `elem` [[t1], [t2]])
+              other -> assertFailure ("Expected DecisionMux from YAML load_balance, got " <> show other)
+            assertBool "YAML weighted route records strategy span attr" (("airdash.lb.strategy", "weighted") `elem` ptSpanAttrs trYaml)
+
+        -- Invalid non-positive weight rejected by validateConfig
+        let badWeightYaml =
+              BS.intercalate
+                "\n"
+                [ "upstreams:"
+                , "  - id: up-1"
+                , "    host: 127.0.0.1"
+                , "    port: 18120"
+                , "    secret: secret-1"
+                , "routes:"
+                , "  - name: bad-weight"
+                , "    action:"
+                , "      type: load_balance"
+                , "      strategy: weighted"
+                , "      weights:"
+                , "        up-1: 0"
+                ]
+        case parseConfigYaml badWeightYaml of
+          Left err -> assertBool ("Expected non-positive weight error, got: " <> T.unpack err) ("non-positive" `T.isInfixOf` err)
+          Right _ -> assertFailure "Expected weight 0 to fail validateConfig"
     ]
 
 cacheTests :: TestTree
@@ -284,6 +424,9 @@ propertyTests =
     "Hedgehog Properties"
     [ testProperty "AllAccept rejects immediately iff any response is non-positive" prop_allAcceptShortCircuit
     , testProperty "FirstResponse returns Just iff responses non-empty" prop_firstResponseNonEmpty
+    , testProperty "Consistent-hash ordering is deterministic and permutation-invariant" prop_consistentHashPermutationInvariant
+    , testProperty "Consistent-hash removal never reshuffles keys mapped to surviving targets" prop_consistentHashMinimalDisruption
+    , testProperty "Weighted Rendezvous hashing is permutation-invariant and minimally disruptive" prop_weightedHashMinimalDisruption
     ]
 
 prop_allAcceptShortCircuit :: Property
@@ -305,6 +448,45 @@ prop_firstResponseNonEmpty = property $ do
       resps = [(TargetId ("t" <> T.pack (show i)), Packet AccessAccept 1 zeroAuthenticator []) | i <- [1 .. n]]
       st = FanOutState targets resps [] (n > 0)
   isJust (stepResponsePolicy FirstResponse st) === (n > 0)
+
+prop_consistentHashPermutationInvariant :: Property
+prop_consistentHashPermutationInvariant = property $ do
+  key <- forAll (Gen.text (Range.linear 1 40) Gen.alphaNum)
+  n <- forAll (Gen.int (Range.linear 1 10))
+  let targets = [TargetId ("up-" <> T.pack (show i)) | i <- [1 .. n]]
+  consistentHashOrder key targets === consistentHashOrder key (reverse targets)
+
+prop_consistentHashMinimalDisruption :: Property
+prop_consistentHashMinimalDisruption = property $ do
+  key <- forAll (Gen.text (Range.linear 1 40) Gen.alphaNum)
+  n <- forAll (Gen.int (Range.linear 2 10))
+  dropIdx <- forAll (Gen.int (Range.linear 1 n))
+  let targets = [TargetId ("up-" <> T.pack (show i)) | i <- [1 .. n]]
+      dropped = TargetId ("up-" <> T.pack (show dropIdx))
+      surviving = filter (/= dropped) targets
+      beforeOrd = consistentHashOrder key targets
+      afterOrd = consistentHashOrder key surviving
+  case (beforeOrd, afterOrd) of
+    (b0 : _, a0 : _) ->
+      when (b0 /= dropped) (a0 === b0)
+    _ -> failure
+
+prop_weightedHashMinimalDisruption :: Property
+prop_weightedHashMinimalDisruption = property $ do
+  key <- forAll (Gen.text (Range.linear 1 40) Gen.alphaNum)
+  n <- forAll (Gen.int (Range.linear 2 8))
+  weights <- forAll (Gen.list (Range.singleton n) (Gen.int (Range.linear 1 20)))
+  dropIdx <- forAll (Gen.int (Range.linear 1 n))
+  let wtargets = [WeightedTarget (TargetId ("up-" <> T.pack (show i))) w | (i, w) <- zip [1 .. n] weights]
+      dropped = TargetId ("up-" <> T.pack (show dropIdx))
+      surviving = filter (\wt -> wtTarget wt /= dropped) wtargets
+      beforeOrd = weightedHashOrder key wtargets
+      afterOrd = weightedHashOrder key surviving
+  weightedHashOrder key wtargets === weightedHashOrder key (reverse wtargets)
+  case (beforeOrd, afterOrd) of
+    (b0 : _, a0 : _) ->
+      when (b0 /= dropped) (a0 === b0)
+    _ -> failure
 
 -- Live Integration Tests
 

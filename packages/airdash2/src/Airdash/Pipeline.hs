@@ -12,6 +12,7 @@
 module Airdash.Pipeline
   ( Predicate (..)
   , AttrTransform (..)
+  , LoadBalanceMode (..)
   , RouteAction (..)
   , Route (..)
   , evalPredicate
@@ -60,6 +61,12 @@ data AttrTransform
   | TransformStripNaiDecoration
   deriving stock (Eq, Show)
 
+-- | Declarative load-balancing pool specification for 'RouteLoadBalance'.
+data LoadBalanceMode
+  = LbConsistentHash ![TargetId]
+  | LbWeighted ![WeightedTarget]
+  deriving stock (Eq, Show)
+
 -- | Terminal action executed when a 't:Route' predicate matches an inbound packet.
 data RouteAction
   = RouteAccept ![AttrTransform]
@@ -70,6 +77,14 @@ data RouteAction
       ![TargetId]
       !ResponsePolicy
       !PostDecisionMode
+      !Bool -- ^ stripDecoration
+      !Bool -- ^ useStatePinning
+      !Bool -- ^ addProxyState
+  | RouteLoadBalance
+      !LoadBalanceMode -- ^ consistent-hash or weighted target pool
+      ![Text] -- ^ hash attribute priority list (empty uses 'defaultHashAttrs')
+      !Bool -- ^ healthAware
+      !Bool -- ^ sequential failover on upstream error
       !Bool -- ^ stripDecoration
       !Bool -- ^ useStatePinning
       !Bool -- ^ addProxyState
@@ -194,4 +209,45 @@ compileRoutes routes pkt = do
                     , mpUseStatePinning = usePin
                     , mpAddProxyState = addPS
                     }
+            RouteLoadBalance mode hashAttrs healthAware failover stripDec usePin addPS -> do
+              let (strategyName, pool) =
+                    case mode of
+                      LbConsistentHash ts -> ("consistent_hash" :: Text, ts)
+                      LbWeighted wts -> ("weighted", map wtTarget (filter (\w -> wtWeight w > 0) wts))
+              mPinned <-
+                if usePin
+                  then case getAttrByName dict "State" transformed of
+                    Right (Just (ValOctets stBytes)) -> do
+                      mp <- lookupChallengePin stBytes
+                      pure $ case mp of
+                        Just tid | tid `elem` pool -> Just tid
+                        _ -> Nothing
+                    _ -> pure Nothing
+                  else pure Nothing
+              ordered <-
+                case mPinned of
+                  Just pinnedTid -> pure [pinnedTid]
+                  Nothing ->
+                    case mode of
+                      LbConsistentHash ts -> consistentHashTargets hashAttrs healthAware ts transformed
+                      LbWeighted wts -> weightedTargets hashAttrs healthAware wts transformed
+              case ordered of
+                [] -> pure (DecisionDrop "no load-balanced upstream targets available")
+                (primary : _) -> do
+                  addSpanAttr "airdash.lb.strategy" strategyName
+                  addSpanAttr "airdash.lb.target" (unTargetId primary)
+                  if failover
+                    then forwardFailover ordered stripDec usePin addPS transformed
+                    else
+                      pure $
+                        DecisionMux
+                          MuxPlan
+                            { mpTargets = [primary]
+                            , mpResponsePolicy = PrimaryOnly primary
+                            , mpPostDecision = CancelRemaining
+                            , mpRequestPacket = transformed
+                            , mpStripDecoration = stripDec
+                            , mpUseStatePinning = usePin
+                            , mpAddProxyState = addPS
+                            }
       | otherwise = go dict ctx rs

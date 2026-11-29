@@ -233,6 +233,7 @@ runPolicyIOWith runExt dict upMap mr backendReg ctx spanCtx attrsVar = go
         GetDictionary -> go (k dict)
         GetRequestContext -> go (k ctx)
         GetTimestamp -> getCurrentTime >>= go . k
+        GetTargetHealth tid -> (getTargetHealth (mrHealth mr) tid `catch` (\(_ :: SomeException) -> pure TargetHealthy)) >>= go . k
         LookupChallengePin st -> lookupChallengePinCache (mrChallengePin mr) st >>= go . k
         SaveChallengePin st tid -> insertChallengePinCache (mrChallengePin mr) st tid >> go (k ())
         LogEvent lvl msg attrs -> emitLog (mrTelemetry mr) (Just spanCtx) lvl msg attrs >> go (k ())

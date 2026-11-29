@@ -18,6 +18,8 @@ module Airdash.Config
   , RouteMatchConfig (..)
   , AttrMutation (..)
   , ForwardActionConfig (..)
+  , LoadBalanceStrategyConfig (..)
+  , LoadBalanceActionConfig (..)
   , RouteActionConfig (..)
   , ResponsePolicyConfig (..)
   , AttrMergeConfig (..)
@@ -62,7 +64,7 @@ import Network.ProtoDict
 import Network.Radius'.Types (IPv4 (..), PacketCode (..), SharedSecret (..), ipv6ToWord64Pair, parseIPv4, parseIPv6)
 import Airdash.Auth.Backend
 import Airdash.Pipeline
-import Airdash.Policy (Policy)
+import Airdash.Policy (Policy, WeightedTarget (..), defaultHashAttrs)
 import Airdash.Telemetry.Types (TelemetryConfig, defaultTelemetryConfig)
 import Airdash.Types
 
@@ -266,6 +268,34 @@ data ForwardActionConfig = ForwardActionConfig
   }
   deriving stock (Eq, Show, Generic)
 
+-- | YAML load-balancing strategy selector (@consistent_hash@ or @weighted@).
+data LoadBalanceStrategyConfig
+  = LbsConsistentHash
+  | LbsWeighted
+  deriving stock (Eq, Show, Generic)
+
+instance FromJSON LoadBalanceStrategyConfig where
+  parseJSON = withText "LoadBalanceStrategyConfig" $ \t ->
+    case T.toLower t of
+      "consistent_hash" -> pure LbsConsistentHash
+      "consistent-hash" -> pure LbsConsistentHash
+      "weighted" -> pure LbsWeighted
+      other -> fail ("Unknown load_balance strategy: " <> T.unpack other)
+
+-- | YAML configuration for a @type: load_balance@ route action.
+data LoadBalanceActionConfig = LoadBalanceActionConfig
+  { lbacStrategy :: !LoadBalanceStrategyConfig
+  , lbacTargets :: ![TargetId]
+  , lbacWeights :: !(Map Text Int)
+  , lbacHashAttrs :: ![Text]
+  , lbacHealthAware :: !Bool
+  , lbacFailover :: !Bool
+  , lbacStripDecoration :: !Bool
+  , lbacUseStatePinning :: !Bool
+  , lbacAddProxyState :: !Bool
+  }
+  deriving stock (Eq, Show, Generic)
+
 -- | YAML representation of a terminal route action.
 data RouteActionConfig
   = ActionAccept ![AttrMutation]
@@ -273,6 +303,7 @@ data RouteActionConfig
   | ActionDrop !Text
   | ActionAuthenticate !BackendId !AuthMode ![AttrMutation]
   | ActionForward !ForwardActionConfig
+  | ActionLoadBalance !LoadBalanceActionConfig
   deriving stock (Eq, Show, Generic)
 
 instance FromJSON RouteActionConfig where
@@ -305,6 +336,19 @@ instance FromJSON RouteActionConfig where
                   <*> o .:? "response_policy" .!= RpcPrimaryOnly Nothing
                   <*> o .:? "attr_merge" .!= AmcFromPrimary
                   <*> o .:? "post_decision" .!= PdcCancelRemaining
+                  <*> o .:? "strip_decoration" .!= False
+                  <*> o .:? "state_pinning" .!= True
+                  <*> o .:? "proxy_state" .!= False
+              )
+      "load_balance" ->
+        ActionLoadBalance
+          <$> ( LoadBalanceActionConfig
+                  <$> o .:? "strategy" .!= LbsConsistentHash
+                  <*> o .:? "targets" .!= []
+                  <*> o .:? "weights" .!= Map.empty
+                  <*> o .:? "hash_attrs" .!= defaultHashAttrs
+                  <*> o .:? "health_aware" .!= True
+                  <*> o .:? "failover" .!= False
                   <*> o .:? "strip_decoration" .!= False
                   <*> o .:? "state_pinning" .!= True
                   <*> o .:? "proxy_state" .!= False
@@ -464,6 +508,30 @@ validateConfig cfg = do
           if bid `elem` knownBackends
             then Right ()
             else Left ("Route " <> rcName route <> " references unknown backend: " <> unBackendId bid)
+        ActionLoadBalance lbac ->
+          let weightTargets = map TargetId (Map.keys (lbacWeights lbac))
+              allTargets =
+                if null (lbacTargets lbac)
+                  then weightTargets
+                  else lbacTargets lbac <> filter (`notElem` lbacTargets lbac) weightTargets
+           in if null allTargets
+                then Left ("Route " <> rcName route <> " has empty load_balance target list")
+                else
+                  case filter (`notElem` knownTargets) allTargets of
+                    (missing : _) ->
+                      Left ("Route " <> rcName route <> " references unknown upstream: " <> unTargetId missing)
+                    [] ->
+                      case [(k, w) | (k, w) <- Map.toList (lbacWeights lbac), w <= 0] of
+                        ((badTarget, badW) : _) ->
+                          Left
+                            ( "Route "
+                                <> rcName route
+                                <> " has non-positive load_balance weight ("
+                                <> T.pack (show badW)
+                                <> ") for upstream: "
+                                <> badTarget
+                            )
+                        [] -> Right ()
         _ -> Right ()
 
 -- | Produce non-fatal @draft-ietf-radext-deprecating-radius@ security audit
@@ -615,6 +683,33 @@ toRouteAction (ActionForward fac) =
           PdcCancelRemaining -> CancelRemaining
           PdcDrainInBackground n -> DrainInBackground n
    in RouteMux targets respPol postMode (facStripDecoration fac) (facUseStatePinning fac) (facAddProxyState fac)
+toRouteAction (ActionLoadBalance lbac) =
+  let mode =
+        case lbacStrategy lbac of
+          LbsConsistentHash ->
+            let ts =
+                  if null (lbacTargets lbac)
+                    then map TargetId (Map.keys (lbacWeights lbac))
+                    else lbacTargets lbac
+             in LbConsistentHash ts
+          LbsWeighted ->
+            let wMap = lbacWeights lbac
+                wts =
+                  if null (lbacTargets lbac)
+                    then [WeightedTarget (TargetId k) w | (k, w) <- Map.toList wMap]
+                    else
+                      [ WeightedTarget t (Map.findWithDefault 1 (unTargetId t) wMap)
+                      | t <- lbacTargets lbac
+                      ]
+             in LbWeighted wts
+   in RouteLoadBalance
+        mode
+        (lbacHashAttrs lbac)
+        (lbacHealthAware lbac)
+        (lbacFailover lbac)
+        (lbacStripDecoration lbac)
+        (lbacUseStatePinning lbac)
+        (lbacAddProxyState lbac)
 
 -- Atomic TVar hot-reload ConfigStore
 

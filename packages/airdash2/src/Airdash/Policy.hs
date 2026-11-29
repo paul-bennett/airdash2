@@ -25,6 +25,7 @@ module Airdash.Policy
   , getDictionary
   , getRequestContext
   , getTimestamp
+  , queryTargetHealth
   , lookupChallengePin
   , saveChallengePin
   , logEvent
@@ -35,6 +36,20 @@ module Airdash.Policy
   , lookupUser
   , verifyExternal
   , queryAttrs
+
+    -- * Weighted & Consistent-Hash Load-Balancing Combinators
+  , WeightedTarget (..)
+  , defaultHashAttrs
+  , extractBalanceKey
+  , consistentHashOrder
+  , weightedHashOrder
+  , healthAwareOrder
+  , orderTargetsByHealth
+  , consistentHashTargets
+  , weightedTargets
+  , forwardFailover
+  , routeConsistentHash
+  , routeWeighted
 
     -- * Built-In Pure End-Server Authentication Policy
   , authenticateLocally
@@ -49,20 +64,26 @@ module Airdash.Policy
   ) where
 
 import Control.Monad (ap)
+import Data.Bits (bit, shiftR, xor)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Int (Int64)
 import Data.Kind (Type)
+import Data.List (sortBy)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Ord (Down (..), comparing)
 import Data.Text (Text)
+import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time (UTCTime)
+import Data.Word (Word64)
 import Network.ProtoDict.Compile (lookupByName)
 import Network.ProtoDict.Types (AttrDef (..), AttrOid (..), Dictionary)
 import Network.Radius'.Attribute (getAttrByName, parseAttrValueText, setAttrByName)
 import Network.Radius'.Auth (extractPapPassword, verifyChap, verifyPap, verifyPasswordHash)
 import Network.Radius'.Types
+import Text.Printf (printf)
 import Airdash.Types
 
 -- | Uninhabited extension GADT for standard policies without custom effects.
@@ -79,6 +100,7 @@ data RadiusInstr (ext :: Type -> Type) a where
   GetDictionary :: RadiusInstr ext Dictionary
   GetRequestContext :: RadiusInstr ext RequestContext
   GetTimestamp :: RadiusInstr ext UTCTime
+  GetTargetHealth :: !TargetId -> RadiusInstr ext TargetHealth
   LookupChallengePin :: !ByteString -> RadiusInstr ext (Maybe TargetId)
   SaveChallengePin :: !ByteString -> !TargetId -> RadiusInstr ext ()
   LogEvent :: !LogLevel -> !Text -> ![(Text, Text)] -> RadiusInstr ext ()
@@ -135,6 +157,11 @@ getRequestContext = liftInstr GetRequestContext
 getTimestamp :: RadiusM ext UTCTime
 getTimestamp = liftInstr GetTimestamp
 
+-- | Query the RFC 5997 health state ('TargetHealthy', 'TargetZombie', or 'TargetDead')
+-- of an upstream 't:TargetId'.
+queryTargetHealth :: TargetId -> RadiusM ext TargetHealth
+queryTargetHealth = liftInstr . GetTargetHealth
+
 -- | Look up a previously pinned upstream 't:TargetId' for a @State@ token.
 lookupChallengePin :: ByteString -> RadiusM ext (Maybe TargetId)
 lookupChallengePin = liftInstr . LookupChallengePin
@@ -184,6 +211,275 @@ verifyExternal bid chk = liftInstr (VerifyExternal bid chk)
 -- | Query dynamic authorization attributes from a backend.
 queryAttrs :: BackendId -> Text -> [(Text, Text)] -> RadiusM ext (Either Text (Map Text Text))
 queryAttrs bid key params = liftInstr (QueryAttrs bid key params)
+
+-- Weighted & Consistent-Hash Load-Balancing Combinators
+
+-- | Upstream 't:TargetId' paired with a positive integer load-balancing weight.
+data WeightedTarget = WeightedTarget
+  { wtTarget :: !TargetId
+  , wtWeight :: !Int
+  }
+  deriving stock (Eq, Ord, Show)
+
+-- | Default attribute lookup priority used to derive a sticky load-balancing key:
+-- @User-Name@, then @Calling-Station-Id@, then @NAS-IP-Address@.
+defaultHashAttrs :: [Text]
+defaultHashAttrs = ["User-Name", "Calling-Station-Id", "NAS-IP-Address"]
+
+-- | Extract a deterministic sticky load-balancing key from a RADIUS 't:Packet' by
+-- inspecting the supplied attribute names in order. Falls back to the hex-encoded
+-- 16-byte @Request Authenticator@ when none of the configured attributes are present.
+extractBalanceKey :: Dictionary -> [Text] -> Packet -> Text
+extractBalanceKey dict attrNames pkt = go attrNames
+  where
+    go [] = bytesToHex (unAuthenticator (pktAuthenticator pkt))
+    go (aName : rest) =
+      case getAttrByName dict aName pkt of
+        Right (Just av) -> formatBalanceAttr av
+        _ -> go rest
+
+    formatBalanceAttr av =
+      case av of
+        ValText t -> t
+        ValOctets bs -> bytesToHex bs
+        ValIPv4 (IPv4 w) -> formatIPv4 w
+        ValIPv6 (IPv6 bs) -> bytesToHex bs
+        ValWord32 w -> T.pack (show w)
+        ValWord16 w -> T.pack (show w)
+        ValWord8 w -> T.pack (show w)
+        ValWord64 w -> T.pack (show w)
+        ValInt32 i -> T.pack (show i)
+        ValTagged _ inner -> formatBalanceAttr inner
+        other -> T.pack (show other)
+
+    bytesToHex bs =
+      T.pack (concatMap (\b -> printf "%02x" b :: String) (BS.unpack bs))
+
+fnv1a64 :: Word64 -> ByteString -> Word64
+fnv1a64 = BS.foldl' (\h b -> (h `xor` fromIntegral b) * 0x100000001b3)
+
+mix64 :: Word64 -> Word64
+mix64 z0 =
+  let z1 = (z0 `xor` (z0 `shiftR` 30)) * 0xbf58476d1ce4e5b9
+      z2 = (z1 `xor` (z1 `shiftR` 27)) * 0x94d049bb133111eb
+   in z2 `xor` (z2 `shiftR` 31)
+
+hrwHash64 :: Text -> TargetId -> Word64
+hrwHash64 key (TargetId tid) =
+  let h0 = 0xcbf29ce484222325 :: Word64
+      h1 = fnv1a64 h0 (TE.encodeUtf8 key)
+      h2 = (h1 `xor` 0xff) * 0x100000001b3
+      h3 = fnv1a64 h2 (TE.encodeUtf8 tid)
+   in mix64 h3
+
+-- | Order upstream targets deterministically using Rendezvous (Highest Random Weight)
+-- consistent hashing over the given sticky key.
+--
+-- Permutation-invariant with respect to input target order and minimally disruptive
+-- when targets are added or removed (removing 1 of @k@ targets remaps ~@1/k@ of keys
+-- without reshuffling unaffected keys).
+consistentHashOrder :: Text -> [TargetId] -> [TargetId]
+consistentHashOrder key =
+  sortBy (comparing (\tid -> (Down (hrwHash64 key tid), tid)))
+
+-- | Order weighted upstream targets deterministically using exact Weighted Rendezvous
+-- Hashing (@-ln(u) / weight@).
+--
+-- Targets with non-positive weights (@<= 0@) are excluded when at least one
+-- positive-weight target exists. For uniformly distributed keys, each target wins
+-- first place with probability proportional to @wtWeight / sum weights@, while
+-- preserving minimal-disruption consistency when pool membership changes.
+weightedHashOrder :: Text -> [WeightedTarget] -> [TargetId]
+weightedHashOrder key wtargets =
+  let positives = filter (\wt -> wtWeight wt > 0) wtargets
+      scored = [(weightedScore (hrwHash64 key (wtTarget wt)) (wtWeight wt) (wtTarget wt), wtTarget wt) | wt <- positives]
+   in map snd (sortBy (comparing fst) scored)
+  where
+    -- Map a 64-bit hash to a strictly interior IEEE-754 double u in (0, 1) using
+    -- 52 bits so (h52 + 0.5) / 2^52 is exact and never rounds to 0.0 or 1.0.
+    weightedScore :: Word64 -> Int -> TargetId -> (Double, TargetId)
+    weightedScore h w tid =
+      let h52 = h `shiftR` 12
+          denom = fromIntegral (bit 52 :: Word64) :: Double
+          u = (fromIntegral h52 + 0.5) / denom
+          score = negate (log u) / fromIntegral w
+       in (score, tid)
+
+-- | Reorder an already load-balanced target preference list according to RFC 5997
+-- 'TargetHealth': 'TargetHealthy' targets first, followed by 'TargetZombie' targets,
+-- omitting 'TargetDead' targets. Falls back to the full input list if every target
+-- is 'TargetDead' so callers still retain last-resort reachability.
+healthAwareOrder :: (TargetId -> TargetHealth) -> [TargetId] -> [TargetId]
+healthAwareOrder getH targets =
+  let healthy = [t | t <- targets, getH t == TargetHealthy]
+      zombie = [t | t <- targets, isZombie (getH t)]
+      alive = healthy <> zombie
+   in if null alive then targets else alive
+  where
+    isZombie (TargetZombie _) = True
+    isZombie _ = False
+
+-- | Query 'queryTargetHealth' for each candidate target and apply 'healthAwareOrder'.
+orderTargetsByHealth :: [TargetId] -> RadiusM ext [TargetId]
+orderTargetsByHealth targets = do
+  pairs <- mapM (\t -> (\h -> (t, h)) <$> queryTargetHealth t) targets
+  let hMap = Map.fromList pairs
+  pure (healthAwareOrder (\t -> Map.findWithDefault TargetHealthy t hMap) targets)
+
+-- | Compute the consistent-hash target preference order for a RADIUS 't:Packet'
+-- inside 'RadiusM', keyed on the first matching attribute from @hashAttrs@
+-- (defaulting to 'defaultHashAttrs' when empty) and optionally applying
+-- RFC 5997 health-aware ordering.
+consistentHashTargets ::
+  [Text] ->
+  -- ^ Priority-ordered attribute names used to extract the sticky key.
+  Bool ->
+  -- ^ Enable RFC 5997 health-aware filtering and zombie deprioritization.
+  [TargetId] ->
+  Packet ->
+  RadiusM ext [TargetId]
+consistentHashTargets hashAttrs healthAware targets pkt = do
+  dict <- getDictionary
+  let attrs = if null hashAttrs then defaultHashAttrs else hashAttrs
+      key = extractBalanceKey dict attrs pkt
+      ordered = consistentHashOrder key targets
+  if healthAware
+    then orderTargetsByHealth ordered
+    else pure ordered
+
+-- | Compute the weighted Rendezvous hash target preference order for a RADIUS
+-- 't:Packet' inside 'RadiusM', optionally applying RFC 5997 health-aware ordering.
+weightedTargets ::
+  [Text] ->
+  -- ^ Priority-ordered attribute names used to extract the sticky key.
+  Bool ->
+  -- ^ Enable RFC 5997 health-aware filtering and zombie deprioritization.
+  [WeightedTarget] ->
+  Packet ->
+  RadiusM ext [TargetId]
+weightedTargets hashAttrs healthAware wtargets pkt = do
+  dict <- getDictionary
+  let attrs = if null hashAttrs then defaultHashAttrs else hashAttrs
+      key = extractBalanceKey dict attrs pkt
+      ordered = weightedHashOrder key wtargets
+  if healthAware
+    then orderTargetsByHealth ordered
+    else pure ordered
+
+-- | Sequentially attempt forwarding a packet across an ordered list of candidate
+-- targets via 'multiplexTo', failing over to the next target on upstream error
+-- and returning 'DecisionRespond' on the first valid response.
+forwardFailover ::
+  [TargetId] ->
+  Bool ->
+  -- ^ Strip RFC 7542 NAI decoration before forwarding.
+  Bool ->
+  -- ^ Honor and record @Access-Challenge@ @State@ pinning.
+  Bool ->
+  -- ^ Append an instance-scoped @Proxy-State@ loop-detection attribute.
+  Packet ->
+  RadiusM ext PacketDecision
+forwardFailover targets stripDec usePin addPS pkt = go targets "no upstream targets available"
+  where
+    go [] lastErr = do
+      logEvent LogWarn ("All load-balanced upstream targets failed: " <> lastErr) []
+      pure (DecisionDrop ("load-balanced failover exhausted: " <> lastErr))
+    go (tid : rest) _ = do
+      res <-
+        multiplexTo
+          MuxPlan
+            { mpTargets = [tid]
+            , mpResponsePolicy = PrimaryOnly tid
+            , mpPostDecision = CancelRemaining
+            , mpRequestPacket = pkt
+            , mpStripDecoration = stripDec
+            , mpUseStatePinning = usePin
+            , mpAddProxyState = addPS
+            }
+      case res of
+        Right resp -> pure (DecisionRespond resp)
+        Left err -> go rest err
+
+resolvePinnedInPool :: Dictionary -> [TargetId] -> Packet -> RadiusM ext (Maybe TargetId)
+resolvePinnedInPool dict pool pkt =
+  case getAttrByName dict "State" pkt of
+    Right (Just (ValOctets stBytes)) -> do
+      mPin <- lookupChallengePin stBytes
+      pure $ case mPin of
+        Just tid | tid `elem` pool -> Just tid
+        _ -> Nothing
+    _ -> pure Nothing
+
+-- | Pure sticky consistent-hash load-balancing 'PolicyExt'.
+-- Honors existing @Access-Challenge@ @State@ pins within the candidate pool,
+-- then selects the highest-ranked healthy target via 'consistentHashTargets'
+-- and emits a single-target 'DecisionMux'.
+routeConsistentHash ::
+  [Text] ->
+  -- ^ Priority-ordered attribute names for sticky hashing (defaults to 'defaultHashAttrs' if empty).
+  Bool ->
+  -- ^ Enable RFC 5997 health-aware failover.
+  [TargetId] ->
+  PolicyExt ext
+routeConsistentHash hashAttrs healthAware targets pkt = do
+  dict <- getDictionary
+  mPinned <- resolvePinnedInPool dict targets pkt
+  selected <-
+    case mPinned of
+      Just pinnedTid -> pure [pinnedTid]
+      Nothing -> consistentHashTargets hashAttrs healthAware targets pkt
+  case selected of
+    [] -> pure (DecisionDrop "no load-balanced upstream targets available")
+    (primary : _) -> do
+      addSpanAttr "airdash.lb.strategy" "consistent_hash"
+      addSpanAttr "airdash.lb.target" (unTargetId primary)
+      pure $
+        DecisionMux
+          MuxPlan
+            { mpTargets = [primary]
+            , mpResponsePolicy = PrimaryOnly primary
+            , mpPostDecision = CancelRemaining
+            , mpRequestPacket = pkt
+            , mpStripDecoration = False
+            , mpUseStatePinning = True
+            , mpAddProxyState = False
+            }
+
+-- | Pure sticky weighted load-balancing 'PolicyExt'.
+-- Honors existing @Access-Challenge@ @State@ pins within the candidate pool,
+-- then selects the highest-ranked healthy weighted target via 'weightedTargets'
+-- and emits a single-target 'DecisionMux'.
+routeWeighted ::
+  [Text] ->
+  -- ^ Priority-ordered attribute names for sticky hashing (defaults to 'defaultHashAttrs' if empty).
+  Bool ->
+  -- ^ Enable RFC 5997 health-aware failover.
+  [WeightedTarget] ->
+  PolicyExt ext
+routeWeighted hashAttrs healthAware wtargets pkt = do
+  dict <- getDictionary
+  let pool = map wtTarget (filter (\wt -> wtWeight wt > 0) wtargets)
+  mPinned <- resolvePinnedInPool dict pool pkt
+  selected <-
+    case mPinned of
+      Just pinnedTid -> pure [pinnedTid]
+      Nothing -> weightedTargets hashAttrs healthAware wtargets pkt
+  case selected of
+    [] -> pure (DecisionDrop "no load-balanced upstream targets available")
+    (primary : _) -> do
+      addSpanAttr "airdash.lb.strategy" "weighted"
+      addSpanAttr "airdash.lb.target" (unTargetId primary)
+      pure $
+        DecisionMux
+          MuxPlan
+            { mpTargets = [primary]
+            , mpResponsePolicy = PrimaryOnly primary
+            , mpPostDecision = CancelRemaining
+            , mpRequestPacket = pkt
+            , mpStripDecoration = False
+            , mpUseStatePinning = True
+            , mpAddProxyState = False
+            }
 
 -- | Reusable pure end-server authentication policy supporting PAP and CHAP
 -- against either a 'LookupUser' store or a 'VerifyExternal' verifier.
@@ -298,6 +594,7 @@ data PureEnv = PureEnv
   , peRequestContext :: !RequestContext
   , peTimestamp :: !UTCTime
   , peChallengePins :: !(Map ByteString TargetId)
+  , peTargetHealth :: !(Map TargetId TargetHealth)
   , peMockMux :: MuxPlan -> Either Text Packet
   , peLookupUser :: BackendId -> Text -> Either Text (Maybe UserRecord)
   , peVerifyExternal :: BackendId -> ExternalAuthCheck -> Either Text AuthOutcome
@@ -312,6 +609,7 @@ defaultPureEnv dict ctx ts =
     , peRequestContext = ctx
     , peTimestamp = ts
     , peChallengePins = Map.empty
+    , peTargetHealth = Map.empty
     , peMockMux = \_ -> Left "No mock mux configured"
     , peLookupUser = \_ _ -> Right Nothing
     , peVerifyExternal = \_ _ -> Right (AuthRejected (Just "No mock verifier configured"))
@@ -364,6 +662,8 @@ runPolicyPureWith runExt env policy pkt = go (peChallengePins env) emptyPureTrac
         GetDictionary -> go pins tr (k (peDictionary env))
         GetRequestContext -> go pins tr (k (peRequestContext env))
         GetTimestamp -> go pins tr (k (peTimestamp env))
+        GetTargetHealth tid ->
+          go pins tr (k (Map.findWithDefault TargetHealthy tid (peTargetHealth env)))
         LookupChallengePin st -> go pins tr (k (Map.lookup st pins))
         SaveChallengePin st tid ->
           go (Map.insert st tid pins) tr {ptSavedPins = (st, tid) : ptSavedPins tr} (k ())
