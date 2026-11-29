@@ -23,9 +23,10 @@ module Airdash.Telemetry.OTLPGrpc
   , unframeGrpcMessage
   , parseGrpcEndpoint
   , postOtlpGrpc
+  , postOtlpGrpcWithTls
   ) where
 
-import Control.Exception (SomeException, bracket, catch, try)
+import Control.Exception (SomeException, bracket, bracketOnError, catch, try)
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -42,13 +43,13 @@ import Data.Word (Word32, Word64, Word8)
 import Network.Socket (AddrInfo (..), SocketType (..))
 import Network.Socket qualified as Sock
 import Network.TLS qualified as TLS
-import Network.TLS.Extra.Cipher qualified as TLSCipher
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
 import Airdash.Telemetry.Prometheus (defaultPrometheusBuckets)
 import Airdash.Telemetry.Types
+import Airdash.Transport.RadSec (buildClientTlsParams)
 import Airdash.Transport.Stream (ByteStream (..), mkBufferedByteStream, socketToByteStream)
-import Airdash.Types (LogLevel (..))
+import Airdash.Types (LogLevel (..), TlsConfig)
 
 -- | Standard OTLP/gRPC HTTP/2 @:path@ for @TraceService/Export@.
 otlpTracesGrpcPath :: Text
@@ -347,42 +348,39 @@ encodeGrpcRequestHeaders useTls host port path extraHeaders =
             (\(k, v) -> encodeHpackLiteralHeader (TE.encodeUtf8 (T.toLower k)) (TE.encodeUtf8 v))
             (Map.toList extraHeaders)
 
-openGrpcStream :: Bool -> String -> Int -> IO (Either Text ByteStream)
-openGrpcStream useTls host port = do
+openGrpcStream :: Maybe TlsConfig -> Bool -> String -> Int -> IO (Either Text ByteStream)
+openGrpcStream mTls useTls host port = do
   let hints = Sock.defaultHints {addrSocketType = Stream}
   eAddrs <- try (Sock.getAddrInfo (Just hints) (Just host) (Just (show port)))
   case eAddrs of
     Left (ex :: SomeException) -> pure (Left ("OTLP/gRPC resolve failed: " <> T.pack (show ex)))
     Right [] -> pure (Left ("OTLP/gRPC no address for " <> T.pack host))
     Right (ai : _) -> do
-      eBs <- try $ do
-        sock <- Sock.openSocket ai
-        Sock.setSocketOption sock Sock.NoDelay 1
-        Sock.connect sock (addrAddress ai)
-        if not useTls
-          then socketToByteStream sock (T.pack host <> ":" <> T.pack (show port))
-          else do
-            let baseParams = TLS.defaultParamsClient host ""
-                supported =
-                  (TLS.clientSupported baseParams)
-                    { TLS.supportedCiphers = TLSCipher.ciphersuite_default
-                    , TLS.supportedVersions = [TLS.TLS13, TLS.TLS12]
-                    }
-                hooks =
-                  (TLS.clientHooks baseParams)
-                    { TLS.onSuggestALPN = pure (Just ["h2"])
-                    }
-                params = baseParams {TLS.clientSupported = supported, TLS.clientHooks = hooks}
-            ctx <- TLS.contextNew sock params
-            TLS.handshake ctx
-            mkBufferedByteStream
-              (TLS.recvData ctx)
-              (\bs -> TLS.sendData ctx (BL.fromStrict bs))
-              ( (TLS.bye ctx `catch` (\(_ :: SomeException) -> pure ()))
-                  >> (TLS.contextClose ctx `catch` (\(_ :: SomeException) -> pure ()))
-                  >> (Sock.close sock `catch` (\(_ :: SomeException) -> pure ()))
-              )
-              (T.pack host <> ":" <> T.pack (show port))
+      eBs <- try $
+        bracketOnError (Sock.openSocket ai) (\s -> Sock.close s `catch` (\(_ :: SomeException) -> pure ())) $ \sock -> do
+          Sock.setSocketOption sock Sock.NoDelay 1
+          Sock.connect sock (addrAddress ai)
+          if not useTls
+            then socketToByteStream sock (T.pack host <> ":" <> T.pack (show port))
+            else do
+              eParams <- buildClientTlsParams host port mTls
+              baseParams <- either (ioError . userError . T.unpack) pure eParams
+              let hooks =
+                    (TLS.clientHooks baseParams)
+                      { TLS.onSuggestALPN = pure (Just ["h2"])
+                      }
+                  params = baseParams {TLS.clientHooks = hooks}
+              ctx <- TLS.contextNew sock params
+              TLS.handshake ctx
+              mkBufferedByteStream
+                (TLS.recvData ctx)
+                (\bs -> TLS.sendData ctx (BL.fromStrict bs))
+                ( do
+                    _ <- timeout 250_000 (TLS.bye ctx `catch` (\(_ :: SomeException) -> pure ()))
+                    TLS.contextClose ctx `catch` (\(_ :: SomeException) -> pure ())
+                    Sock.close sock `catch` (\(_ :: SomeException) -> pure ())
+                )
+                (T.pack host <> ":" <> T.pack (show port))
       case eBs of
         Left (ex :: SomeException) -> pure (Left ("OTLP/gRPC connect failed: " <> T.pack (show ex)))
         Right bs -> pure (Right bs)
@@ -413,15 +411,20 @@ readH2Frame bs = do
             Right payload -> pure (Right (fType, fFlags, streamId, payload))
 
 -- | Send a binary proto3 OTLP payload via unary HTTP/2 gRPC POST to the given
--- collector endpoint (@http://host:4317@ for @h2c@ or @https://host:4317@ for TLS ALPN @h2@).
--- Returns @Right 0@ on gRPC @OK@ status, or @Left err@ on transport/protocol error.
+-- collector endpoint (@http://host:4317@ for @h2c@ or @https://host:4317@ for TLS ALPN @h2@),
+-- using system CA verification for @https://@.
 postOtlpGrpc :: Text -> Text -> Map Text Text -> ByteString -> IO (Either Text Int)
-postOtlpGrpc endpoint grpcPath extraHeaders protoPayload =
+postOtlpGrpc = postOtlpGrpcWithTls Nothing
+
+-- | Like 'postOtlpGrpc', using optional custom CA / mTLS 't:TlsConfig' for @https://@ endpoints.
+-- Returns @Right 0@ on gRPC @OK@ status, or @Left err@ on transport/protocol error.
+postOtlpGrpcWithTls :: Maybe TlsConfig -> Text -> Text -> Map Text Text -> ByteString -> IO (Either Text Int)
+postOtlpGrpcWithTls mTls endpoint grpcPath extraHeaders protoPayload =
   case parseGrpcEndpoint endpoint of
     Left err -> pure (Left err)
     Right (useTls, host, port) -> do
       mRes <- timeout 3_000_000 $ do
-        eStream <- openGrpcStream useTls host port
+        eStream <- openGrpcStream mTls useTls host port
         case eStream of
           Left err -> pure (Left err)
           Right bs ->

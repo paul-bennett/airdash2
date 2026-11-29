@@ -43,7 +43,7 @@ import Data.Map.Strict (Map)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Word (Word64)
-import Network.HTTP.Client (Manager, defaultManagerSettings, newManager)
+import Network.HTTP.Client (Manager)
 import Network.Socket (Socket)
 import Network.Socket qualified as Sock
 import System.IO (hFlush, stderr)
@@ -51,7 +51,8 @@ import Airdash.Telemetry.OTLP
 import Airdash.Telemetry.OTLPGrpc
 import Airdash.Telemetry.Prometheus
 import Airdash.Telemetry.Types
-import Airdash.Types (LogLevel)
+import Airdash.Transport.RadSec (newTlsHttpManager)
+import Airdash.Types (LogLevel, TlsConfig)
 
 -- | In-memory telemetry capture buffers used in unit/integration tests when
 -- 'telEnableInMemory' is enabled.
@@ -167,7 +168,7 @@ startTelemetry cfg = do
               Right srv -> pure (Just reg, Just srv)
   mMgr <-
     case telOtlpEndpoint cfg of
-      Just _ -> Just <$> newManager defaultManagerSettings
+      Just _ -> Just <$> newTlsHttpManager (telOtlpTls cfg)
       Nothing -> pure Nothing
   mFlusher <-
     if hasBatchSink
@@ -272,12 +273,13 @@ flushQueues cfg spanQ metricQ logQ mMem mMgr errVar = do
     Just grpcEndpoint -> do
       let svc = telServiceName cfg
           hdrs = telOtlpHeaders cfg
+          mTls = telOtlpTls cfg
       unless (null spans) $
-        sendOtlpGrpc grpcEndpoint otlpTracesGrpcPath hdrs (encodeOtlpTracesProto svc spans) errVar
+        sendOtlpGrpc mTls grpcEndpoint otlpTracesGrpcPath hdrs (encodeOtlpTracesProto svc spans) errVar
       unless (null metrics) $
-        sendOtlpGrpc grpcEndpoint otlpMetricsGrpcPath hdrs (encodeOtlpMetricsProto svc metrics) errVar
+        sendOtlpGrpc mTls grpcEndpoint otlpMetricsGrpcPath hdrs (encodeOtlpMetricsProto svc metrics) errVar
       unless (null logs) $
-        sendOtlpGrpc grpcEndpoint otlpLogsGrpcPath hdrs (encodeOtlpLogsProto svc logs) errVar
+        sendOtlpGrpc mTls grpcEndpoint otlpLogsGrpcPath hdrs (encodeOtlpLogsProto svc logs) errVar
     Nothing -> pure ()
 
 sendOtlp :: Manager -> Text -> Map Text Text -> Aeson.Value -> TVar Word64 -> IO ()
@@ -287,9 +289,9 @@ sendOtlp mgr url hdrs body errVar = do
     Right _ -> pure ()
     Left _ -> atomically $ modifyTVar' errVar (+ 1)
 
-sendOtlpGrpc :: Text -> Text -> Map Text Text -> ByteString -> TVar Word64 -> IO ()
-sendOtlpGrpc endpoint grpcPath hdrs payload errVar = do
-  res <- postOtlpGrpc endpoint grpcPath hdrs payload
+sendOtlpGrpc :: Maybe TlsConfig -> Text -> Text -> Map Text Text -> ByteString -> TVar Word64 -> IO ()
+sendOtlpGrpc mTls endpoint grpcPath hdrs payload errVar = do
+  res <- postOtlpGrpcWithTls mTls endpoint grpcPath hdrs payload
   case res of
     Right _ -> pure ()
     Left _ -> atomically $ modifyTVar' errVar (+ 1)

@@ -45,6 +45,7 @@ import Network.HTTP.Types.Header (hContentType)
 import Network.HTTP.Types.Status (statusCode)
 import System.Timeout (timeout)
 import Text.Printf (printf)
+import Airdash.Transport.RadSec (newTlsHttpManager)
 import Airdash.Types
 
 -- | Pluggable IO backend driver for local end-server authentication and
@@ -135,6 +136,8 @@ data RestBackendConfig = RestBackendConfig
   { rbcBaseUrl :: !Text
   , rbcHeaders :: !(Map Text Text)
   , rbcTimeoutMs :: !Int
+  , rbcTls :: !(Maybe TlsConfig)
+  -- ^ Optional TLS/mTLS settings (custom CA, client certificate, SNI override) for @https://@ endpoints.
   }
   deriving stock (Eq, Generic)
 
@@ -146,6 +149,8 @@ instance Show RestBackendConfig where
       <> show (Map.size (rbcHeaders cfg))
       <> " redacted>, rbcTimeoutMs = "
       <> show (rbcTimeoutMs cfg)
+      <> ", rbcTls = "
+      <> show (rbcTls cfg)
       <> "}"
 
 instance FromJSON RestBackendConfig where
@@ -154,6 +159,7 @@ instance FromJSON RestBackendConfig where
       <$> o .: "base_url"
       <*> o .:? "headers" .!= Map.empty
       <*> o .:? "timeout_ms" .!= 2000
+      <*> o .:? "tls"
 
 data RestVerifyResponse = RestVerifyResponse !Bool !(Map Text Text) !(Maybe Text)
 
@@ -204,14 +210,14 @@ sanitizeRestException ex =
     Nothing ->
       T.pack (displayException ex)
 
--- | Create an HTTP/REST JSON 't:AuthBackendDriver':
+-- | Create an HTTP/HTTPS REST JSON 't:AuthBackendDriver':
 --
 --   * @LookupUser@: @GET <base_url>/users/<percent-encoded-username>@ (404 -> @Nothing@)
 --   * @VerifyExternal@: @POST <base_url>/verify@ returning @{ "accept": bool, "reply_attrs": {...}, "reason": "..." }@
 --   * @QueryAttrs@: @POST <base_url>/attrs@ returning a JSON object of attribute name -> value strings.
 newRestAuthBackend :: RestBackendConfig -> IO AuthBackendDriver
 newRestAuthBackend cfg = do
-  mgr <- newManager defaultManagerSettings
+  mgr <- newTlsHttpManager (rbcTls cfg)
   let baseUrl = T.dropWhileEnd (== '/') (rbcBaseUrl cfg)
       extraHdrs = [(CI.mk (TE.encodeUtf8 k), TE.encodeUtf8 v) | (k, v) <- Map.toList (rbcHeaders cfg)]
       timeoutUs = max 100 (rbcTimeoutMs cfg) * 1000

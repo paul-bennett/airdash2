@@ -42,7 +42,7 @@ import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Word (Word64, Word8)
 import GHC.Generics (Generic)
 import Numeric (showHex)
-import Airdash.Types (LogLevel)
+import Airdash.Types (LogLevel, TlsConfig)
 
 -- | 32-character lowercase hexadecimal OpenTelemetry trace identifier (16 random bytes).
 newtype TraceId = TraceId {unTraceId :: Text}
@@ -141,6 +141,8 @@ data TelemetryConfig = TelemetryConfig
   -- ^ Emit structured, trace-correlated @INFO@ access logs for normal handled packets (default @True@).
   , telPrometheusListen :: !(Maybe Text)
   -- ^ Optional @host:port@ bind address for the Prometheus @/metrics@ HTTP scrape listener (e.g. @"127.0.0.1:9464"@).
+  , telOtlpTls :: !(Maybe TlsConfig)
+  -- ^ Optional TLS/mTLS configuration (custom CA, client certificate, SNI override) for @https://@ OTLP HTTP/gRPC endpoints.
   }
   deriving stock (Eq, Show, Generic)
 
@@ -160,6 +162,7 @@ defaultTelemetryConfig =
     , telEnableInMemory = False
     , telLogRequests = True
     , telPrometheusListen = Nothing
+    , telOtlpTls = Nothing
     }
 
 instance FromJSON TelemetryConfig where
@@ -180,6 +183,7 @@ instance FromJSON TelemetryConfig where
       <*> o .:? "enable_in_memory" .!= False
       <*> o .:? "log_requests" .!= True
       <*> o .:? "prometheus_listen"
+      <*> o .:? "otlp_tls"
 
 -- | Evaluate a 'Sampler' deterministically against raw trace-ID bytes.
 shouldSample :: Sampler -> ByteString -> Bool

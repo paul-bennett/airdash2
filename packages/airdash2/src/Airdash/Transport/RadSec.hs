@@ -13,6 +13,9 @@
 module Airdash.Transport.RadSec
   ( buildServerTlsParams
   , buildClientTlsParams
+  , loadSystemCaStore
+  , buildTlsManagerSettings
+  , newTlsHttpManager
   , acceptRadSec
   , acceptRadSecWithTimeout
   , connectRadSec
@@ -27,7 +30,7 @@ module Airdash.Transport.RadSec
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, async)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, writeTVar)
-import Control.Exception (IOException, SomeException, catch, finally, try)
+import Control.Exception (IOException, SomeException, bracketOnError, catch, finally, try)
 import Control.Monad (when)
 import Data.ByteString (ByteString)
 import Data.ByteString.Lazy qualified as BL
@@ -37,14 +40,40 @@ import Data.Text qualified as T
 import Data.X509 qualified as X509
 import Data.X509.CertificateStore (CertificateStore, readCertificateStore)
 import Data.X509.Validation qualified as X509V
+import Network.HTTP.Client (Manager, ManagerSettings (..), defaultManagerSettings, newManager)
+import Network.HTTP.Client.Internal (makeConnection)
 import Network.Socket (AddrInfo (..), Socket, SocketType (..))
 import Network.Socket qualified as Sock
 import Network.TLS qualified as TLS
 import Network.TLS.Extra.Cipher qualified as TLSCipher
+import System.Environment (lookupEnv)
 import System.Timeout (timeout)
 import Airdash.Transport.Stream
 import Airdash.Transport.UDP (sockAddrToPeer)
 import Airdash.Types (PeerAddr (..), TlsConfig (..))
+
+-- | Load the host operating system's CA trust store by checking @SSL_CERT_FILE@
+-- followed by standard Linux/BSD/macOS PEM bundle paths, falling back to an
+-- empty 'CertificateStore' if no bundle is readable.
+loadSystemCaStore :: IO CertificateStore
+loadSystemCaStore = do
+  mEnv <- lookupEnv "SSL_CERT_FILE"
+  let candidates =
+        maybe [] (: []) mEnv
+          <> [ "/etc/ssl/certs/ca-certificates.crt"
+             , "/etc/pki/tls/certs/ca-bundle.crt"
+             , "/etc/ssl/ca-bundle.pem"
+             , "/etc/ssl/cert.pem"
+             , "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"
+             ]
+  go candidates
+  where
+    go [] = pure mempty
+    go (p : ps) = do
+      eStore <- try @SomeException (readCertificateStore p)
+      case eStore of
+        Right (Just store) -> pure store
+        _ -> go ps
 
 loadOptionalCaStore :: Maybe FilePath -> IO (Either Text (Maybe CertificateStore))
 loadOptionalCaStore Nothing = pure (Right Nothing)
@@ -133,8 +162,9 @@ buildServerTlsParams cfg =
               pure (Right params)
     _ -> pure (Left "RadSec listener requires tls.cert_file and tls.key_file")
 
--- | Build TLS 1.2/1.3 'TLS.ClientParams' for a RadSec upstream using optional client
--- credentials, CA store, SNI override, and verification settings.
+-- | Build TLS 1.2/1.3 'TLS.ClientParams' using optional client credentials (mTLS),
+-- custom CA store (falling back to 'loadSystemCaStore' when @ca_file@ is omitted),
+-- SNI override, and verification settings.
 buildClientTlsParams :: String -> Int -> Maybe TlsConfig -> IO (Either Text TLS.ClientParams)
 buildClientTlsParams host _port mCfg = do
   let cfg = maybe (TlsConfig Nothing Nothing Nothing False False Nothing) id mCfg
@@ -143,8 +173,8 @@ buildClientTlsParams host _port mCfg = do
     case (tlsCertFile cfg, tlsKeyFile cfg) of
       (Just certPath, Just keyPath) ->
         try (TLS.credentialLoadX509 certPath keyPath) >>= \case
-          Left (ex :: SomeException) -> pure (Left ("Failed to load RadSec client cert/key: " <> T.pack (show ex)))
-          Right (Left err) -> pure (Left ("Failed to load RadSec client cert/key: " <> T.pack err))
+          Left (ex :: SomeException) -> pure (Left ("Failed to load TLS client cert/key: " <> T.pack (show ex)))
+          Right (Left err) -> pure (Left ("Failed to load TLS client cert/key: " <> T.pack err))
           Right (Right cred) -> pure (Right (Just cred))
       _ -> pure (Right Nothing)
   case eCred of
@@ -154,10 +184,17 @@ buildClientTlsParams host _port mCfg = do
       case eCaStore of
         Left err -> pure (Left err)
         Right mCaStore -> do
+          caStore <-
+            case mCaStore of
+              Just store -> pure store
+              Nothing ->
+                if tlsInsecureSkipVerify cfg
+                  then pure mempty
+                  else loadSystemCaStore
           let baseParams = TLS.defaultParamsClient sni ""
               shared =
                 (TLS.clientShared baseParams)
-                  { TLS.sharedCAStore = maybe (TLS.sharedCAStore (TLS.clientShared baseParams)) id mCaStore
+                  { TLS.sharedCAStore = caStore
                   , TLS.sharedCredentials = maybe mempty (\c -> TLS.Credentials [c]) clientCred
                   }
               supported =
@@ -180,6 +217,42 @@ buildClientTlsParams host _port mCfg = do
                 , TLS.clientSupported = supported
                 , TLS.clientHooks = hooks
                 }
+
+-- | Build 'ManagerSettings' for 'Network.HTTP.Client' supporting @https://@
+-- connections via 'Network.TLS' with optional custom CA trust store, mTLS client
+-- certificates, SNI override, and system CA fallback.
+buildTlsManagerSettings :: Maybe TlsConfig -> ManagerSettings
+buildTlsManagerSettings mTls =
+  defaultManagerSettings
+    { managerTlsConnection = pure openTlsHttpConn
+    }
+  where
+    openTlsHttpConn _mHostAddr host port = do
+      eParams <- buildClientTlsParams host port mTls
+      tlsParams <- either (ioError . userError . T.unpack) pure eParams
+      let hints = Sock.defaultHints {addrSocketType = Stream}
+      addrs <- Sock.getAddrInfo (Just hints) (Just host) (Just (show port))
+      case addrs of
+        [] -> ioError (userError ("Cannot resolve HTTPS host: " <> host))
+        (ai : _) ->
+          bracketOnError (Sock.openSocket ai) (\s -> Sock.close s `catch` (\(_ :: SomeException) -> pure ())) $ \sock -> do
+            Sock.setSocketOption sock Sock.NoDelay 1
+            Sock.connect sock (addrAddress ai)
+            ctx <- TLS.contextNew sock tlsParams
+            TLS.handshake ctx
+            let closeConn = do
+                  _ <- timeout 250_000 (TLS.bye ctx `catch` (\(_ :: SomeException) -> pure ()))
+                  TLS.contextClose ctx `catch` (\(_ :: SomeException) -> pure ())
+                  Sock.close sock `catch` (\(_ :: SomeException) -> pure ())
+            makeConnection
+              (TLS.recvData ctx)
+              (\bs -> TLS.sendData ctx (BL.fromStrict bs))
+              closeConn
+
+-- | Create an 'Network.HTTP.Client.Manager' supporting both @http://@ and verified
+-- @https://@ (with optional custom CA and mTLS client certificates from 't:TlsConfig').
+newTlsHttpManager :: Maybe TlsConfig -> IO Manager
+newTlsHttpManager mTls = newManager (buildTlsManagerSettings mTls)
 
 -- | Perform a server-side RadSec TLS handshake on an accepted 'Socket' with a 10-second timeout.
 acceptRadSec :: TLS.ServerParams -> Socket -> Text -> IO ByteStream

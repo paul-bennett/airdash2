@@ -983,7 +983,7 @@ liveIntegrationTests dict =
                     , cfgUpstreams = []
                     , cfgBackends =
                         [ BackendFile (BackendId "local-file") usersYaml
-                        , BackendRest (BackendId "corp-rest") (RestBackendConfig ("http://127.0.0.1:" <> T.pack (show restPort)) Map.empty 2000)
+                        , BackendRest (BackendId "corp-rest") (RestBackendConfig ("http://127.0.0.1:" <> T.pack (show restPort)) Map.empty 2000 Nothing)
                         ]
                     , cfgRoutes =
                         [ RouteConfig
@@ -1511,7 +1511,7 @@ liveIntegrationTests dict =
     , testCase "Security Issue 1: REST backend percent-encodes User-Name (blocks path traversal) and caps oversized responses" $ do
         seenPaths <- newTVarIO ([] :: [ByteString])
         bracket (startSecurityMockRestServer seenPaths) (\(_, s, a) -> cancel a >> Sock.close s) $ \(port, _, _) -> do
-          drv <- newRestAuthBackend (RestBackendConfig ("http://127.0.0.1:" <> T.pack (show port)) Map.empty 2000)
+          drv <- newRestAuthBackend (RestBackendConfig ("http://127.0.0.1:" <> T.pack (show port)) Map.empty 2000 Nothing)
           -- Path traversal attempt MUST NOT reach /admin
           resTrav <- abdLookupUser drv "../admin?role=super"
           paths <- readTVarIO seenPaths
@@ -3208,6 +3208,7 @@ liveIntegrationTests dict =
                   { rbcBaseUrl = "http://127.0.0.1:" <> T.pack (show httpPort)
                   , rbcHeaders = Map.singleton "X-API-Key" secretTok
                   , rbcTimeoutMs = 250
+                  , rbcTls = Nothing
                   }
           -- 1. Show must redact secret headers
           assertBool "Show RestBackendConfig must not leak X-API-Key value" (not (secretTok `T.isInfixOf` T.pack (show cfg)))
@@ -3244,6 +3245,228 @@ liveIntegrationTests dict =
           case resBadUtf8 of
             Right (AuthRejected _) -> pure ()
             other -> assertFailure ("Expected AuthRejected on non-UTF-8 PAP password, got: " <> show other)
+    , testCase "Issue #139: HTTPS + mTLS support for REST auth backend, OTLP/HTTP, OTLP/gRPC, and plaintext REST audit warnings" $
+        withSystemTempDirectory "airdash2-https-mtls" $ \tmpDir -> do
+          let caCert = tmpDir </> "ca.crt"
+              caKey = tmpDir </> "ca.key"
+              srvCert = tmpDir </> "srv.crt"
+              srvKey = tmpDir </> "srv.key"
+              cliCert = tmpDir </> "cli.crt"
+              cliKey = tmpDir </> "cli.key"
+              srvExt = tmpDir </> "srv.ext"
+              cliExt = tmpDir </> "cli.ext"
+          callProcess
+            "openssl"
+            [ "req"
+            , "-x509"
+            , "-newkey"
+            , "rsa:2048"
+            , "-nodes"
+            , "-keyout"
+            , caKey
+            , "-out"
+            , caCert
+            , "-days"
+            , "1"
+            , "-subj"
+            , "/CN=Test-Root-CA-139"
+            , "-addext"
+            , "basicConstraints=critical,CA:TRUE"
+            , "-addext"
+            , "keyUsage=critical,keyCertSign,cRLSign"
+            ]
+          BS8.writeFile srvExt "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n"
+          callProcess "openssl" ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", srvKey, "-out", tmpDir </> "srv.csr", "-subj", "/CN=localhost"]
+          callProcess "openssl" ["x509", "-req", "-in", tmpDir </> "srv.csr", "-CA", caCert, "-CAkey", caKey, "-CAcreateserial", "-out", srvCert, "-days", "1", "-extfile", srvExt]
+          BS8.writeFile cliExt "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\n"
+          callProcess "openssl" ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", cliKey, "-out", tmpDir </> "cli.csr", "-subj", "/CN=airdash2-client-139"]
+          callProcess "openssl" ["x509", "-req", "-in", tmpDir </> "cli.csr", "-CA", caCert, "-CAkey", caKey, "-CAcreateserial", "-out", cliCert, "-days", "1", "-extfile", cliExt]
+
+          eSrvTls <-
+            buildServerTlsParams
+              TlsConfig
+                { tlsCertFile = Just srvCert
+                , tlsKeyFile = Just srvKey
+                , tlsCaFile = Just caCert
+                , tlsRequireClientCert = True
+                , tlsInsecureSkipVerify = False
+                , tlsServerName = Nothing
+                }
+          srvTlsParams <- either (assertFailure . T.unpack) pure eSrvTls
+          let clientMtlsCfg =
+                TlsConfig
+                  { tlsCertFile = Just cliCert
+                  , tlsKeyFile = Just cliKey
+                  , tlsCaFile = Just caCert
+                  , tlsRequireClientCert = False
+                  , tlsInsecureSkipVerify = False
+                  , tlsServerName = Just "localhost"
+                  }
+              clientNoCertCfg =
+                TlsConfig
+                  { tlsCertFile = Nothing
+                  , tlsKeyFile = Nothing
+                  , tlsCaFile = Just caCert
+                  , tlsRequireClientCert = False
+                  , tlsInsecureSkipVerify = False
+                  , tlsServerName = Just "localhost"
+                  }
+
+          -- 1. Live HTTPS + mTLS REST & OTLP/HTTP server
+          otlpReceived <- newTVarIO ([] :: [ByteString])
+          let startMtlsHttpServer = do
+                let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Stream}
+                ai <- resolveAddrOne hints "127.0.0.1" "0"
+                sock <- Sock.openSocket ai
+                Sock.setSocketOption sock Sock.ReuseAddr 1
+                Sock.bind sock (addrAddress ai)
+                Sock.listen sock 64
+                port <- fromIntegral <$> Sock.socketPort sock :: IO Int
+                let acceptLoop = do
+                      (cSock, _) <- Sock.accept sock
+                      _ <- async $
+                        bracket (pure cSock) (\s -> Sock.close s `catch` (\(_ :: SomeException) -> pure ())) $ \_ ->
+                          ( do
+                              ctx <- TLS.contextNew cSock srvTlsParams
+                              TLS.handshake ctx
+                              reqBytes <- TLS.recvData ctx
+                              let reqLine = BS.takeWhile (/= 13) reqBytes
+                                  path =
+                                    case BS8.words reqLine of
+                                      (_ : p : _) -> p
+                                      _ -> "/"
+                              case path of
+                                "/users/tlsuser" -> do
+                                  let body =
+                                        BL.toStrict $
+                                          Aeson.encode $
+                                            UserRecord
+                                              { urUsername = "tlsuser"
+                                              , urPassword = Just "tls-pass"
+                                              , urPasswordHash = Nothing
+                                              , urEnabled = True
+                                              , urGroups = ["mtls"]
+                                              , urReplyAttrs = Map.singleton "Reply-Message" "mTLS-OK"
+                                              }
+                                  TLS.sendData ctx $
+                                    BL.fromStrict $
+                                      "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                                        <> BS8.pack (show (BS.length body))
+                                        <> "\r\nConnection: close\r\n\r\n"
+                                        <> body
+                                "/v1/traces" -> do
+                                  atomically (modifyTVar' otlpReceived (path :))
+                                  TLS.sendData ctx "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                                "/v1/metrics" -> do
+                                  atomically (modifyTVar' otlpReceived (path :))
+                                  TLS.sendData ctx "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                                "/v1/logs" -> do
+                                  atomically (modifyTVar' otlpReceived (path :))
+                                  TLS.sendData ctx "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                                _ ->
+                                  TLS.sendData ctx "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                              TLS.bye ctx `catch` (\(_ :: SomeException) -> pure ())
+                              TLS.contextClose ctx `catch` (\(_ :: SomeException) -> pure ())
+                          )
+                            `catch` (\(_ :: SomeException) -> pure ())
+                      acceptLoop
+                worker <- async acceptLoop
+                pure (port, sock, worker)
+
+          bracket startMtlsHttpServer (\(_, s, a) -> cancel a >> Sock.close s) $ \(httpsPort, _, _) -> do
+            let httpsBase = "https://127.0.0.1:" <> T.pack (show httpsPort)
+            -- REST auth over verified HTTPS + mTLS succeeds
+            drvOk <- newRestAuthBackend (RestBackendConfig httpsBase Map.empty 2000 (Just clientMtlsCfg))
+            resOk <- abdLookupUser drvOk "tlsuser"
+            case resOk of
+              Right (Just urec) -> urUsername urec @?= "tlsuser"
+              other -> assertFailure ("Expected mTLS HTTPS user lookup to succeed, got: " <> show other)
+            -- REST auth over HTTPS without client cert fails mTLS handshake
+            drvNoCert <- newRestAuthBackend (RestBackendConfig httpsBase Map.empty 2000 (Just clientNoCertCfg))
+            resNoCert <- abdLookupUser drvNoCert "tlsuser"
+            case resNoCert of
+              Left _ -> pure ()
+              other -> assertFailure ("Expected mTLS rejection without client cert, got: " <> show other)
+            -- OTLP/HTTP export over verified HTTPS + mTLS succeeds
+            let telCfg =
+                  defaultTelemetryConfig
+                    { telOtlpEndpoint = Just httpsBase
+                    , telOtlpTls = Just clientMtlsCfg
+                    , telFlushIntervalMs = 50
+                    }
+            bracket (startTelemetry telCfg) shutdownTelemetry $ \th -> do
+              recordCounter th "airdash.test.https_otlp" 1 []
+              flushTelemetry th
+              paths <- readTVarIO otlpReceived
+              assertBool "Expected /v1/metrics delivered over mTLS HTTPS" ("/v1/metrics" `elem` paths)
+              stats <- getTelemetryStats th
+              tsExportErrors stats @?= 0
+
+          -- 2. Live HTTPS + mTLS OTLP/gRPC (HTTP/2) export
+          grpcReceived <- newTVarIO False
+          let startMtlsGrpcServer = do
+                let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Stream}
+                ai <- resolveAddrOne hints "127.0.0.1" "0"
+                sock <- Sock.openSocket ai
+                Sock.setSocketOption sock Sock.ReuseAddr 1
+                Sock.bind sock (addrAddress ai)
+                Sock.listen sock 64
+                port <- fromIntegral <$> Sock.socketPort sock :: IO Int
+                let acceptLoop = do
+                      (cSock, _) <- Sock.accept sock
+                      _ <- async $
+                        bracket (pure cSock) (\s -> Sock.close s `catch` (\(_ :: SomeException) -> pure ())) $ \_ ->
+                          ( do
+                              ctx <- TLS.contextNew cSock srvTlsParams
+                              TLS.handshake ctx
+                              bs <-
+                                mkBufferedByteStream
+                                  (TLS.recvData ctx)
+                                  (\chunk -> TLS.sendData ctx (BL.fromStrict chunk))
+                                  (TLS.contextClose ctx `catch` (\(_ :: SomeException) -> pure ()))
+                                  "grpc-mtls-client"
+                              -- Read 24-byte HTTP/2 client preface
+                              Right preface <- bsReadExact bs 24
+                              when (preface == "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") $ do
+                                atomically (writeTVar grpcReceived True)
+                                -- Send minimal SETTINGS + HEADERS(END_STREAM|END_HEADERS) on stream 1
+                                let srvSettings = BS.pack [0, 0, 0, 0x04, 0x00, 0, 0, 0, 0]
+                                    respHdrs = BS.pack [0, 0, 1, 0x01, 0x05, 0, 0, 0, 1, 0x88] -- :status 200
+                                bsWriteAll bs (srvSettings <> respHdrs)
+                              TLS.bye ctx `catch` (\(_ :: SomeException) -> pure ())
+                          )
+                            `catch` (\(_ :: SomeException) -> pure ())
+                      acceptLoop
+                worker <- async acceptLoop
+                pure (port, sock, worker)
+
+          bracket startMtlsGrpcServer (\(_, s, a) -> cancel a >> Sock.close s) $ \(grpcPort, _, _) -> do
+            let grpcUrl = "https://127.0.0.1:" <> T.pack (show grpcPort)
+            eOk <- postOtlpGrpcWithTls (Just clientMtlsCfg) grpcUrl otlpTracesGrpcPath Map.empty "proto-payload"
+            eOk @?= Right 0
+            gotGrpc <- readTVarIO grpcReceived
+            gotGrpc @?= True
+            -- Without client cert must fail mTLS
+            eFail <- postOtlpGrpcWithTls (Just clientNoCertCfg) grpcUrl otlpTracesGrpcPath Map.empty "proto-payload"
+            case eFail of
+              Left _ -> pure ()
+              Right _ -> assertFailure "Expected OTLP/gRPC mTLS failure without client cert"
+
+          -- 3. auditConfigWarnings flags plaintext http:// REST backend and accepts https://
+          let mkCfg url =
+                AirdashConfig
+                  []
+                  []
+                  []
+                  []
+                  [BackendRest (BackendId "auth-api") (RestBackendConfig url Map.empty 2000 Nothing)]
+                  []
+                  defaultDedupConfig
+                  defaultStatePinConfig
+                  defaultSecurityConfig
+                  defaultTelemetryConfig
+          assertBool "Plaintext http:// REST backend must emit audit warning" (any ("plaintext http://" `T.isInfixOf`) (auditConfigWarnings (mkCfg "http://auth.internal:8080")))
+          auditConfigWarnings (mkCfg "https://auth.internal:8443") @?= []
     ]
   where
     sendUdpOnceMaybe _ port wire =

@@ -90,6 +90,7 @@ instance FromJSON BackendConfig where
                   <$> o .: "base_url"
                   <*> o .:? "headers" .!= Map.empty
                   <*> o .:? "timeout_ms" .!= 2000
+                  <*> o .:? "tls"
               )
       other -> fail ("Unknown backend type: " <> T.unpack other)
 
@@ -564,7 +565,16 @@ auditConfigWarnings cfg =
         , let len = BS.length (unSharedSecret (upstreamSecret u))
         , len < 16
         ]
-   in clientWarns <> upstreamWarns
+      restWarns =
+        [ "REST auth backend '"
+            <> unBackendId bid
+            <> "' uses plaintext http:// ("
+            <> rbcBaseUrl rcfg
+            <> "); use https:// with TLS/mTLS in production"
+        | BackendRest bid rcfg <- cfgBackends cfg
+        , "http://" `T.isPrefixOf` T.toLower (T.strip (rbcBaseUrl rcfg))
+        ]
+   in clientWarns <> upstreamWarns <> restWarns
 
 -- | Load and register all YAML-configured auth/directory backends into a 'BackendRegistry'.
 loadConfiguredBackends :: BackendRegistry -> [BackendConfig] -> IO (Either Text ())
