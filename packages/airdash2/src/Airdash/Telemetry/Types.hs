@@ -128,6 +128,8 @@ data Sampler
 data TelemetryConfig = TelemetryConfig
   { telServiceName :: !Text
   , telOtlpEndpoint :: !(Maybe Text)
+  , telOtlpGrpcEndpoint :: !(Maybe Text)
+  -- ^ Optional OTLP/gRPC (protobuf over HTTP/2) collector endpoint (e.g. @"http://127.0.0.1:4317"@).
   , telOtlpHeaders :: !(Map Text Text)
   , telSampleRatio :: !Double
   , telQueueCapacity :: !Int
@@ -148,6 +150,7 @@ defaultTelemetryConfig =
   TelemetryConfig
     { telServiceName = "airdash2"
     , telOtlpEndpoint = Nothing
+    , telOtlpGrpcEndpoint = Nothing
     , telOtlpHeaders = Map.empty
     , telSampleRatio = 1.0
     , telQueueCapacity = 4096
@@ -167,6 +170,7 @@ instance FromJSON TelemetryConfig where
     TelemetryConfig
       <$> o .:? "service_name" .!= "airdash2"
       <*> o .:? "otlp_endpoint"
+      <*> o .:? "otlp_grpc_endpoint"
       <*> o .:? "otlp_headers" .!= Map.empty
       <*> pure ratio
       <*> o .:? "queue_capacity" .!= 4096

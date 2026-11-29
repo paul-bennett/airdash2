@@ -50,6 +50,7 @@ import Airdash.Retransmit
 import Airdash.Server
 import Airdash.StatusServer
 import Airdash.Telemetry
+import Airdash.Telemetry.OTLPGrpc
 import Airdash.Telemetry.Prometheus
 import Airdash.Telemetry.Types
 import Airdash.Transport
@@ -2880,6 +2881,176 @@ liveIntegrationTests dict =
 
           rawNotFound <- httpGet promPort "/unknown"
           assertBool "GET /unknown returns HTTP 404" ("HTTP/1.1 404 Not Found" `BS.isPrefixOf` rawNotFound)
+    , testCase "Issue #107: OTLP/gRPC binary protobuf encoders, 5-byte gRPC framing, YAML config, and live HTTP/2 gRPC collector export" $ do
+        -- 1. Pure proto3 wire encoding & 5-byte gRPC message framing round-trip
+        let sampleSpan =
+              Span
+                { spanTraceId = TraceId "0123456789abcdef0123456789abcdef"
+                , spanSpanId = SpanId "0123456789abcdef"
+                , spanParentSpanId = Nothing
+                , spanName = "radius.grpc_test"
+                , spanKind = SpanKindServer
+                , spanStartNanos = 1_700_000_000_000_000_000
+                , spanEndNanos = 1_700_000_000_005_000_000
+                , spanAttributes = [("radius.client", "grpc-nas")]
+                , spanStatus = SpanStatusOk
+                }
+            sampleMetrics =
+              [ MetricPoint "airdash.packets.received" MetricCounter 1.0 1_700_000_000_000_000_000 [("client", "grpc-nas")]
+              , MetricPoint "airdash.request.duration_ms" MetricHistogram 3.5 1_700_000_000_000_000_000 [("client", "grpc-nas")]
+              , MetricPoint "airdash.config.generation" MetricGauge 1.0 1_700_000_000_000_000_000 []
+              ]
+            sampleLog =
+              LogRecord
+                { lrTimestampNanos = 1_700_000_000_000_000_000
+                , lrLevel = LogInfo
+                , lrBody = "grpc-access-log-body"
+                , lrAttributes = [("radius.client", "grpc-nas")]
+                , lrTraceId = Just (TraceId "0123456789abcdef0123456789abcdef")
+                , lrSpanId = Just (SpanId "0123456789abcdef")
+                }
+            traceProto = encodeOtlpTracesProto "airdash2-grpc" [sampleSpan]
+            metricProto = encodeOtlpMetricsProto "airdash2-grpc" sampleMetrics
+            logProto = encodeOtlpLogsProto "airdash2-grpc" [sampleLog]
+
+        -- Field 1 (wire type 2 = 0x0a) outer ResourceSpans / ResourceMetrics / ResourceLogs tag check
+        BS.index traceProto 0 @?= 0x0a
+        BS.index metricProto 0 @?= 0x0a
+        BS.index logProto 0 @?= 0x0a
+        assertBool "trace proto contains service name & span name" ("airdash2-grpc" `BS.isInfixOf` traceProto && "radius.grpc_test" `BS.isInfixOf` traceProto)
+        assertBool "metric proto contains counter, histogram, and gauge names" ("airdash.packets.received" `BS.isInfixOf` metricProto && "airdash.request.duration_ms" `BS.isInfixOf` metricProto && "airdash.config.generation" `BS.isInfixOf` metricProto)
+        assertBool "log proto contains log body & severity text" ("grpc-access-log-body" `BS.isInfixOf` logProto && "INFO" `BS.isInfixOf` logProto)
+
+        -- 5-byte gRPC message framing round-trip
+        unframeGrpcMessage (frameGrpcMessage traceProto) @?= Right traceProto
+        unframeGrpcMessage (frameGrpcMessage metricProto) @?= Right metricProto
+        unframeGrpcMessage (frameGrpcMessage logProto) @?= Right logProto
+
+        -- Endpoint parsing & YAML telemetry.otlp_grpc_endpoint
+        parseGrpcEndpoint "http://127.0.0.1:4317" @?= Right (False, "127.0.0.1", 4317)
+        parseGrpcEndpoint "https://otel.example:4317" @?= Right (True, "otel.example", 4317)
+        let grpcYaml = "telemetry:\n  otlp_grpc_endpoint: http://127.0.0.1:4317\n"
+        case parseConfigYaml grpcYaml of
+          Left err -> assertFailure ("Expected otlp_grpc_endpoint YAML to parse: " <> T.unpack err)
+          Right c -> telOtlpGrpcEndpoint (cfgTelemetry c) @?= Just "http://127.0.0.1:4317"
+
+        -- 2. Live mock RFC 9113 HTTP/2 (h2c) OTLP/gRPC collector receiving traces, metrics, and logs
+        receivedGrpc <- newTVarIO ([] :: [(ByteString, ByteString)])
+        let startMockH2GrpcCollector = do
+              let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Stream}
+              ai <- resolveAddrOne hints "127.0.0.1" "0"
+              sock <- Sock.openSocket ai
+              Sock.setSocketOption sock Sock.ReuseAddr 1
+              Sock.bind sock (addrAddress ai)
+              Sock.listen sock 64
+              p <- (fromIntegral <$> Sock.socketPort sock) :: IO Int
+              let acceptLoop = do
+                    (cSock, _) <- Sock.accept sock
+                    _ <- async $ handleH2 cSock `catch` (\(_ :: SomeException) -> pure ()) >> (Sock.close cSock `catch` (\(_ :: SomeException) -> pure ()))
+                    acceptLoop
+                  handleH2 cSock = do
+                    bs <- socketToByteStream cSock "mock-grpc"
+                    ePref <- bsReadExact bs 24
+                    case ePref of
+                      Right pref | pref == "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" -> do
+                        -- Send empty server SETTINGS frame
+                        bsWriteAll bs (BS.pack [0, 0, 0, 4, 0, 0, 0, 0, 0])
+                        readLoop bs BS.empty BS.empty
+                      _ -> pure ()
+                  readLoop bs hdrAcc dataAcc = do
+                    eH <- bsReadExact bs 9
+                    case eH of
+                      Left _ -> pure ()
+                      Right h -> do
+                        let fLen =
+                              fromIntegral (BS.index h 0) * 65536
+                                + fromIntegral (BS.index h 1) * 256
+                                + fromIntegral (BS.index h 2)
+                            fType = BS.index h 3
+                            fFlags = BS.index h 4
+                        eP <- bsReadExact bs fLen
+                        case eP of
+                          Left _ -> pure ()
+                          Right payload ->
+                            case fType of
+                              -- SETTINGS -> send SETTINGS ACK
+                              4 -> do
+                                when (fFlags == 0) $
+                                  bsWriteAll bs (BS.pack [0, 0, 0, 4, 1, 0, 0, 0, 0])
+                                readLoop bs hdrAcc dataAcc
+                              -- HEADERS on stream 1
+                              1 ->
+                                readLoop bs (hdrAcc <> payload) dataAcc
+                              -- DATA on stream 1
+                              0 -> do
+                                let fullData = dataAcc <> payload
+                                if fFlags `mod` 2 == 1
+                                  then do
+                                    atomically (modifyTVar' receivedGrpc ((hdrAcc, fullData) :))
+                                    -- Reply with HEADERS (END_HEADERS | END_STREAM = 0x05) carrying :status 200 (0x88)
+                                    bsWriteAll bs (BS.pack [0, 0, 1, 1, 5, 0, 0, 0, 1, 0x88])
+                                    -- Wait for client FIN so unread SETTINGS ACK does not trigger TCP RST
+                                    let drainUntilEof = do
+                                          e <- bsReadExact bs 1
+                                          case e of
+                                            Left _ -> pure ()
+                                            Right _ -> drainUntilEof
+                                    drainUntilEof
+                                  else readLoop bs hdrAcc fullData
+                              _ -> readLoop bs hdrAcc dataAcc
+              w <- async acceptLoop
+              pure (p, sock, w)
+
+        bracket startMockH2GrpcCollector (\(_, s, a) -> cancel a >> Sock.close s) $ \(grpcPort, _, _) -> do
+          let sec = SharedSecret "0123456789abcdef0123456789abcdef"
+              cfg =
+                AirdashConfig
+                  { cfgDictionaries = []
+                  , cfgListeners = [ListenerConfig "auth-udp" "127.0.0.1" 0 TransportUDP RoleAuth Nothing]
+                  , cfgClients = [ClientDef (ClientId "grpc-nas") "gRPC NAS" "127.0.0.1" sec]
+                  , cfgUpstreams = []
+                  , cfgBackends = []
+                  , cfgRoutes = []
+                  , cfgDedup = defaultDedupConfig
+                  , cfgStatePin = defaultStatePinConfig
+                  , cfgSecurity = defaultSecurityConfig
+                  , cfgTelemetry =
+                      defaultTelemetryConfig
+                        { telServiceName = "airdash2-grpc-test"
+                        , telOtlpGrpcEndpoint = Just ("http://127.0.0.1:" <> T.pack (show grpcPort))
+                        , telSampleRatio = 1.0
+                        , telFlushIntervalMs = 50
+                        }
+                  }
+              acceptAll _ = pure (DecisionAccept [])
+          srv <- either (assertFailure . T.unpack) pure =<< runServerWithPolicy cfg acceptAll
+          bracket (pure srv) stopServer $ \s -> do
+            let authPort = serverBoundPorts s Map.! "auth-udp"
+            req <- either (assertFailure . T.unpack) pure $ buildClientRequest dict sec AccessRequest 1 (Authenticator (BS.replicate 16 0xa1)) True [("User-Name", "grpc-user")]
+            resp <- sendUdpOnce authPort (encodePacket req)
+            pktCode resp @?= AccessAccept
+            flushTelemetry (serverTelemetry s)
+            waitUntil 1000 $ do
+              recs <- readTVarIO receivedGrpc
+              pure (length recs >= 3)
+            recs <- readTVarIO receivedGrpc
+            let hasSignal pathBytes expectedPayloadBytes =
+                  any
+                    ( \(hdrs, framedData) ->
+                        pathBytes `BS.isInfixOf` hdrs
+                          && case unframeGrpcMessage framedData of
+                            Right proto -> expectedPayloadBytes `BS.isInfixOf` proto
+                            Left _ -> False
+                    )
+                    recs
+            assertBool "OTLP/gRPC TraceService/Export received valid protobuf span" $
+              hasSignal (TE.encodeUtf8 otlpTracesGrpcPath) "radius.handle_packet"
+            assertBool "OTLP/gRPC MetricsService/Export received valid protobuf metrics" $
+              hasSignal (TE.encodeUtf8 otlpMetricsGrpcPath) "airdash.packets.received"
+            assertBool "OTLP/gRPC LogsService/Export received valid protobuf access log" $
+              hasSignal (TE.encodeUtf8 otlpLogsGrpcPath) "AccessRequest -> AccessAccept"
+            stats <- getTelemetryStats (serverTelemetry s)
+            tsExportErrors stats @?= 0
     ]
   where
     sendUdpOnceMaybe _ port wire =

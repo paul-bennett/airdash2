@@ -37,6 +37,7 @@ import Control.Concurrent.STM
 import Control.Exception (SomeException, catch, onException, try)
 import Control.Monad (unless, when)
 import Data.Aeson qualified as Aeson
+import Data.ByteString (ByteString)
 import Data.ByteString.Lazy.Char8 qualified as BL8
 import Data.Map.Strict (Map)
 import Data.Text (Text)
@@ -47,6 +48,7 @@ import Network.Socket (Socket)
 import Network.Socket qualified as Sock
 import System.IO (hFlush, stderr)
 import Airdash.Telemetry.OTLP
+import Airdash.Telemetry.OTLPGrpc
 import Airdash.Telemetry.Prometheus
 import Airdash.Telemetry.Types
 import Airdash.Types (LogLevel)
@@ -130,7 +132,11 @@ startTelemetry cfg = do
               then SampleAlwaysOn
               else SampleTraceIdRatio (telSampleRatio cfg)
       hasProm = maybe False (const True) (telPrometheusListen cfg)
-      hasBatchSink = telEnableInMemory cfg || telEnableConsole cfg || maybe False (const True) (telOtlpEndpoint cfg)
+      hasBatchSink =
+        telEnableInMemory cfg
+          || telEnableConsole cfg
+          || maybe False (const True) (telOtlpEndpoint cfg)
+          || maybe False (const True) (telOtlpGrpcEndpoint cfg)
       hasAnySink = hasBatchSink || hasProm
   spanQ <- newTBQueueIO cap
   metricQ <- newTBQueueIO cap
@@ -262,9 +268,28 @@ flushQueues cfg spanQ metricQ logQ mMem mMgr errVar = do
         sendOtlp mgr (base <> "/v1/logs") hdrs (encodeOtlpLogs svc logs) errVar
     _ -> pure ()
 
+  case telOtlpGrpcEndpoint cfg of
+    Just grpcEndpoint -> do
+      let svc = telServiceName cfg
+          hdrs = telOtlpHeaders cfg
+      unless (null spans) $
+        sendOtlpGrpc grpcEndpoint otlpTracesGrpcPath hdrs (encodeOtlpTracesProto svc spans) errVar
+      unless (null metrics) $
+        sendOtlpGrpc grpcEndpoint otlpMetricsGrpcPath hdrs (encodeOtlpMetricsProto svc metrics) errVar
+      unless (null logs) $
+        sendOtlpGrpc grpcEndpoint otlpLogsGrpcPath hdrs (encodeOtlpLogsProto svc logs) errVar
+    Nothing -> pure ()
+
 sendOtlp :: Manager -> Text -> Map Text Text -> Aeson.Value -> TVar Word64 -> IO ()
 sendOtlp mgr url hdrs body errVar = do
   res <- postOtlpJson mgr url hdrs body
+  case res of
+    Right _ -> pure ()
+    Left _ -> atomically $ modifyTVar' errVar (+ 1)
+
+sendOtlpGrpc :: Text -> Text -> Map Text Text -> ByteString -> TVar Word64 -> IO ()
+sendOtlpGrpc endpoint grpcPath hdrs payload errVar = do
+  res <- postOtlpGrpc endpoint grpcPath hdrs payload
   case res of
     Right _ -> pure ()
     Left _ -> atomically $ modifyTVar' errVar (+ 1)

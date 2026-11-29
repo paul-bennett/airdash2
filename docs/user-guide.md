@@ -320,7 +320,8 @@ security:
 
 telemetry:
   service_name: airdash2
-  otlp_endpoint: http://127.0.0.1:4318   # Exports /v1/traces, /v1/metrics, /v1/logs
+  otlp_endpoint: http://127.0.0.1:4318        # OTLP/HTTP JSON (/v1/traces, /v1/metrics, /v1/logs)
+  otlp_grpc_endpoint: http://127.0.0.1:4317   # Optional OTLP/gRPC protobuf over HTTP/2 (h2c / TLS ALPN h2)
   otlp_headers:
     Authorization: "Bearer my-token"
   sampling_ratio: 0.25                   # 0.0..1.0 (errors are always sampled)

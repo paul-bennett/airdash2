@@ -342,7 +342,7 @@ newRadSecClientPoolDynamic host port maxSlots tlsParamsVar =
   newRadSecClientPoolDynamicWithDropHook host port maxSlots tlsParamsVar (\_ -> pure ())
 
 -- | Like 'newRadSecClientPoolDynamic', additionally invoking @onDrop reason@ whenever
--- an upstream reply arrives for an unknown 'PacketId' or fails wire decoding.
+-- an upstream reply arrives for an unknown @PacketId@ or fails wire decoding.
 newRadSecClientPoolDynamicWithDropHook ::
   String ->
   Int ->
