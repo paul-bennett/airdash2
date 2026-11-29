@@ -306,6 +306,8 @@ realizeDecision ::
 realizeDecision dict upMap mr ctx spanCtx req decision = do
   secCfg <- readTVarIO (mrSecurity mr)
   let secret = cdSecret (rcClient ctx)
+      cidTxt = unClientId (cdId (rcClient ctx))
+      reqCodeTxt = T.pack (show (pktCode req))
       reqAuth = pktAuthenticator req
       needMa =
         hasMessageAuthenticator dict req
@@ -315,7 +317,8 @@ realizeDecision dict upMap mr ctx spanCtx req decision = do
     case decision of
       DecisionDrop reason -> do
         emitLog (mrTelemetry mr) (Just spanCtx) LogDebug ("Dropped packet: " <> reason) []
-        recordCounter (mrTelemetry mr) "airdash.decisions.drop" 1 []
+        recordCounter (mrTelemetry mr) "airdash.decisions.drop" 1 [("client", cidTxt), ("code", reqCodeTxt)]
+        recordCounter (mrTelemetry mr) "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "policy_drop")]
         pure Nothing
       DecisionAccept avps -> do
         let code =
@@ -346,6 +349,7 @@ realizeDecision dict upMap mr ctx spanCtx req decision = do
           Left err -> do
             emitLog (mrTelemetry mr) (Just spanCtx) LogWarn ("Multiplexing failed: " <> err) []
             recordCounter (mrTelemetry mr) "airdash.mux.errors" 1 []
+            recordCounter (mrTelemetry mr) "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "mux_error")]
             pure Nothing
           Right resp -> pure (Just resp)
   case mPkt of
@@ -356,6 +360,7 @@ realizeDecision dict upMap mr ctx spanCtx req decision = do
             then do
               emitLog (mrTelemetry mr) (Just spanCtx) LogError ("Outbound response exceeded 4096-byte RFC 2865 limit (" <> T.pack (show wireLen) <> " bytes)") []
               recordCounter (mrTelemetry mr) "airdash.packets.oversized_response" 1 []
+              recordCounter (mrTelemetry mr) "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
               pure Nothing
             else pure (Just resp)
 

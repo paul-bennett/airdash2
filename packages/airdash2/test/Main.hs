@@ -2401,6 +2401,121 @@ liveIntegrationTests dict =
           im <- maybe (assertFailure "Expected in-memory telemetry") pure (getInMemoryTelemetry (serverTelemetry s))
           metrics <- readTVarIO (imMetrics im)
           assertBool "realm_rejected metric emitted" (any (\m -> mpName m == "airdash.packets.realm_rejected") metrics)
+    , testCase "Issue #26: RFC 4669/4671/4673 inbound OTel metrics (client attribution, unified drops, acct no_records, CoA NAK causes)" $ do
+        let sec = SharedSecret "0123456789abcdef0123456789abcdef"
+            cfg =
+              AirdashConfig
+                { cfgDictionaries = []
+                , cfgListeners =
+                    [ ListenerConfig "auth-udp" "127.0.0.1" 0 TransportUDP RoleAuth Nothing
+                    , ListenerConfig "acct-udp" "127.0.0.1" 0 TransportUDP RoleAcct Nothing
+                    , ListenerConfig "coa-udp" "127.0.0.1" 0 TransportUDP RoleCoA Nothing
+                    ]
+                , cfgClients = [ClientDef (ClientId "metrics-nas") "Metrics NAS" "127.0.0.1" sec]
+                , cfgUpstreams = []
+                , cfgBackends = []
+                , cfgRoutes = []
+                , cfgDedup = defaultDedupConfig
+                , cfgStatePin = defaultStatePinConfig
+                , cfgSecurity = defaultSecurityConfig {secCoaReplayWindowSec = 60}
+                , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True, telSampleRatio = 1.0, telBatchSize = 512}
+                }
+            pol pkt =
+              case pktCode pkt of
+                AccessRequest -> pure (DecisionAccept [RawAvp 18 "ok"])
+                AccountingRequest -> pure (DecisionDrop "acct-drop-test")
+                CoARequest ->
+                  let nakAvps =
+                        either (const []) pktAvps $
+                          setAttrByName dict "Error-Cause" (ValWord32 503) (Packet CoANak (pktId pkt) (pktAuthenticator pkt) [])
+                   in pure (DecisionReject nakAvps)
+                _ -> pure (DecisionDrop "other")
+        srv <- either (assertFailure . T.unpack) pure =<< runServerWithPolicy cfg pol
+        bracket (pure srv) stopServer $ \s -> do
+          let authPort = serverBoundPorts s Map.! "auth-udp"
+              acctPort = serverBoundPorts s Map.! "acct-udp"
+              coaPort = serverBoundPorts s Map.! "coa-udp"
+              sendSameSock port wires =
+                bracket (Sock.socket Sock.AF_INET Sock.Datagram Sock.defaultProtocol) Sock.close $ \sock -> do
+                  Sock.connect sock (Sock.SockAddrInet (fromIntegral port) (Sock.tupleToHostAddress (127, 0, 0, 1)))
+                  mapM
+                    ( \w -> do
+                        SB.sendAll sock w
+                        timeout 250_000 (SB.recv sock 4096)
+                    )
+                    wires
+
+          -- 1. Access-Request + exact duplicate retransmit from same source port -> received, sent, dedup.cache_hit
+          accReq <-
+            either (assertFailure . T.unpack) pure $
+              buildClientRequest dict sec AccessRequest 1 (Authenticator (BS.replicate 16 0x31)) True [("User-Name", "alice")]
+          replies <- sendSameSock authPort [encodePacket accReq, encodePacket accReq]
+          length (filter isJust replies) @?= 2
+
+          -- 2. Status-Server on auth listener -> packets.sent with AccessAccept
+          let ssReq = buildStatusServerProbe dict sec 2 (Authenticator (BS.replicate 16 0x32))
+          ssResp <- sendUdpOnce authPort (encodePacket ssReq)
+          pktCode ssResp @?= AccessAccept
+
+          -- 3. Malformed datagram -> packets.dropped(reason=malformed)
+          _ <- sendUdpOnceMaybe authPort authPort "short"
+
+          -- 4. Disallowed packet code on auth listener (AccountingRequest on RoleAuth) -> packets.dropped(reason=invalid_code)
+          acctOnAuth <-
+            either (assertFailure . T.unpack) pure $
+              buildClientRequest dict sec AccountingRequest 3 (Authenticator (BS.replicate 16 0)) False [("Acct-Status-Type", "1")]
+          _ <- sendUdpOnceMaybe authPort authPort (encodePacket acctOnAuth)
+
+          -- 5. Accounting-Request on acct listener dropped by policy -> decisions.drop, packets.dropped(policy_drop), acct.no_records
+          acctDrop <-
+            either (assertFailure . T.unpack) pure $
+              buildClientRequest dict sec AccountingRequest 4 (Authenticator (BS.replicate 16 0)) False [("Acct-Status-Type", "1")]
+          mAcctReply <- sendUdpOnceMaybe acctPort acctPort (encodePacket acctDrop)
+          mAcctReply @?= Nothing
+
+          -- 6. CoA-Request with stale Event-Timestamp -> CoA-NAK with Error-Cause 404 (replay NAK)
+          staleCoa <-
+            either (assertFailure . T.unpack) pure $
+              buildClientRequest dict sec CoARequest 5 (Authenticator (BS.replicate 16 0)) False [("Event-Timestamp", "1000")]
+          staleResp <- sendUdpOnce coaPort (encodePacket staleCoa)
+          pktCode staleResp @?= CoANak
+
+          -- 7. Fresh CoA-Request rejected by policy with Error-Cause 503 -> airdash.coa.nak(error_cause=503)
+          nowUtc <- getCurrentTime
+          let nowSecTxt = T.pack (show (floor (utcTimeToPOSIXSeconds nowUtc) :: Integer))
+          freshCoa <-
+            either (assertFailure . T.unpack) pure $
+              buildClientRequest dict sec CoARequest 6 (Authenticator (BS.replicate 16 0)) False [("Event-Timestamp", nowSecTxt)]
+          freshResp <- sendUdpOnce coaPort (encodePacket freshCoa)
+          pktCode freshResp @?= CoANak
+
+          flushTelemetry (serverTelemetry s)
+          im <- maybe (assertFailure "Expected in-memory telemetry") pure (getInMemoryTelemetry (serverTelemetry s))
+          metrics <- readTVarIO (imMetrics im)
+          let hasMetric name reqAttrs =
+                any (\m -> mpName m == name && all (`elem` mpAttributes m) reqAttrs) metrics
+          assertBool "packets.received has client & code" $
+            hasMetric "airdash.packets.received" [("client", "metrics-nas"), ("code", "AccessRequest")]
+          assertBool "packets.sent has client & code for AccessAccept" $
+            hasMetric "airdash.packets.sent" [("client", "metrics-nas"), ("code", "AccessAccept")]
+          assertBool "packets.sent has client & code for CoANak" $
+            hasMetric "airdash.packets.sent" [("client", "metrics-nas"), ("code", "CoANak")]
+          assertBool "dedup.cache_hit has client & code" $
+            hasMetric "airdash.dedup.cache_hit" [("client", "metrics-nas"), ("code", "AccessRequest")]
+          assertBool "decisions.drop has client & code" $
+            hasMetric "airdash.decisions.drop" [("client", "metrics-nas"), ("code", "AccountingRequest")]
+          assertBool "packets.dropped records policy_drop" $
+            hasMetric "airdash.packets.dropped" [("client", "metrics-nas"), ("code", "AccountingRequest"), ("reason", "policy_drop")]
+          assertBool "packets.dropped records malformed" $
+            hasMetric "airdash.packets.dropped" [("client", "metrics-nas"), ("code", "unknown"), ("reason", "malformed")]
+          assertBool "packets.dropped records invalid_code" $
+            hasMetric "airdash.packets.dropped" [("client", "metrics-nas"), ("code", "AccountingRequest"), ("reason", "invalid_code")]
+          assertBool "acct.no_records emitted for dropped AccountingRequest" $
+            hasMetric "airdash.acct.no_records" [("client", "metrics-nas")]
+          assertBool "coa.nak emitted with error_cause=404 for replay NAK" $
+            hasMetric "airdash.coa.nak" [("client", "metrics-nas"), ("code", "CoANak"), ("error_cause", "404")]
+          assertBool "coa.nak emitted with error_cause=503 for policy NAK" $
+            hasMetric "airdash.coa.nak" [("client", "metrics-nas"), ("code", "CoANak"), ("error_cause", "503")]
     ]
   where
     sendUdpOnceMaybe _ port wire =
