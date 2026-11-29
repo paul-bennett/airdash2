@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build, Test & Haddock (GHC ${{ matrix.ghc }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ghc: ["9.10.3", "9.12.2"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: haskell-actions/setup@v2
+        id: setup-haskell
+        with:
+          ghc-version: ${{ matrix.ghc }}
+          cabal-version: "3.14"
+
+      - name: Cache cabal store
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ steps.setup-haskell.outputs.cabal-store }}
+            dist-newstyle
+          key: ${{ runner.os }}-ghc-${{ matrix.ghc }}-${{ hashFiles('cabal.project', 'packages/*/*.cabal') }}
+          restore-keys: |
+            ${{ runner.os }}-ghc-${{ matrix.ghc }}-
+
+      - name: Update cabal package index
+        run: cabal update
+
+      - name: Check cabal package manifests
+        run: |
+          for pkg in proto-dict radius-prime airdash2; do
+            (cd "packages/$pkg" && cabal check)
+          done
+
+      - name: Build all targets (treat warnings as errors)
+        run: cabal build all --ghc-options="-Werror"
+
+      - name: Run all unit, property, and fuzz test suites
+        run: cabal test all --test-show-details=direct
+
+      - name: Build Haddock documentation
+        run: cabal haddock all

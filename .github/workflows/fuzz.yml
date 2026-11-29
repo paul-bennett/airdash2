@@ -1,0 +1,67 @@
+name: Fuzz & Differential Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Weekly deep fuzzing run (Sundays at 04:00 UTC)
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: "Hedgehog iterations per fuzz property"
+        required: false
+        default: "5000"
+        type: string
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz-and-diff:
+    name: Deep Fuzzing & Cleanroom Differential Oracle Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: haskell-actions/setup@v2
+        id: setup-haskell
+        with:
+          ghc-version: "9.10.3"
+          cabal-version: "3.14"
+
+      - name: Cache cabal store
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ steps.setup-haskell.outputs.cabal-store }}
+            dist-newstyle
+          key: ${{ runner.os }}-fuzz-ghc-9.10.3-${{ hashFiles('cabal.project', 'packages/*/*.cabal') }}
+          restore-keys: |
+            ${{ runner.os }}-fuzz-ghc-9.10.3-
+
+      - name: Update cabal package index
+        run: cabal update
+
+      - name: Build fuzz & differential test suites (warnings as errors)
+        run: cabal build proto-dict-fuzz radius-prime-fuzz --ghc-options="-Werror"
+
+      - name: Run high-iteration Hedgehog fuzzing & independent oracle checks
+        env:
+          INPUT_ITERS: ${{ github.event.inputs.iterations }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [[ -n "$INPUT_ITERS" ]]; then
+            ITERS="$INPUT_ITERS"
+          elif [[ "$EVENT_NAME" == "schedule" ]]; then
+            ITERS="10000"
+          else
+            ITERS="2000"
+          fi
+          echo "Running fuzz suites with --hedgehog-tests=${ITERS}"
+          cabal test proto-dict-fuzz radius-prime-fuzz \
+            --test-show-details=direct \
+            --test-options="--hedgehog-tests=${ITERS} --hedgehog-shrinks=200"
