@@ -3151,6 +3151,99 @@ liveIntegrationTests dict =
                     )
                     mets
             assertBool "Expected airdash.upstream.errors with reason=blast_radius" hasBlastRadiusErr
+    , testCase "Issue #124: REST auth backend blocks dot-segment traversal, redirects, secret header leaks, slow-body stalls, and invalid UTF-8 PAP" $ do
+        redirectTargetHit <- newTVarIO False
+        seenPaths <- newTVarIO ([] :: [ByteString])
+        let startHardeningMockHttp = do
+              let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Stream}
+              ai <- resolveAddrOne hints "127.0.0.1" "0"
+              sock <- Sock.openSocket ai
+              Sock.setSocketOption sock Sock.ReuseAddr 1
+              Sock.bind sock (addrAddress ai)
+              Sock.listen sock 64
+              port <- fromIntegral <$> Sock.socketPort sock :: IO Int
+              let acceptLoop = do
+                    (cSock, _) <- Sock.accept sock
+                    _ <- async $
+                      bracket (pure cSock) (\s -> Sock.close s `catch` (\(_ :: SomeException) -> pure ())) $ \_ ->
+                        ( do
+                            raw <- SB.recv cSock 4096
+                            let reqLine = BS.takeWhile (/= 13) raw
+                                path =
+                                  case BS8.words reqLine of
+                                    (_ : p : _) -> p
+                                    _ -> "/"
+                            atomically (modifyTVar' seenPaths (path :))
+                            case path of
+                              "/users/redir" ->
+                                SB.sendAll
+                                  cSock
+                                  ( "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:"
+                                      <> BS8.pack (show port)
+                                      <> "/secret-internal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                  )
+                              "/secret-internal" -> do
+                                atomically (writeTVar redirectTargetHit True)
+                                SB.sendAll cSock "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                              "/users/slow" -> do
+                                SB.sendAll cSock "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"a\":1"
+                                -- Trickle 1 byte every 80ms for > 1s; must be cut off by total 250ms timeout!
+                                let trickle 0 = pure ()
+                                    trickle n = do
+                                      threadDelay 80_000
+                                      SB.sendAll cSock " "
+                                      trickle (n - 1)
+                                trickle (15 :: Int)
+                              _ ->
+                                SB.sendAll cSock "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                          `catch` (\(_ :: SomeException) -> pure ())
+                    acceptLoop
+              worker <- async acceptLoop
+              pure (port, sock, worker)
+        bracket startHardeningMockHttp (\(_, s, a) -> cancel a >> Sock.close s) $ \(httpPort, _, _) -> do
+          let secretTok = "super-secret-api-key-124"
+              cfg =
+                RestBackendConfig
+                  { rbcBaseUrl = "http://127.0.0.1:" <> T.pack (show httpPort)
+                  , rbcHeaders = Map.singleton "X-API-Key" secretTok
+                  , rbcTimeoutMs = 250
+                  }
+          -- 1. Show must redact secret headers
+          assertBool "Show RestBackendConfig must not leak X-API-Key value" (not (secretTok `T.isInfixOf` T.pack (show cfg)))
+          drv <- newRestAuthBackend cfg
+          -- 2. Dot-segment and empty username traversal blocked before any HTTP call
+          Left _ <- abdLookupUser drv ".."
+          Left _ <- abdLookupUser drv "."
+          Left _ <- abdLookupUser drv ""
+          paths0 <- readTVarIO seenPaths
+          paths0 @?= []
+          -- 3. 302 redirects are NOT followed (SSRF protection)
+          resRedir <- abdLookupUser drv "redir"
+          case resRedir of
+            Left err -> assertBool ("Expected HTTP 302 error, got: " <> T.unpack err) ("302" `T.isInfixOf` err)
+            other -> assertFailure ("Expected redirect rejection, got: " <> show other)
+          hitRedir <- readTVarIO redirectTargetHit
+          hitRedir @?= False
+          -- 4. Slow-trickling response body is cut off by total rbcTimeoutMs timeout
+          resSlow <- abdLookupUser drv "slow"
+          case resSlow of
+            Left err -> do
+              assertBool ("Expected timeout error, got: " <> T.unpack err) ("timed out" `T.isInfixOf` err)
+              assertBool "Error must not leak custom X-API-Key header" (not (secretTok `T.isInfixOf` err))
+            other -> assertFailure ("Expected timeout error on slow body, got: " <> show other)
+          -- 5. Connection error must NOT leak custom X-API-Key header
+          drvDead <- newRestAuthBackend (cfg {rbcBaseUrl = "http://127.0.0.1:1"})
+          resDead <- abdLookupUser drvDead "alice"
+          case resDead of
+            Left err ->
+              assertBool ("Error leaked secret header: " <> T.unpack err) (not (secretTok `T.isInfixOf` err))
+            other -> assertFailure ("Expected connection error, got: " <> show other)
+          -- 6. Invalid non-UTF-8 PAP password rejected cleanly without mangling
+          resBadUtf8 <- abdVerifyExternal drv (CheckPapPassword "alice" (BS.pack [0xFF, 0xFE, 0x80]))
+          case resBadUtf8 of
+            Right (AuthRejected _) -> pure ()
+            other -> assertFailure ("Expected AuthRejected on non-UTF-8 PAP password, got: " <> show other)
     ]
   where
     sendUdpOnceMaybe _ port wire =

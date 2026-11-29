@@ -27,7 +27,7 @@ module Airdash.Auth.Backend
   ) where
 
 import Control.Concurrent.STM
-import Control.Exception (SomeException, try)
+import Control.Exception (SomeException, displayException, fromException, try)
 import Data.Aeson (FromJSON (..), decode, encode, object, withObject, (.!=), (.:), (.:?), (.=))
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
@@ -43,6 +43,7 @@ import GHC.Generics (Generic)
 import Network.HTTP.Client
 import Network.HTTP.Types.Header (hContentType)
 import Network.HTTP.Types.Status (statusCode)
+import System.Timeout (timeout)
 import Text.Printf (printf)
 import Airdash.Types
 
@@ -135,7 +136,17 @@ data RestBackendConfig = RestBackendConfig
   , rbcHeaders :: !(Map Text Text)
   , rbcTimeoutMs :: !Int
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Generic)
+
+instance Show RestBackendConfig where
+  show cfg =
+    "RestBackendConfig {rbcBaseUrl = "
+      <> show (rbcBaseUrl cfg)
+      <> ", rbcHeaders = <"
+      <> show (Map.size (rbcHeaders cfg))
+      <> " redacted>, rbcTimeoutMs = "
+      <> show (rbcTimeoutMs cfg)
+      <> "}"
 
 instance FromJSON RestBackendConfig where
   parseJSON = withObject "RestBackendConfig" $ \o ->
@@ -157,6 +168,42 @@ instance FromJSON RestVerifyResponse where
 maxRestResponseBytes :: Int
 maxRestResponseBytes = 65536
 
+-- | Format an exception from 'Network.HTTP.Client' without printing the 'Request'
+-- record or its headers (preventing custom API key / token header leakage into logs).
+sanitizeRestException :: SomeException -> Text
+sanitizeRestException ex =
+  case fromException ex of
+    Just (HttpExceptionRequest _ content) ->
+      case content of
+        StatusCodeException resp _ ->
+          "HTTP status " <> T.pack (show (statusCode (responseStatus resp)))
+        TooManyRedirects _ -> "too many redirects"
+        OverlongHeaders -> "response headers too long"
+        ResponseTimeout -> "response timed out"
+        ConnectionTimeout -> "connection timed out"
+        ConnectionFailure _ -> "connection failed"
+        InvalidStatusLine _ -> "invalid HTTP status line"
+        InvalidHeader _ -> "invalid HTTP header"
+        InvalidRequestHeader _ -> "invalid HTTP request header"
+        InternalException _ -> "internal TLS/transport error"
+        ProxyConnectException {} -> "proxy connect failed"
+        NoResponseDataReceived -> "no response data received"
+        TlsNotSupported -> "TLS not supported by HTTP manager"
+        WrongRequestBodyStreamSize _ _ -> "request body stream size mismatch"
+        ResponseBodyTooShort _ _ -> "response body too short"
+        InvalidChunkHeaders -> "invalid chunked encoding"
+        IncompleteHeaders -> "incomplete response headers"
+        InvalidDestinationHost _ -> "invalid destination host"
+        HttpZlibException _ -> "HTTP decompression error"
+        InvalidProxyEnvironmentVariable _ _ -> "invalid proxy environment variable"
+        ConnectionClosed -> "connection closed unexpectedly"
+        InvalidProxySettings _ -> "invalid proxy settings"
+        _ -> "HTTP client error"
+    Just (InvalidUrlException _ reason) ->
+      "invalid URL: " <> T.pack reason
+    Nothing ->
+      T.pack (displayException ex)
+
 -- | Create an HTTP/REST JSON 't:AuthBackendDriver':
 --
 --   * @LookupUser@: @GET <base_url>/users/<percent-encoded-username>@ (404 -> @Nothing@)
@@ -169,90 +216,110 @@ newRestAuthBackend cfg = do
       extraHdrs = [(CI.mk (TE.encodeUtf8 k), TE.encodeUtf8 v) | (k, v) <- Map.toList (rbcHeaders cfg)]
       timeoutUs = max 100 (rbcTimeoutMs cfg) * 1000
 
-      execBounded req =
-        try $
-          withResponse req mgr $ \resp -> do
-            eBody <- readBodyBounded maxRestResponseBytes (responseBody resp)
-            pure (statusCode (responseStatus resp), eBody)
+      execBounded req = do
+        eTimed <-
+          try $
+            timeout timeoutUs $
+              withResponse req mgr $ \resp -> do
+                eBody <- readBodyBounded maxRestResponseBytes (responseBody resp)
+                pure (statusCode (responseStatus resp), eBody)
+        case eTimed of
+          Left (ex :: SomeException) -> pure (Left (sanitizeRestException ex))
+          Right Nothing -> pure (Left "request timed out")
+          Right (Just res) -> pure (Right res)
 
-      doLookup uname = do
-        let encodedUser = percentEncodePathSegment uname
-            url = T.unpack (baseUrl <> "/users/" <> encodedUser)
-        eRes <- try (parseRequest url) >>= \case
-          Left (ex :: SomeException) -> pure (Left ex)
-          Right req0 ->
-            execBounded
-              req0
-                { method = "GET"
-                , requestHeaders = extraHdrs
-                , responseTimeout = responseTimeoutMicro timeoutUs
-                }
-        case eRes of
-          Left (ex :: SomeException) -> pure (Left ("REST lookup error: " <> T.pack (show ex)))
-          Right (404, _) -> pure (Right Nothing)
-          Right (code, Left sizeErr) ->
-            pure (Left ("REST lookup HTTP " <> T.pack (show code) <> ": " <> sizeErr))
-          Right (code, Right body)
-            | code >= 200 && code < 300 ->
-                case decode body of
-                  Just urec -> pure (Right (Just urec))
-                  Nothing -> pure (Left "Invalid JSON UserRecord from REST backend")
-            | otherwise ->
-                pure (Left ("REST lookup HTTP " <> T.pack (show code)))
+      doLookup uname
+        | T.null uname || uname == "." || uname == ".." =
+            pure (Left "Invalid username for REST lookup")
+        | otherwise = do
+            let encodedUser = percentEncodePathSegment uname
+                url = T.unpack (baseUrl <> "/users/" <> encodedUser)
+            eRes <- try (parseRequest url) >>= \case
+              Left (ex :: SomeException) -> pure (Left (sanitizeRestException ex))
+              Right req0 ->
+                execBounded
+                  req0
+                    { method = "GET"
+                    , requestHeaders = extraHdrs
+                    , redirectCount = 0
+                    , responseTimeout = responseTimeoutMicro timeoutUs
+                    }
+            case eRes of
+              Left err -> pure (Left ("REST lookup error: " <> err))
+              Right (404, _) -> pure (Right Nothing)
+              Right (code, Left sizeErr) ->
+                pure (Left ("REST lookup HTTP " <> T.pack (show code) <> ": " <> sizeErr))
+              Right (code, Right body)
+                | code >= 200 && code < 300 ->
+                    case decode body of
+                      Just urec -> pure (Right (Just urec))
+                      Nothing -> pure (Left "Invalid JSON UserRecord from REST backend")
+                | otherwise ->
+                    pure (Left ("REST lookup HTTP " <> T.pack (show code)))
 
       doVerify chk = do
         let url = T.unpack (baseUrl <> "/verify")
-            payload =
+            ePayload =
               case chk of
                 CheckPapPassword u pw ->
-                  object ["method" .= ("pap" :: Text), "username" .= u, "password" .= TE.decodeUtf8Lenient pw]
+                  case TE.decodeUtf8' pw of
+                    Left _ -> Left (AuthRejected (Just "Invalid credential encoding"))
+                    Right pwTxt ->
+                      Right (object ["method" .= ("pap" :: Text), "username" .= u, "password" .= pwTxt])
                 CheckChapChallenge u cid respBytes chalBytes ->
-                  object
-                    [ "method" .= ("chap" :: Text)
-                    , "username" .= u
-                    , "chap_id" .= cid
-                    , "response" .= encodeHex respBytes
-                    , "challenge" .= encodeHex chalBytes
-                    ]
+                  Right
+                    ( object
+                        [ "method" .= ("chap" :: Text)
+                        , "username" .= u
+                        , "chap_id" .= cid
+                        , "response" .= encodeHex respBytes
+                        , "challenge" .= encodeHex chalBytes
+                        ]
+                    )
                 CheckCustom u kvs ->
-                  object ["method" .= ("custom" :: Text), "username" .= u, "params" .= Map.fromList kvs]
-        eRes <- try (parseRequest url) >>= \case
-          Left (ex :: SomeException) -> pure (Left ex)
-          Right req0 ->
-            execBounded
-              req0
-                { method = "POST"
-                , requestHeaders = (hContentType, "application/json") : extraHdrs
-                , requestBody = RequestBodyLBS (encode payload)
-                , responseTimeout = responseTimeoutMicro timeoutUs
-                }
-        case eRes of
-          Left (ex :: SomeException) -> pure (Left ("REST verify error: " <> T.pack (show ex)))
-          Right (code, Left sizeErr) ->
-            pure (Left ("REST verify HTTP " <> T.pack (show code) <> ": " <> sizeErr))
-          Right (code, Right body)
-            | code >= 200 && code < 300 ->
-                case decode body of
-                  Just (RestVerifyResponse True attrs _) -> pure (Right (AuthAccepted attrs))
-                  Just (RestVerifyResponse False _ reason) -> pure (Right (AuthRejected reason))
-                  Nothing -> pure (Left "Invalid JSON verify response from REST backend")
-            | otherwise -> pure (Left ("REST verify HTTP " <> T.pack (show code)))
+                  Right (object ["method" .= ("custom" :: Text), "username" .= u, "params" .= Map.fromList kvs])
+        case ePayload of
+          Left outcome -> pure (Right outcome)
+          Right payload -> do
+            eRes <- try (parseRequest url) >>= \case
+              Left (ex :: SomeException) -> pure (Left (sanitizeRestException ex))
+              Right req0 ->
+                execBounded
+                  req0
+                    { method = "POST"
+                    , requestHeaders = (hContentType, "application/json") : extraHdrs
+                    , requestBody = RequestBodyLBS (encode payload)
+                    , redirectCount = 0
+                    , responseTimeout = responseTimeoutMicro timeoutUs
+                    }
+            case eRes of
+              Left err -> pure (Left ("REST verify error: " <> err))
+              Right (code, Left sizeErr) ->
+                pure (Left ("REST verify HTTP " <> T.pack (show code) <> ": " <> sizeErr))
+              Right (code, Right body)
+                | code >= 200 && code < 300 ->
+                    case decode body of
+                      Just (RestVerifyResponse True attrs _) -> pure (Right (AuthAccepted attrs))
+                      Just (RestVerifyResponse False _ reason) -> pure (Right (AuthRejected reason))
+                      Nothing -> pure (Left "Invalid JSON verify response from REST backend")
+                | otherwise -> pure (Left ("REST verify HTTP " <> T.pack (show code)))
 
       doQueryAttrs key params = do
         let url = T.unpack (baseUrl <> "/attrs")
             payload = object ["key" .= key, "params" .= Map.fromList params]
         eRes <- try (parseRequest url) >>= \case
-          Left (ex :: SomeException) -> pure (Left ex)
+          Left (ex :: SomeException) -> pure (Left (sanitizeRestException ex))
           Right req0 ->
             execBounded
               req0
                 { method = "POST"
                 , requestHeaders = (hContentType, "application/json") : extraHdrs
                 , requestBody = RequestBodyLBS (encode payload)
+                , redirectCount = 0
                 , responseTimeout = responseTimeoutMicro timeoutUs
                 }
         case eRes of
-          Left (ex :: SomeException) -> pure (Left ("REST attrs error: " <> T.pack (show ex)))
+          Left err -> pure (Left ("REST attrs error: " <> err))
           Right (code, Left sizeErr) ->
             pure (Left ("REST attrs HTTP " <> T.pack (show code) <> ": " <> sizeErr))
           Right (code, Right body)
@@ -284,9 +351,11 @@ readBodyBounded limit reader = go 0 []
                 else go nextTotal (chunk : chunks)
 
 -- | Percent-encode a single URL path segment (RFC 3986), ensuring untrusted
--- @User-Name@ values cannot inject @/@, @?@, @#@, or path-traversal segments.
+-- @User-Name@ values cannot inject @/@, @?@, @#@, or dot-segment path traversals.
 percentEncodePathSegment :: Text -> Text
-percentEncodePathSegment = T.concatMap encodeChar
+percentEncodePathSegment "." = "%2E"
+percentEncodePathSegment ".." = "%2E%2E"
+percentEncodePathSegment txt = T.concatMap encodeChar txt
   where
     isSafe :: Word8 -> Bool
     isSafe b =
