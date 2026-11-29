@@ -13,6 +13,7 @@ module Airdash.Transport
   ( UpstreamPool (..)
   , UpstreamPoolManager
   , newUpstreamPoolManager
+  , newUpstreamPoolManagerWithDropHook
   , closeUpstreamPoolManager
   , syncUpstreamPools
   , buildUpstreamTlsMap
@@ -29,9 +30,9 @@ import Data.Text (Text)
 import Network.Radius'.Types (Packet, PacketId)
 import Network.TLS qualified as TLS
 import Airdash.Retransmit (RetransmitPolicy)
-import Airdash.Transport.RadSec (buildClientTlsParams, newRadSecClientPoolDynamic)
+import Airdash.Transport.RadSec (buildClientTlsParams, newRadSecClientPoolDynamicWithDropHook)
 import Airdash.Transport.Stream
-import Airdash.Transport.TCP (newTcpClientPool)
+import Airdash.Transport.TCP (newTcpClientPoolWithDropHook)
 import Airdash.Transport.UDP
 import Airdash.Types
 
@@ -47,13 +48,23 @@ poolDef (PoolTCP d _) = d
 poolDef (PoolRadSec d _ _) = d
 
 -- | Thread-safe registry mapping each upstream 't:TargetId' to its live 'UpstreamPool'.
-newtype UpstreamPoolManager = UpstreamPoolManager (TVar (Map TargetId UpstreamPool))
+data UpstreamPoolManager = UpstreamPoolManager
+  { upmPools :: !(TVar (Map TargetId UpstreamPool))
+  , upmOnDrop :: !(TargetId -> Text -> IO ())
+  }
 
 -- | Initialize an 't:UpstreamPoolManager' for the given list of upstream definitions.
 newUpstreamPoolManager :: [UpstreamDef] -> IO UpstreamPoolManager
-newUpstreamPoolManager defs = do
-  pairs <- traverse (\d -> (udId d,) <$> openPoolWithTls Map.empty d) defs
-  UpstreamPoolManager <$> newTVarIO (Map.fromList pairs)
+newUpstreamPoolManager = newUpstreamPoolManagerWithDropHook (\_ _ -> pure ())
+
+-- | Initialize an 't:UpstreamPoolManager' invoking @onDrop targetId reason@ whenever
+-- an upstream pool reader drops an unsolicited/late (@"unmatched_id"@) or
+-- undecodable (@"malformed"@) reply.
+newUpstreamPoolManagerWithDropHook :: (TargetId -> Text -> IO ()) -> [UpstreamDef] -> IO UpstreamPoolManager
+newUpstreamPoolManagerWithDropHook onDrop defs = do
+  pairs <- traverse (\d -> (udId d,) <$> openPoolWithTls onDrop Map.empty d) defs
+  var <- newTVarIO (Map.fromList pairs)
+  pure UpstreamPoolManager {upmPools = var, upmOnDrop = onDrop}
 
 -- | Eagerly build and validate 'TLS.ClientParams' for all RadSec upstreams.
 -- Returns @Left err@ on the first invalid/missing certificate, key, or CA store
@@ -70,19 +81,20 @@ buildUpstreamTlsMap = go Map.empty
             Left err -> pure (Left ("RadSec upstream " <> unTargetId (udId ud) <> ": " <> err))
             Right params -> go (Map.insert (udId ud) params acc) rest
 
-openPoolWithTls :: Map TargetId TLS.ClientParams -> UpstreamDef -> IO UpstreamPool
-openPoolWithTls tlsMap ud =
-  case udTransport ud of
-    TransportUDP -> PoolUDP ud <$> newUdpClientPool (udHost ud) (udPort ud) (udMaxPoolSize ud)
-    TransportTCP -> PoolTCP ud <$> newTcpClientPool (udHost ud) (udPort ud) (udMaxPoolSize ud)
-    TransportRadSec -> do
-      eParams <-
-        case Map.lookup (udId ud) tlsMap of
-          Just p -> pure (Right p)
-          Nothing -> buildClientTlsParams (udHost ud) (udPort ud) (udTls ud)
-      tlsVar <- newTVarIO eParams
-      pool <- newRadSecClientPoolDynamic (udHost ud) (udPort ud) (udMaxPoolSize ud) tlsVar
-      pure (PoolRadSec ud tlsVar pool)
+openPoolWithTls :: (TargetId -> Text -> IO ()) -> Map TargetId TLS.ClientParams -> UpstreamDef -> IO UpstreamPool
+openPoolWithTls onDrop tlsMap ud =
+  let dropFor = onDrop (udId ud)
+   in case udTransport ud of
+        TransportUDP -> PoolUDP ud <$> newUdpClientPoolWithDropHook (udHost ud) (udPort ud) (udMaxPoolSize ud) dropFor
+        TransportTCP -> PoolTCP ud <$> newTcpClientPoolWithDropHook (udHost ud) (udPort ud) (udMaxPoolSize ud) dropFor
+        TransportRadSec -> do
+          eParams <-
+            case Map.lookup (udId ud) tlsMap of
+              Just p -> pure (Right p)
+              Nothing -> buildClientTlsParams (udHost ud) (udPort ud) (udTls ud)
+          tlsVar <- newTVarIO eParams
+          pool <- newRadSecClientPoolDynamicWithDropHook (udHost ud) (udPort ud) (udMaxPoolSize ud) tlsVar dropFor
+          pure (PoolRadSec ud tlsVar pool)
 
 closePool :: UpstreamPool -> IO ()
 closePool (PoolUDP _ p) = closeUdpClientPool p
@@ -91,10 +103,10 @@ closePool (PoolRadSec _ _ p) = closeStreamClientPool p
 
 -- | Close all managed upstream pools and clear the manager registry.
 closeUpstreamPoolManager :: UpstreamPoolManager -> IO ()
-closeUpstreamPoolManager (UpstreamPoolManager var) = do
+closeUpstreamPoolManager mgr = do
   pools <- atomically $ do
-    m <- readTVar var
-    writeTVar var Map.empty
+    m <- readTVar (upmPools mgr)
+    writeTVar (upmPools mgr) Map.empty
     pure (Map.elems m)
   mapM_ closePool pools
 
@@ -112,7 +124,9 @@ syncUpstreamPoolsWithTls ::
   [UpstreamDef] ->
   Map TargetId TLS.ClientParams ->
   IO ()
-syncUpstreamPoolsWithTls (UpstreamPoolManager var) newDefs tlsMap = do
+syncUpstreamPoolsWithTls mgr newDefs tlsMap = do
+  let var = upmPools mgr
+      onDrop = upmOnDrop mgr
   oldMap <- readTVarIO var
   let newDefMap = Map.fromList [(udId d, d) | d <- newDefs]
       removed = Map.elems (Map.difference oldMap newDefMap)
@@ -134,8 +148,8 @@ syncUpstreamPoolsWithTls (UpstreamPoolManager var) newDefs tlsMap = do
             Just existing | poolDef existing == d -> pure (udId d, existing)
             Just existing -> do
               closePool existing
-              (udId d,) <$> openPoolWithTls tlsMap d
-            Nothing -> (udId d,) <$> openPoolWithTls tlsMap d
+              (udId d,) <$> openPoolWithTls onDrop tlsMap d
+            Nothing -> (udId d,) <$> openPoolWithTls onDrop tlsMap d
       )
       newDefs
   atomically $ writeTVar var (Map.fromList rebuilt)
@@ -148,8 +162,8 @@ sendToUpstream ::
   Int ->
   (PacketId -> IO Packet) ->
   IO (Either Text Packet)
-sendToUpstream (UpstreamPoolManager var) tid timeoutMs buildPkt = do
-  mPool <- Map.lookup tid <$> readTVarIO var
+sendToUpstream mgr tid timeoutMs buildPkt = do
+  mPool <- Map.lookup tid <$> readTVarIO (upmPools mgr)
   case mPool of
     Nothing -> pure (Left ("Unknown upstream target: " <> unTargetId tid))
     Just (PoolUDP _ p) -> sendViaUdpPool p timeoutMs buildPkt
@@ -167,8 +181,8 @@ sendToUpstreamWithRetransmit ::
   (Int -> Int -> IO ()) ->
   (PacketId -> Int -> IO Packet) ->
   IO (Either Text (Packet, Int))
-sendToUpstreamWithRetransmit (UpstreamPoolManager var) tid policy onAttempt buildPkt = do
-  mPool <- Map.lookup tid <$> readTVarIO var
+sendToUpstreamWithRetransmit mgr tid policy onAttempt buildPkt = do
+  mPool <- Map.lookup tid <$> readTVarIO (upmPools mgr)
   case mPool of
     Nothing -> pure (Left ("Unknown upstream target: " <> unTargetId tid))
     Just (PoolUDP _ p) -> sendViaUdpPoolWithRetransmit p policy onAttempt buildPkt
@@ -177,8 +191,8 @@ sendToUpstreamWithRetransmit (UpstreamPoolManager var) tid policy onAttempt buil
 
 -- | Return the current number of active socket/connection slots for the given upstream target.
 upstreamPoolSlotCount :: UpstreamPoolManager -> TargetId -> IO Int
-upstreamPoolSlotCount (UpstreamPoolManager var) tid = do
-  mPool <- Map.lookup tid <$> readTVarIO var
+upstreamPoolSlotCount mgr tid = do
+  mPool <- Map.lookup tid <$> readTVarIO (upmPools mgr)
   case mPool of
     Nothing -> pure 0
     Just (PoolUDP _ p) -> udpPoolSlotCount p

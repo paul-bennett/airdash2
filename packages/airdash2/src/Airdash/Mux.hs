@@ -30,7 +30,7 @@ module Airdash.Mux
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, async, cancel, waitCatch)
 import Control.Concurrent.STM
-import Control.Exception (SomeException, catch)
+import Control.Exception (SomeException, catch, finally)
 import Control.Monad (when)
 import Crypto.Random (getRandomBytes)
 import Data.ByteString (ByteString)
@@ -483,45 +483,61 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
   case Map.lookup tid upMap of
     Nothing -> pure (OutcomeErr tid ("Upstream not configured: " <> unTargetId tid))
     Just ud ->
-      withSpan
-        (mrTelemetry mr)
-        mParentCtx
-        ("radius.upstream." <> unTargetId tid)
-        SpanKindClient
-        [ ("radius.target", unTargetId tid)
-        , ("radius.transport", T.pack (show (udTransport ud)))
-        ]
-        $ \_spanCtx attrsVar -> do
-          t0 <- getMonotonicTimeNSec
-          secCfg <- readTVarIO (mrSecurity mr)
-          let upSec = upstreamSecret ud
-              clientSec = cdSecret (rcClient ctx)
-              clientReqAuth = pktAuthenticator reqPkt
-              retxPolicy = effectiveRetransmitPolicy ud
-          res <- dispatchWithPolicy secCfg retxPolicy upSec clientSec clientReqAuth reqPkt
-          t1 <- getMonotonicTimeNSec
-          let durMs = if t1 >= t0 then fromIntegral (t1 - t0) / 1_000_000.0 else 0.0
-          case res of
-            Left err -> do
-              recordCounter (mrTelemetry mr) "airdash.upstream.errors" 1 [("target", unTargetId tid)]
-              pure (OutcomeErr tid err)
-            Right (clientResp, retxCount) -> do
-              when (retxCount > 0) $
-                atomically (modifyTVar' attrsVar (("radius.retransmits", T.pack (show retxCount)) :))
-              recordHistogram (mrTelemetry mr) "airdash.upstream.latency_ms" durMs [("target", unTargetId tid)]
-              when (pktCode clientResp == AccessChallenge) $
-                case getAttrByName dict "State" clientResp of
-                  Right (Just (ValOctets stBytes)) ->
-                    insertChallengePinCache (mrChallengePin mr) stBytes tid
-                  _ -> pure ()
-              pure (OutcomeOk tid clientResp durMs)
+      let tidTxt = unTargetId tid
+          reqCodeTxt = T.pack (show (pktCode reqPkt))
+          tel = mrTelemetry mr
+       in withSpan
+            tel
+            mParentCtx
+            ("radius.upstream." <> tidTxt)
+            SpanKindClient
+            [ ("radius.target", tidTxt)
+            , ("radius.transport", T.pack (show (udTransport ud)))
+            ]
+            $ \_spanCtx attrsVar -> do
+              recordUpDownCounter tel "airdash.upstream.pending" 1 [("target", tidTxt)]
+              ( do
+                  t0 <- getMonotonicTimeNSec
+                  secCfg <- readTVarIO (mrSecurity mr)
+                  let upSec = upstreamSecret ud
+                      clientSec = cdSecret (rcClient ctx)
+                      clientReqAuth = pktAuthenticator reqPkt
+                      retxPolicy = effectiveRetransmitPolicy ud
+                  res <- dispatchWithPolicy tel tidTxt reqCodeTxt secCfg retxPolicy upSec clientSec clientReqAuth reqPkt
+                  t1 <- getMonotonicTimeNSec
+                  let durMs = if t1 >= t0 then fromIntegral (t1 - t0) / 1_000_000.0 else 0.0
+                  case res of
+                    Left (errReason, err) -> do
+                      recordCounter tel "airdash.upstream.errors" 1 [("target", tidTxt), ("reason", errReason)]
+                      pure (OutcomeErr tid err)
+                    Right (clientResp, retxCount) -> do
+                      when (retxCount > 0) $
+                        atomically (modifyTVar' attrsVar (("radius.retransmits", T.pack (show retxCount)) :))
+                      recordCounter tel "airdash.upstream.responses" 1 [("target", tidTxt), ("code", T.pack (show (pktCode clientResp)))]
+                      recordHistogram tel "airdash.upstream.latency_ms" durMs [("target", tidTxt)]
+                      when (pktCode clientResp == AccessChallenge) $
+                        case getAttrByName dict "State" clientResp of
+                          Right (Just (ValOctets stBytes)) ->
+                            insertChallengePinCache (mrChallengePin mr) stBytes tid
+                          _ -> pure ()
+                      pure (OutcomeOk tid clientResp durMs)
+                )
+                `finally` recordUpDownCounter tel "airdash.upstream.pending" (-1) [("target", tidTxt)]
   where
     proxyStateCode =
       case lookupByName "Proxy-State" dict of
         Just AttrDef {adOid = StandardAttr w} -> w
         _ -> 33
 
-    dispatchWithPolicy secCfg retxPolicy upSec clientSec clientReqAuth pkt = do
+    classifyTransportError :: Text -> Text
+    classifyTransportError err
+      | "timed out" `T.isInfixOf` err || "reached MRD" `T.isInfixOf` err = "timeout"
+      | "pool exhausted" `T.isInfixOf` err = "pool_exhausted"
+      | "Re-key" `T.isInfixOf` err = "rekey_error"
+      | "malformed" `T.isInfixOf` T.toLower err = "malformed"
+      | otherwise = "transport_error"
+
+    dispatchWithPolicy tel tidTxt reqCodeTxt secCfg retxPolicy upSec clientSec clientReqAuth pkt = do
       upReqAuth <- generateRequestAuthenticator
       sentAuthVar <- newTVarIO upReqAuth
       let proxyTag = mrInstanceTag mr <> unAuthenticator clientReqAuth
@@ -529,33 +545,37 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
             if addProxyState
               then pkt {pktAvps = pktAvps pkt <> [RawAvp proxyStateCode proxyTag]}
               else pkt
-          onAttempt attempt _waitMs =
+          onAttempt attempt _waitMs = do
+            recordCounter tel "airdash.upstream.requests" 1 [("target", tidTxt), ("code", reqCodeTxt)]
             when (attempt > 1) $
-              recordCounter (mrTelemetry mr) "airdash.upstream.retransmits" 1 [("target", unTargetId tid)]
-      eResp <- sendToUpstreamWithRetransmit (mrPoolMgr mr) tid retxPolicy onAttempt $ \pid elapsedSec -> do
-        let pktForAttempt =
-              if elapsedSec > 0
-                then applyAcctDelayTime dict (fromIntegral elapsedSec) (pktWithProxy {pktId = pid})
-                else pktWithProxy {pktId = pid}
-        eRekeyed <- rekeyRequest dict clientSec clientReqAuth upSec upReqAuth pktForAttempt
-        case eRekeyed of
-          Left err -> ioError (userError ("Re-key request failed: " <> show err))
-          Right rekeyed -> do
-            let needOutMa =
-                  not (hasMessageAuthenticator dict rekeyed)
-                    && ( secRequireMessageAuthenticatorAll secCfg
-                          || ( pktCode rekeyed == AccessRequest
-                                && (secRequireMessageAuthenticator secCfg || addProxyState)
-                             )
-                       )
-                finalReq =
-                  if needOutMa
-                    then finalizeRequest dict upSec True rekeyed
-                    else rekeyed
-            atomically (writeTVar sentAuthVar (pktAuthenticator finalReq))
-            pure finalReq
+              recordCounter tel "airdash.upstream.retransmits" 1 [("target", tidTxt)]
+      eResp <-
+        sendToUpstreamWithRetransmit (mrPoolMgr mr) tid retxPolicy onAttempt (\pid elapsedSec -> do
+          let pktForAttempt =
+                if elapsedSec > 0
+                  then applyAcctDelayTime dict (fromIntegral elapsedSec) (pktWithProxy {pktId = pid})
+                  else pktWithProxy {pktId = pid}
+          eRekeyed <- rekeyRequest dict clientSec clientReqAuth upSec upReqAuth pktForAttempt
+          case eRekeyed of
+            Left err -> ioError (userError ("Re-key request failed: " <> show err))
+            Right rekeyed -> do
+              let needOutMa =
+                    not (hasMessageAuthenticator dict rekeyed)
+                      && ( secRequireMessageAuthenticatorAll secCfg
+                            || ( pktCode rekeyed == AccessRequest
+                                  && (secRequireMessageAuthenticator secCfg || addProxyState)
+                               )
+                         )
+                  finalReq =
+                    if needOutMa
+                      then finalizeRequest dict upSec True rekeyed
+                      else rekeyed
+              atomically (writeTVar sentAuthVar (pktAuthenticator finalReq))
+              pure finalReq
+        )
+          `catch` (\(ex :: SomeException) -> pure (Left (T.pack (show ex))))
       case eResp of
-        Left err -> pure (Left err)
+        Left err -> pure (Left (classifyTransportError err, err))
         Right (upResp, retxCount) -> do
           actualUpAuth <- readTVarIO sentAuthVar
           let codeOk = pktCode upResp `elem` expectedResponseCodes (pktCode reqPkt)
@@ -565,20 +585,23 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
                   Right () -> True
                   Left _ -> False
           if not codeOk
-            then pure (Left ("Unexpected upstream response code " <> T.pack (show (pktCode upResp)) <> " for " <> T.pack (show (pktCode reqPkt))))
+            then pure (Left ("unknown_code", "Unexpected upstream response code " <> T.pack (show (pktCode upResp)) <> " for " <> T.pack (show (pktCode reqPkt))))
             else
-              if not (authOk && maOk)
-                then pure (Left "Invalid upstream response authenticator or Message-Authenticator")
-                else do
-                  let strippedResp =
-                        if addProxyState
-                          then upResp {pktAvps = stripOurProxyState proxyStateCode proxyTag (pktAvps upResp)}
-                          else upResp
-                      respWithClientId = strippedResp {pktId = pktId reqPkt}
-                  eCliResp <- rekeyResponse dict upSec actualUpAuth clientSec clientReqAuth respWithClientId
-                  case eCliResp of
-                    Left err -> pure (Left ("Re-key response failed: " <> T.pack (show err)))
-                    Right cliResp -> pure (Right (cliResp, retxCount))
+              if not authOk
+                then pure (Left ("bad_authenticator", "Invalid upstream response authenticator"))
+                else
+                  if not maOk
+                    then pure (Left ("blast_radius", "Invalid or missing upstream Message-Authenticator"))
+                    else do
+                      let strippedResp =
+                            if addProxyState
+                              then upResp {pktAvps = stripOurProxyState proxyStateCode proxyTag (pktAvps upResp)}
+                              else upResp
+                          respWithClientId = strippedResp {pktId = pktId reqPkt}
+                      eCliResp <- rekeyResponse dict upSec actualUpAuth clientSec clientReqAuth respWithClientId
+                      case eCliResp of
+                        Left err -> pure (Left ("rekey_error", "Re-key response failed: " <> T.pack (show err)))
+                        Right cliResp -> pure (Right (cliResp, retxCount))
 
 -- | Strip only our own appended Proxy-State tag, preserving any downstream NAS Proxy-State attributes.
 stripOurProxyState :: Word8 -> ByteString -> [RawAvp] -> [RawAvp]

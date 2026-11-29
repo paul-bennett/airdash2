@@ -14,6 +14,7 @@ module Airdash.Transport.TCP
   , startTcpListenerWithLimits
   , openTcpByteStream
   , newTcpClientPool
+  , newTcpClientPoolWithDropHook
   ) where
 
 import Control.Concurrent (threadDelay)
@@ -125,4 +126,9 @@ openTcpByteStream host port = do
 -- | Create an auto-scaling RFC 6613 TCP upstream pool.
 newTcpClientPool :: String -> Int -> Int -> IO StreamClientPool
 newTcpClientPool host port maxSlots =
-  newStreamClientPool maxSlots (openTcpByteStream host port)
+  newTcpClientPoolWithDropHook host port maxSlots (\_ -> pure ())
+
+-- | Create an auto-scaling RFC 6613 TCP upstream pool with a dropped-reply callback.
+newTcpClientPoolWithDropHook :: String -> Int -> Int -> (Text -> IO ()) -> IO StreamClientPool
+newTcpClientPoolWithDropHook host port maxSlots onDrop =
+  newStreamClientPoolWithDropHook maxSlots onDrop (openTcpByteStream host port)

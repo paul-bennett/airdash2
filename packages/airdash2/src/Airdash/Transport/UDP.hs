@@ -18,6 +18,7 @@ module Airdash.Transport.UDP
     -- * Auto-Scaling Multi-Socket UDP Upstream Pool (>256 concurrent IDs)
   , UdpClientPool
   , newUdpClientPool
+  , newUdpClientPoolWithDropHook
   , closeUdpClientPool
   , sendViaUdpPool
   , sendViaUdpPoolWithRetransmit
@@ -138,13 +139,27 @@ data UdpClientPool = UdpClientPool
   , ucpPort :: !Int
   , ucpMaxSlots :: !Int
   , ucpSlots :: !(TVar [UdpSlot])
+  , ucpOnDrop :: !(Text -> IO ())
   }
 
 -- | Create a new 't:UdpClientPool' targeting @(host, port)@ capped at @maxSlots@ sockets.
 newUdpClientPool :: String -> Int -> Int -> IO UdpClientPool
-newUdpClientPool host port maxSlots = do
+newUdpClientPool host port maxSlots =
+  newUdpClientPoolWithDropHook host port maxSlots (\_ -> pure ())
+
+-- | Create a new 't:UdpClientPool' invoking @onDrop reason@ whenever an unsolicited/late
+-- reply arrives for an unknown 'PacketId' (@"unmatched_id"@) or fails decoding (@"malformed"@).
+newUdpClientPoolWithDropHook :: String -> Int -> Int -> (Text -> IO ()) -> IO UdpClientPool
+newUdpClientPoolWithDropHook host port maxSlots onDrop = do
   slotsVar <- newTVarIO []
-  pure UdpClientPool {ucpHost = host, ucpPort = port, ucpMaxSlots = max 1 maxSlots, ucpSlots = slotsVar}
+  pure
+    UdpClientPool
+      { ucpHost = host
+      , ucpPort = port
+      , ucpMaxSlots = max 1 maxSlots
+      , ucpSlots = slotsVar
+      , ucpOnDrop = onDrop
+      }
 
 -- | Close all sockets in a 't:UdpClientPool', cancel reader threads, and fail pending waiters.
 closeUdpClientPool :: UdpClientPool -> IO ()
@@ -317,7 +332,7 @@ acquireSlotAndId pool = do
       if aliveCount >= ucpMaxSlots pool
         then pure (Left ("UDP pool exhausted (max=" <> T.pack (show (ucpMaxSlots pool)) <> ")"))
         else do
-          eSlot <- openUdpSlot (ucpHost pool) (ucpPort pool)
+          eSlot <- openUdpSlot (ucpHost pool) (ucpPort pool) (ucpOnDrop pool)
           case eSlot of
             Left err -> pure (Left err)
             Right slot -> do
@@ -328,8 +343,8 @@ acquireSlotAndId pool = do
                 Just lease -> pure (Right lease)
                 Nothing -> pure (Left "Failed to allocate ID on new UDP slot")
 
-openUdpSlot :: String -> Int -> IO (Either Text UdpSlot)
-openUdpSlot host port = do
+openUdpSlot :: String -> Int -> (Text -> IO ()) -> IO (Either Text UdpSlot)
+openUdpSlot host port onDrop = do
   let hints = Sock.defaultHints {addrSocketType = Datagram}
   eAddrs <- try (Sock.getAddrInfo (Just hints) (Just host) (Just (show port)))
   case eAddrs of
@@ -343,14 +358,14 @@ openUdpSlot host port = do
         freeVar <- newTVarIO fullIdMask
         pendVar <- newTVarIO IntMap.empty
         aliveVar <- newTVarIO True
-        reader <- async (udpReaderLoop sock pendVar aliveVar)
+        reader <- async (udpReaderLoop sock pendVar aliveVar onDrop)
         pure UdpSlot {usFreeIds = freeVar, usPending = pendVar, usAlive = aliveVar, usSock = sock, usReader = reader}
       case eSlot of
         Left (ex :: SomeException) -> pure (Left ("UDP open failed: " <> T.pack (show ex)))
         Right s -> pure (Right s)
 
-udpReaderLoop :: Socket -> TVar (IntMap (TMVar (Either Text Packet))) -> TVar Bool -> IO ()
-udpReaderLoop sock pendVar aliveVar =
+udpReaderLoop :: Socket -> TVar (IntMap (TMVar (Either Text Packet))) -> TVar Bool -> (Text -> IO ()) -> IO ()
+udpReaderLoop sock pendVar aliveVar onDrop =
   go `catch` (\(_ :: SomeException) -> atomically (writeTVar aliveVar False))
   where
     go = do
@@ -361,8 +376,11 @@ udpReaderLoop sock pendVar aliveVar =
           case decodePacket raw of
             Right pkt -> do
               mMv <- atomically $ IntMap.lookup (fromIntegral (pktId pkt)) <$> readTVar pendVar
-              maybe (pure ()) (\mv -> atomically (voidTryPut mv (Right pkt))) mMv
-            Left _ -> pure ()
+              case mMv of
+                Just mv -> atomically (voidTryPut mv (Right pkt))
+                Nothing -> onDrop "unmatched_id" `catch` (\(_ :: SomeException) -> pure ())
+            Left _ ->
+              onDrop "malformed" `catch` (\(_ :: SomeException) -> pure ())
           go
 
 filterMAlive :: [UdpSlot] -> STM [UdpSlot]

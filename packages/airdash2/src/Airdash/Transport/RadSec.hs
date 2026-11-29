@@ -21,6 +21,7 @@ module Airdash.Transport.RadSec
   , startRadSecListenerDynamic
   , newRadSecClientPool
   , newRadSecClientPoolDynamic
+  , newRadSecClientPoolDynamicWithDropHook
   ) where
 
 import Control.Concurrent (threadDelay)
@@ -331,7 +332,19 @@ newRadSecClientPoolDynamic ::
   TVar (Either Text TLS.ClientParams) ->
   IO StreamClientPool
 newRadSecClientPoolDynamic host port maxSlots tlsParamsVar =
-  newStreamClientPool maxSlots $ do
+  newRadSecClientPoolDynamicWithDropHook host port maxSlots tlsParamsVar (\_ -> pure ())
+
+-- | Like 'newRadSecClientPoolDynamic', additionally invoking @onDrop reason@ whenever
+-- an upstream reply arrives for an unknown 'PacketId' or fails wire decoding.
+newRadSecClientPoolDynamicWithDropHook ::
+  String ->
+  Int ->
+  Int ->
+  TVar (Either Text TLS.ClientParams) ->
+  (Text -> IO ()) ->
+  IO StreamClientPool
+newRadSecClientPoolDynamicWithDropHook host port maxSlots tlsParamsVar onDrop =
+  newStreamClientPoolWithDropHook maxSlots onDrop $ do
     eParams <- readTVarIO tlsParamsVar
     case eParams of
       Left err -> pure (Left err)

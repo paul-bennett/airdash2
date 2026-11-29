@@ -216,7 +216,10 @@ startServerWithDict dict cfg mCustomPolicy runner = do
       dedup <- newDedupCache (dcShards (cfgDedup cfg)) (dcTtlSeconds (cfgDedup cfg)) (dcMaxEntriesPerShard (cfgDedup cfg))
       pinCache <- newChallengePinCacheBounded (spShards (cfgStatePin cfg)) (spTtlSeconds (cfgStatePin cfg)) (spMaxEntriesPerShard (cfgStatePin cfg))
       tel <- startTelemetry (cfgTelemetry cfg)
-      poolMgr <- newUpstreamPoolManager (cfgUpstreams cfg)
+      poolMgr <-
+        newUpstreamPoolManagerWithDropHook
+          (\tid reason -> recordCounter tel "airdash.upstream.packets_dropped" 1 [("target", unTargetId tid), ("reason", reason)])
+          (cfgUpstreams cfg)
       health <- startHealthTracker dict poolMgr tel (cfgUpstreams cfg)
       muxRt <- newMuxRuntime poolMgr health pinCache tel
       setMuxSecurity muxRt (cfgSecurity cfg)

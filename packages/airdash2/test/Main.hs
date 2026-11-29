@@ -2516,6 +2516,121 @@ liveIntegrationTests dict =
             hasMetric "airdash.coa.nak" [("client", "metrics-nas"), ("code", "CoANak"), ("error_cause", "404")]
           assertBool "coa.nak emitted with error_cause=503 for policy NAK" $
             hasMetric "airdash.coa.nak" [("client", "metrics-nas"), ("code", "CoANak"), ("error_cause", "503")]
+    , testCase "Issue #27: RFC 4668/4670/4672 outbound upstream OTel metrics (requests, responses, pending balance, error reasons, dropped replies)" $ do
+        let cliSec = SharedSecret "0123456789abcdef0123456789abcdef"
+            upOkSec = SharedSecret "up-ok-secret-0123456789abcdef"
+            upWrongSec = SharedSecret "wrong-upstream-secret-0123456"
+        okHits <- newTVarIO (0 :: Int)
+        badHits <- newTVarIO (0 :: Int)
+        -- Custom late+malformed mock UDP upstream: delays 250ms (past 100ms timeout) so reply arrives unmatched, plus sends malformed garbage
+        let startLateAndMalformedUpstream = do
+              let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Datagram}
+              ai <- resolveAddrOne hints "127.0.0.1" "0"
+              sock <- Sock.openSocket ai
+              Sock.bind sock (addrAddress ai)
+              p <- fromIntegral <$> Sock.socketPort sock
+              w <- async $ let loop = do
+                                 (raw, peer) <- SB.recvFrom sock 4096
+                                 _ <- async $ do
+                                   threadDelay 220_000
+                                   case decodePacket raw of
+                                     Right req -> do
+                                       -- Late reply (PacketId already released after timeout) -> unmatched_id
+                                       SB.sendAllTo sock (encodePacket (mockReplyFor dict upOkSec False "late" req)) peer `catch` (\(_ :: SomeException) -> pure ())
+                                       -- Malformed datagram -> malformed
+                                       SB.sendAllTo sock "bad" peer `catch` (\(_ :: SomeException) -> pure ())
+                                     Left _ -> pure ()
+                                 loop
+                            in loop
+              pure (p, sock, w)
+        bracket (startMockUdpUpstream dict upOkSec okHits False 0 "ok") (\(_, s, a) -> cancel a >> Sock.close s) $ \(okPort, _, _) ->
+          bracket (startMockUdpUpstream dict upWrongSec badHits False 0 "badauth") (\(_, s, a) -> cancel a >> Sock.close s) $ \(badPort, _, _) ->
+            bracket startLateAndMalformedUpstream (\(_, s, a) -> cancel a >> Sock.close s) $ \(latePort, _, _) -> do
+              let mkUp tid port timeoutMs =
+                    UpstreamDef
+                      { udId = TargetId tid
+                      , udHost = "127.0.0.1"
+                      , udPort = port
+                      , udTransport = TransportUDP
+                      , udSecret = Just upOkSec
+                      , udTimeoutMs = timeoutMs
+                      , udRetries = 0
+                      , udRetransmit = Nothing
+                      , udMinPoolSize = 1
+                      , udMaxPoolSize = 2
+                      , udTls = Nothing
+                      , udStatusServerProbe = defaultHealthCheckConfig
+                      }
+                  cfg =
+                    AirdashConfig
+                      { cfgDictionaries = []
+                      , cfgListeners = [ListenerConfig "auth-udp" "127.0.0.1" 0 TransportUDP RoleAuth Nothing]
+                      , cfgClients = [ClientDef (ClientId "up-metrics-nas") "Upstream Metrics NAS" "127.0.0.1" cliSec]
+                      , cfgUpstreams = [mkUp "up-ok" okPort 1000, mkUp "up-badauth" badPort 1000, mkUp "up-late" latePort 100]
+                      , cfgBackends = []
+                      , cfgRoutes = []
+                      , cfgDedup = defaultDedupConfig
+                      , cfgStatePin = defaultStatePinConfig
+                      , cfgSecurity = defaultSecurityConfig
+                      , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True, telSampleRatio = 1.0, telBatchSize = 512}
+                      }
+                  routeByUser pkt = do
+                    let target =
+                          case getAttrByName dict "User-Name" pkt of
+                            Right (Just (ValText "badauth")) -> TargetId "up-badauth"
+                            Right (Just (ValText "late")) -> TargetId "up-late"
+                            _ -> TargetId "up-ok"
+                    pure $
+                      DecisionMux
+                        MuxPlan
+                          { mpTargets = [target]
+                          , mpResponsePolicy = PrimaryOnly target
+                          , mpPostDecision = CancelRemaining
+                          , mpRequestPacket = pkt
+                          , mpStripDecoration = False
+                          , mpUseStatePinning = False
+                          , mpAddProxyState = False
+                          }
+              srv <- either (assertFailure . T.unpack) pure =<< runServerWithPolicy cfg routeByUser
+              bracket (pure srv) stopServer $ \s -> do
+                let port = serverBoundPorts s Map.! "auth-udp"
+                -- 1. Healthy upstream request -> requests, responses, pending balances to 0
+                reqOk <- either (assertFailure . T.unpack) pure $ buildClientRequest dict cliSec AccessRequest 10 (Authenticator (BS.replicate 16 0x41)) True [("User-Name", "good")]
+                respOk <- sendUdpOnce port (encodePacket reqOk)
+                pktCode respOk @?= AccessAccept
+
+                -- 2. Bad-authenticator upstream -> errors(reason=bad_authenticator)
+                reqBad <- either (assertFailure . T.unpack) pure $ buildClientRequest dict cliSec AccessRequest 11 (Authenticator (BS.replicate 16 0x42)) True [("User-Name", "badauth")]
+                _ <- sendUdpOnceMaybe port port (encodePacket reqBad)
+
+                -- 3. Late upstream -> errors(reason=timeout), then late unmatched reply & malformed drop
+                reqLate <- either (assertFailure . T.unpack) pure $ buildClientRequest dict cliSec AccessRequest 12 (Authenticator (BS.replicate 16 0x43)) True [("User-Name", "late")]
+                _ <- sendUdpOnceMaybe port port (encodePacket reqLate)
+                -- Wait for late reply & malformed packet to be received by UdpClientPool reader
+                threadDelay 250_000
+
+                flushTelemetry (serverTelemetry s)
+                im <- maybe (assertFailure "Expected in-memory telemetry") pure (getInMemoryTelemetry (serverTelemetry s))
+                metrics <- readTVarIO (imMetrics im)
+                let hasMetric name reqAttrs =
+                      any (\m -> mpName m == name && all (`elem` mpAttributes m) reqAttrs) metrics
+                    pendingSum tidTxt =
+                      sum [mpValue m | m <- metrics, mpName m == "airdash.upstream.pending", ("target", tidTxt) `elem` mpAttributes m]
+                assertBool "upstream.requests emitted for up-ok" $
+                  hasMetric "airdash.upstream.requests" [("target", "up-ok"), ("code", "AccessRequest")]
+                assertBool "upstream.responses emitted for up-ok" $
+                  hasMetric "airdash.upstream.responses" [("target", "up-ok"), ("code", "AccessAccept")]
+                pendingSum "up-ok" @?= 0.0
+                pendingSum "up-badauth" @?= 0.0
+                pendingSum "up-late" @?= 0.0
+                assertBool "upstream.errors classifies bad_authenticator" $
+                  hasMetric "airdash.upstream.errors" [("target", "up-badauth"), ("reason", "bad_authenticator")]
+                assertBool "upstream.errors classifies timeout" $
+                  hasMetric "airdash.upstream.errors" [("target", "up-late"), ("reason", "timeout")]
+                assertBool "upstream.packets_dropped records unmatched_id" $
+                  hasMetric "airdash.upstream.packets_dropped" [("target", "up-late"), ("reason", "unmatched_id")]
+                assertBool "upstream.packets_dropped records malformed" $
+                  hasMetric "airdash.upstream.packets_dropped" [("target", "up-late"), ("reason", "malformed")]
     ]
   where
     sendUdpOnceMaybe _ port wire =

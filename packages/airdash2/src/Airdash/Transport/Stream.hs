@@ -37,6 +37,7 @@ module Airdash.Transport.Stream
   , freeIdInMask
   , StreamClientPool
   , newStreamClientPool
+  , newStreamClientPoolWithDropHook
   , closeStreamClientPool
   , retireStreamPoolSlots
   , sendViaStreamPool
@@ -347,13 +348,26 @@ data StreamClientPool = StreamClientPool
   { scpOpenStream :: IO (Either Text ByteStream)
   , scpMaxSlots :: !Int
   , scpSlots :: !(TVar [StreamSlot])
+  , scpOnDrop :: !(Text -> IO ())
   }
 
 -- | Create a new 't:StreamClientPool' capped at @maxSlots@ concurrent connections using the given dial action.
 newStreamClientPool :: Int -> IO (Either Text ByteStream) -> IO StreamClientPool
-newStreamClientPool maxSlots openAct = do
+newStreamClientPool maxSlots openAct =
+  newStreamClientPoolWithDropHook maxSlots (\_ -> pure ()) openAct
+
+-- | Create a new 't:StreamClientPool' invoking @onDrop reason@ whenever an unsolicited/late
+-- reply arrives for an unknown 'PacketId' (@"unmatched_id"@) or fails wire decoding (@"malformed"@).
+newStreamClientPoolWithDropHook :: Int -> (Text -> IO ()) -> IO (Either Text ByteStream) -> IO StreamClientPool
+newStreamClientPoolWithDropHook maxSlots onDrop openAct = do
   slotsVar <- newTVarIO []
-  pure StreamClientPool {scpOpenStream = openAct, scpMaxSlots = max 1 maxSlots, scpSlots = slotsVar}
+  pure
+    StreamClientPool
+      { scpOpenStream = openAct
+      , scpMaxSlots = max 1 maxSlots
+      , scpSlots = slotsVar
+      , scpOnDrop = onDrop
+      }
 
 -- | Immediately close all active slots in a 't:StreamClientPool' and fail any pending requests.
 closeStreamClientPool :: StreamClientPool -> IO ()
@@ -495,7 +509,7 @@ acquireSlotAndId pool = do
           case eStream of
             Left err -> pure (Left err)
             Right bs -> do
-              slot <- buildStreamSlot bs
+              slot <- buildStreamSlot bs (scpOnDrop pool)
               mLease <- atomically $ do
                 modifyTVar' (scpSlots pool) (<> [slot])
                 tryAllocOne slot
@@ -503,8 +517,8 @@ acquireSlotAndId pool = do
                 Just lease -> pure (Right lease)
                 Nothing -> pure (Left "Failed to allocate ID on new stream slot")
 
-buildStreamSlot :: ByteStream -> IO StreamSlot
-buildStreamSlot bs = do
+buildStreamSlot :: ByteStream -> (Text -> IO ()) -> IO StreamSlot
+buildStreamSlot bs onDrop = do
   freeVar <- newTVarIO fullIdMask
   pendVar <- newTVarIO IntMap.empty
   aliveVar <- newTVarIO True
@@ -545,8 +559,11 @@ buildStreamSlot bs = do
               case decodePacket raw of
                 Right pkt -> do
                   mMv <- atomically $ IntMap.lookup (fromIntegral (pktId pkt)) <$> readTVar pend
-                  maybe (pure ()) (\mv -> atomically (voidTryPut mv (Right pkt))) mMv
-                Left _ -> pure ()
+                  case mMv of
+                    Just mv -> atomically (voidTryPut mv (Right pkt))
+                    Nothing -> onDrop "unmatched_id" `catch` (\(_ :: SomeException) -> pure ())
+                Left _ ->
+                  onDrop "malformed" `catch` (\(_ :: SomeException) -> pure ())
               go
 
 filterMAlive :: [StreamSlot] -> STM [StreamSlot]
