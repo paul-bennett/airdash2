@@ -421,7 +421,7 @@ liveIntegrationTests dict =
                           , cfgStatePin = defaultStatePinConfig
                           , cfgSecurity = defaultSecurityConfig
                           , cfgTelemetry =
-                              TelemetryConfig
+                              defaultTelemetryConfig
                                 { telServiceName = "airdash2-test"
                                 , telOtlpEndpoint = Just ("http://127.0.0.1:" <> T.pack (show otlpPort))
                                 , telOtlpHeaders = Map.singleton "X-Test-Header" "ok"
