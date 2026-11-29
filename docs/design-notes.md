@@ -214,6 +214,7 @@ Key invariants enforced in `executeMux`:
 
 ### Native OpenTelemetry Instrumentation (`Airdash.Telemetry.*`)
 - **Zero-FFI OTLP/HTTP JSON**: Encodes official OTLP v1 JSON payloads (`ExportTraceServiceRequest`, `ExportMetricsServiceRequest` with counters, up-down counters, gauges, and explicit-bucket millisecond histograms, and `ExportLogsServiceRequest` carrying `traceId`/`spanId` correlation) and POSTs to `/v1/traces`, `/v1/metrics`, and `/v1/logs` via `http-client`.
+- **RFC 4668–4673 Operational Metrics Parity**: Exposes full inbound server, outbound upstream client, capacity, connection, cache, and lifecycle telemetry with strictly bounded label cardinality — see the complete [Metrics Reference](user-guide.md#6-metrics-reference-opentelemetry--rfc-46684673-parity) in the User Guide.
 - **Backpressure Isolation**: All signals enqueue via non-blocking STM checks on bounded `TBQueue`s. If the collector stalls or goes offline, excess telemetry items are dropped and counted (`tsDroppedSpans`, `tsDroppedMetrics`, `tsDroppedLogs`) rather than blocking RADIUS packet threads.
 - **Sampling & Backends**: Supports `SampleAlwaysOn`, `SampleAlwaysOff`, and `SampleTraceIdRatio` with always-sample-on-error inside `withSpan`, plus `Noop` (fast-path bypass), `Console` (JSON lines to stderr), `InMemory` (`TVar` capture for tests), and `OTLP` backends simultaneously.
 

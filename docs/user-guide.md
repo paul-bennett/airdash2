@@ -448,7 +448,75 @@ Available flags:
 
 ---
 
-## 6. Operational Troubleshooting
+## 6. Metrics Reference (OpenTelemetry & RFC 4668–4673 Parity)
+
+Airdash2 exposes full operational telemetry equivalent to the RADIUS Server and Client MIBs (**RFC 4668–4673**) directly through OpenTelemetry metrics (`Airdash.Telemetry`), using **strictly bounded-cardinality label keys** (`client`, `target`, `code`, `role`, `transport`, `reason`, `error_cause`, `backend`, `op`, `cache`, `route`). Unbounded fields such as source IP addresses, `User-Name`, or `Calling-Station-Id` are never attached to metric labels.
+
+### 6.1 Inbound RADIUS Server Metrics (RFC 4669 / 4671 / 4673)
+
+| Metric Name | OTel Instrument | Labels | RFC 4669 / 4671 / 4673 Mapping & Description |
+|---|---|---|---|
+| `airdash.packets.received` | Counter | `client`, `code` | `radiusAuthServAccessRequests` / `radiusAccServRequests` / `radiusDynAuthServ*Requests` |
+| `airdash.packets.sent` | Counter | `client`, `code` | `AccessAccepts`, `AccessRejects`, `AccessChallenges`, `Responses`, `CoAACKs`/`NAKs`, `DisconnectACKs`/`NAKs` |
+| `airdash.packets.dropped` | Counter | `client`, `code`, `reason` | Unified silent-drop counter (`*PacketsDropped`); `reason` ∈ `overloaded`, `unknown_client`, `rate_limited`, `malformed`, `too_many_avps`, `invalid_code`, `auth_failed`, `proxy_loop`, `realm_rejected`, `dedup_inflight`, `policy_drop`, `mux_error`, `oversized_response` |
+| `airdash.packets.unknown_client` | Counter | `transport`, `role` | `InvalidRequests` from unconfigured peer IP (omits spoofable source IP) |
+| `airdash.packets.malformed` | Counter | `client` | `Malformed*Requests` (wire decode errors) |
+| `airdash.packets.auth_failed` | Counter | `client` | `BadAuthenticators` and Blast-RADIUS / strict `Message-Authenticator` failures |
+| `airdash.packets.invalid_code` | Counter | `code`, `role` | `UnknownTypes` (disallowed packet code for listener role) |
+| `airdash.packets.rate_limited` | Counter | `client` | Per-client token-bucket rate-limit drops |
+| `airdash.packets.too_many_avps` | Counter | `client` | AVP-bomb protection drops (`> max_avps_per_packet`) |
+| `airdash.packets.proxy_loop` | Counter | `client` | Proxy-State loop or hop-limit (`max_proxy_hops`) detections |
+| `airdash.packets.realm_rejected` | Counter | `client` | Strict realm syntax / `allowed_realms` rejections |
+| `airdash.packets.overloaded` | Counter | *(none)* | Global `max_inflight_requests` overload shedding |
+| `airdash.packets.oversized_response` | Counter | *(none)* | Outbound response exceeding RFC 2865 §3 4096-byte limit |
+| `airdash.dedup.inflight_drop` | Counter | `client`, `code` | `Dup*Requests` dropped while original request is still in-flight |
+| `airdash.dedup.cache_hit` | Counter | `client`, `code` | `Dup*Requests` answered from RFC 5080 reply cache |
+| `airdash.decisions.drop` | Counter | `client`, `code` | Packets dropped by policy (`DecisionDrop`) |
+| `airdash.acct.no_records` | Counter | `client` | RFC 4671 `radiusAccServNoRecord` (`Accounting-Request` producing no `Accounting-Response`) |
+| `airdash.coa.nak` | Counter | `client`, `code`, `error_cause` | RFC 4673 `CoANAKs` / `DisconnectNAKs` with bounded RFC 5176 `Error-Cause` (`200`–`600`, `other`, `none`) |
+| `airdash.coa.replay_rejected` | Counter | `client` | RFC 5176 §2.3 `Event-Timestamp` replay rejections |
+| `airdash.status_server.ok` / `.rejected` | Counter | *(none)* | RFC 5997 inbound hop-by-hop `Status-Server` outcomes |
+| `airdash.request.duration_ms` | Histogram | `client` | End-to-end inbound request processing latency (ms) |
+
+### 6.2 Outbound Upstream Client Metrics (RFC 4668 / 4670 / 4672)
+
+| Metric Name | OTel Instrument | Labels | RFC 4668 / 4670 / 4672 Mapping & Description |
+|---|---|---|---|
+| `airdash.upstream.requests` | Counter | `target`, `code` | `AccessRequests` / `Requests` / `CoARequests` / `DisconnectRequests` dispatched per attempt |
+| `airdash.upstream.retransmits` | Counter | `target` | `*Retransmissions` (RFC 5080 retry attempts) |
+| `airdash.upstream.responses` | Counter | `target`, `code` | Valid upstream replies (`AccessAccept`, `AccessReject`, `AccessChallenge`, `AccountingResponse`, `*Ack`, `*Nak`) |
+| `airdash.upstream.pending` | UpDownCounter | `target` | `PendingRequests` (live in-flight requests per upstream target) |
+| `airdash.upstream.errors` | Counter | `target`, `reason` | Categorized upstream failures (`Timeouts`, `BadAuthenticators`, `UnknownTypes`, etc.); `reason` ∈ `timeout`, `bad_authenticator`, `blast_radius`, `malformed`, `unknown_code`, `pool_exhausted`, `transport_error`, `rekey_error` |
+| `airdash.upstream.packets_dropped` | Counter | `target`, `reason` | `*PacketsDropped` for unsolicited/late or corrupt upstream replies (`reason` ∈ `unmatched_id`, `malformed`) |
+| `airdash.upstream.latency_ms` | Histogram | `target` | `RoundTripTime` per upstream target (ms) |
+| `airdash.upstream.health` | Gauge | `target` | RFC 5997 probe health (`1.0` = Healthy, `0.5` = Zombie, `0.0` = Dead) |
+
+### 6.3 Capacity, Connections, Caches, Policy & Lifecycle Metrics
+
+| Metric Name | OTel Instrument | Labels | Description |
+|---|---|---|---|
+| `airdash.server.inflight_requests` | UpDownCounter | *(none)* | Live global in-flight requests vs `security.max_inflight_requests` |
+| `airdash.server.uptime_seconds` | Gauge | *(none)* | Monotonic server uptime in seconds (RFC 4669/4671 `UpTime`) |
+| `airdash.config.generation` | Gauge | *(none)* | Active hot-reload configuration generation (`1` at startup, incremented on each reload; RFC 4669/4671 `ConfigReset`) |
+| `airdash.connections.active` | UpDownCounter | `transport` | Active TCP (`tcp`) or RadSec (`radsec`) client connections vs `max_tcp_connections` |
+| `airdash.connections.rejected` | Counter | `transport`, `reason` | Rejected stream connections (`reason` ∈ `unauthorized`, `max_connections`) |
+| `airdash.connections.unauthorized` | Counter | *(none)* | Pre-TLS unauthorized peer IP rejections |
+| `airdash.cache.entries` | Gauge | `cache` | Current entry count in sharded caches (`cache` ∈ `dedup`, `challenge_pin`) |
+| `airdash.tls.reloaded` / `.reload_failed` | Counter | *(none)* | Dynamic RadSec TLS certificate rotation successes and fail-safe rejections |
+| `airdash.mux.errors` | Counter | *(none)* | Multiplexer fan-out failures |
+| `airdash.mux.background_drainers` | UpDownCounter | *(none)* | Active `DrainInBackground` shadow legs |
+| `airdash.mux.drain_saturated` | Counter | *(none)* | Shadow legs cancelled because `max_concurrent` drainers cap was reached |
+| `airdash.policy.route_matched` | Counter | `route` | Declarative route match counts |
+| `airdash.policy.no_route` | Counter | *(none)* | Packets dropped with no matching route |
+| `airdash.auth.accepted` | Counter | `backend` | Local end-server authentications accepted |
+| `airdash.auth.rejected` | Counter | `reason` | Local end-server authentications rejected |
+| `airdash.auth.backend_error` | Counter | `backend` | Auth backend lookup/verify errors |
+| `airdash.backend.latency_ms` | Histogram | `backend`, `op` | Auth/directory backend call latency (ms) |
+| `airdash.backend.errors` | Counter | `backend`, `op` / `reason` | Auth/directory backend errors |
+
+---
+
+## 7. Operational Troubleshooting
 
 - **Packets silently dropped from a NAS**:
   - Verify the NAS source IP matches a configured `clients` entry (`address` exact IP, CIDR, or `*`) and shared `secret`.

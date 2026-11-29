@@ -2701,6 +2701,110 @@ liveIntegrationTests dict =
           sumMetric "airdash.connections.active" [("transport", "tcp")] @?= 0.0
           assertBool "connections.rejected recorded for max_connections" $
             hasMetric "airdash.connections.rejected" [("transport", "tcp"), ("reason", "max_connections")]
+    , testCase "Issue #29: OTel metric label cardinality guard enforces allowlisted bounded label keys" $ do
+        let allowedLabelKeys :: [Text]
+            allowedLabelKeys =
+              [ "client"
+              , "target"
+              , "code"
+              , "role"
+              , "transport"
+              , "reason"
+              , "error_cause"
+              , "backend"
+              , "op"
+              , "cache"
+              , "route"
+              ]
+            sec = SharedSecret "0123456789abcdef0123456789abcdef"
+            upSec = SharedSecret "upstream-secret-0123456789abcdef"
+        upHits <- newTVarIO (0 :: Int)
+        bracket (startMockUdpUpstream dict upSec upHits False 0 "ok") (\(_, s, a) -> cancel a >> Sock.close s) $ \(upPort, _, _) -> do
+          let upDef =
+                UpstreamDef
+                  { udId = TargetId "up-guard"
+                  , udHost = "127.0.0.1"
+                  , udPort = upPort
+                  , udTransport = TransportUDP
+                  , udSecret = Just upSec
+                  , udTimeoutMs = 1000
+                  , udRetries = 0
+                  , udMinPoolSize = 1
+                  , udMaxPoolSize = 2
+                  , udTls = Nothing
+                  , udStatusServerProbe = defaultHealthCheckConfig
+                  , udRetransmit = Nothing
+                  }
+              cfg =
+                AirdashConfig
+                  { cfgDictionaries = []
+                  , cfgListeners =
+                      [ ListenerConfig "auth-udp" "127.0.0.1" 0 TransportUDP RoleAuth Nothing
+                      , ListenerConfig "acct-udp" "127.0.0.1" 0 TransportUDP RoleAcct Nothing
+                      , ListenerConfig "coa-udp" "127.0.0.1" 0 TransportUDP RoleCoA Nothing
+                      , ListenerConfig "auth-tcp" "127.0.0.1" 0 TransportTCP RoleAuth Nothing
+                      ]
+                  , cfgClients = [ClientDef (ClientId "guard-nas") "Guard NAS" "127.0.0.1" sec]
+                  , cfgUpstreams = [upDef]
+                  , cfgBackends = []
+                  , cfgRoutes =
+                      [ RouteConfig
+                          "proxy-auth"
+                          (RouteMatchConfig (Just ["access-request"]) Nothing Nothing Nothing [] Map.empty)
+                          []
+                          (ActionForward (ForwardActionConfig [TargetId "up-guard"] (RpcPrimaryOnly Nothing) AmcFromPrimary PdcCancelRemaining False True False))
+                      , RouteConfig
+                          "drop-acct"
+                          (RouteMatchConfig (Just ["accounting-request"]) Nothing Nothing Nothing [] Map.empty)
+                          []
+                          (ActionDrop "guard-drop")
+                      , RouteConfig
+                          "nak-coa"
+                          (RouteMatchConfig (Just ["coa-request"]) Nothing Nothing Nothing [] Map.empty)
+                          []
+                          (ActionReject [AttrMutation "set" "Error-Cause" (Just "503")])
+                      ]
+                  , cfgDedup = defaultDedupConfig
+                  , cfgStatePin = defaultStatePinConfig
+                  , cfgSecurity = defaultSecurityConfig
+                  , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True, telSampleRatio = 1.0, telBatchSize = 512}
+                  }
+          srv <- either (assertFailure . T.unpack) pure =<< runServerFromConfig cfg
+          bracket (pure srv) stopServer $ \s -> do
+            let authPort = serverBoundPorts s Map.! "auth-udp"
+                acctPort = serverBoundPorts s Map.! "acct-udp"
+                coaPort = serverBoundPorts s Map.! "coa-udp"
+                tcpPort = serverBoundPorts s Map.! "auth-tcp"
+            req1 <- either (assertFailure . T.unpack) pure $ buildClientRequest dict sec AccessRequest 1 (Authenticator (BS.replicate 16 0x81)) True [("User-Name", "sensitive-user@example.org"), ("Calling-Station-Id", "AA-BB-CC-DD-EE-FF")]
+            _ <- sendUdpOnce authPort (encodePacket req1)
+            reqTcp <- either (assertFailure . T.unpack) pure $ buildClientRequest dict sec AccessRequest 2 (Authenticator (BS.replicate 16 0x82)) True [("User-Name", "tcp-user@example.org")]
+            _ <- sendTcpOnce tcpPort (encodePacket reqTcp)
+            reqAcct <- either (assertFailure . T.unpack) pure $ buildClientRequest dict sec AccountingRequest 3 (Authenticator (BS.replicate 16 0)) False [("Acct-Status-Type", "1")]
+            _ <- sendUdpOnceMaybe acctPort acctPort (encodePacket reqAcct)
+            reqCoa <- either (assertFailure . T.unpack) pure $ buildClientRequest dict sec CoARequest 4 (Authenticator (BS.replicate 16 0)) False []
+            _ <- sendUdpOnce coaPort (encodePacket reqCoa)
+            _ <- sendUdpOnceMaybe authPort authPort "bad"
+            _ <- reloadServer s cfg
+
+            flushTelemetry (serverTelemetry s)
+            im <- maybe (assertFailure "Expected in-memory telemetry") pure (getInMemoryTelemetry (serverTelemetry s))
+            metrics <- readTVarIO (imMetrics im)
+            assertBool "Expected non-empty metrics batch for cardinality guard" (length metrics >= 10)
+            let violations =
+                  [ (mpName m, k, v)
+                  | m <- metrics
+                  , (k, v) <- mpAttributes m
+                  , k `notElem` allowedLabelKeys
+                  ]
+            violations @?= []
+            -- Also verify no high-cardinality user/peer values leaked into any label value
+            let leaked =
+                  [ (mpName m, k, v)
+                  | m <- metrics
+                  , (k, v) <- mpAttributes m
+                  , "sensitive-user" `T.isInfixOf` v || "AA-BB-CC" `T.isInfixOf` v || "127.0.0.1" `T.isInfixOf` v
+                  ]
+            leaked @?= []
     ]
   where
     sendUdpOnceMaybe _ port wire =
