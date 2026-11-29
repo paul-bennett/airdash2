@@ -253,11 +253,15 @@ dictAndCryptoTests =
         -- Without Message-Authenticator: rejected when requireMa=True OR when limitProxyState=True with Proxy-State
         validateBlastRadius GB.radiusDictionary secret reqAuth True False basePkt @?= Left CryptoMissingMessageAuthenticator
         validateBlastRadius GB.radiusDictionary secret reqAuth False True basePkt @?= Left CryptoMissingMessageAuthenticator
-        -- Legacy inbound packet with Message-Authenticator at the END still verifies cleanly
+        -- Legacy inbound packet with Message-Authenticator at the END verifies in legacy mode,
+        -- but is rejected under strict Blast-RADIUS (requireMa=True) per CVE-2024-3596 (#122)
         let legacyEnd = Packet AccessRequest 1 reqAuth [RawAvp 1 "alice", RawAvp 80 (BS.replicate 16 0)]
             mac = computeMessageAuthenticator GB.radiusDictionary secret reqAuth legacyEnd
             legacySigned = Packet AccessRequest 1 reqAuth [RawAvp 1 "alice", RawAvp 80 mac]
         assertBool "Legacy trailing Message-Authenticator verifies" (verifyMessageAuthenticator GB.radiusDictionary secret reqAuth legacySigned)
+        validateBlastRadius GB.radiusDictionary secret reqAuth False False legacySigned @?= Right ()
+        validateBlastRadius GB.radiusDictionary secret reqAuth True False legacySigned @?= Left CryptoInvalidMessageAuthenticator
+        validateStrictMessageAuthenticator GB.radiusDictionary secret reqAuth False True False legacySigned @?= Left CryptoInvalidMessageAuthenticator
         -- RFC 4291 parseIPv6 canonical equivalence & IPv4-mapped support
         parseIPv6 "2001:0db8:0000:0000::1" @?= parseIPv6 "2001:db8::1"
         parseIPv6 "[::1]" @?= parseIPv6 "0:0:0:0:0:0:0:1"

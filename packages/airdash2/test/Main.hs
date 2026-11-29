@@ -3078,6 +3078,79 @@ liveIntegrationTests dict =
               hasSignal (TE.encodeUtf8 otlpLogsGrpcPath) "AccessRequest -> AccessAccept"
             stats <- getTelemetryStats (serverTelemetry s)
             tsExportErrors stats @?= 0
+    , testCase "Issue #122: rejects upstream reply with stripped Message-Authenticator instead of re-signing for NAS" $ do
+        let cliSec = SharedSecret "cli-sec-122"
+            upSec = SharedSecret "up-sec-122"
+        -- Start a mock upstream that returns Access-Accept with valid Response Auth but NO Message-Authenticator
+        let startStrippingUpstream = do
+              let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Datagram}
+              ai <- resolveAddrOne hints "127.0.0.1" "0"
+              sock <- Sock.openSocket ai
+              Sock.bind sock (addrAddress ai)
+              port <- fromIntegral <$> Sock.socketPort sock
+              worker <- async $
+                let loop = do
+                      (raw, peer) <- SB.recvFrom sock 4096
+                      case decodePacket raw of
+                        Right req ->
+                          -- Deliberately omit Message-Authenticator (use signResponse, NOT finalizeResponse True)
+                          let stripped = signResponse upSec (pktAuthenticator req) (Packet AccessAccept (pktId req) zeroAuthenticator [RawAvp 18 "stripped"])
+                           in SB.sendAllTo sock (encodePacket stripped) peer
+                        Left _ -> pure ()
+                      loop
+                 in loop
+              pure (port, sock, worker)
+        bracket startStrippingUpstream (\(_, s, a) -> cancel a >> Sock.close s) $ \(upPort, _, _) -> do
+          let cfg =
+                AirdashConfig
+                  { cfgDictionaries = []
+                  , cfgListeners = [ListenerConfig "auth-122" "127.0.0.1" 0 TransportUDP RoleAuth Nothing]
+                  , cfgClients = [ClientDef (ClientId "nas-122") "NAS" "127.0.0.1" cliSec]
+                  , cfgUpstreams =
+                      [ UpstreamDef
+                          (TargetId "strip-up")
+                          "127.0.0.1"
+                          upPort
+                          TransportUDP
+                          (Just upSec)
+                          300
+                          0
+                          1
+                          2
+                          Nothing
+                          defaultHealthCheckConfig
+                          Nothing
+                      ]
+                  , cfgBackends = []
+                  , cfgRoutes =
+                      [ RouteConfig
+                          "fwd-122"
+                          (RouteMatchConfig Nothing Nothing Nothing Nothing [] Map.empty)
+                          []
+                          (ActionForward (ForwardActionConfig [TargetId "strip-up"] (RpcPrimaryOnly Nothing) AmcFromPrimary PdcCancelRemaining False False True))
+                      ]
+                  , cfgDedup = defaultDedupConfig
+                  , cfgStatePin = defaultStatePinConfig
+                  , cfgSecurity = defaultSecurityConfig -- secRequireMessageAuthenticator = False!
+                  , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True, telFlushIntervalMs = 50}
+                  }
+          bracket (startServer cfg Nothing >>= either (fail . T.unpack) pure) stopServer $ \srv -> do
+            Just authPort <- pure (Map.lookup "auth-122" (serverBoundPorts srv))
+            let req = finalizeRequest dict cliSec True (Packet AccessRequest 9 (Authenticator (BS.replicate 16 0x33)) [RawAvp 1 "alice"])
+            mReply <- sendUdpOnceMaybe dict authPort (encodePacket req)
+            -- Must NOT launder/re-sign the stripped upstream reply!
+            mReply @?= Nothing
+            flushTelemetry (serverTelemetry srv)
+            Just snap <- pure (getInMemoryTelemetry (serverTelemetry srv))
+            mets <- readTVarIO (imMetrics snap)
+            let hasBlastRadiusErr =
+                  any
+                    ( \m ->
+                        mpName m == "airdash.upstream.errors"
+                          && ("reason", "blast_radius") `elem` mpAttributes m
+                    )
+                    mets
+            assertBool "Expected airdash.upstream.errors with reason=blast_radius" hasBlastRadiusErr
     ]
   where
     sendUdpOnceMaybe _ port wire =

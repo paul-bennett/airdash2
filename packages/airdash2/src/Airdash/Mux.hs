@@ -408,14 +408,20 @@ executeMux mr dict upMap ctx mSpanCtx plan = do
               , fosCompleted = completed
               }
       case stepResponsePolicy (mpResponsePolicy plan) st of
-        Just winningPkt ->
+        Just winningPkt -> do
+          secCfg <- readTVarIO (mrSecurity mr)
           let clientSec = cdSecret (rcClient ctx)
               clientReqAuth = pktAuthenticator (mpRequestPacket plan)
               maCode =
                 case lookupByName "Message-Authenticator" dict of
                   Just AttrDef {adOid = StandardAttr w} -> w
                   _ -> 80
-              needMa = hasMessageAuthenticator dict winningPkt || hasMessageAuthenticator dict (mpRequestPacket plan)
+              isAccessResp = pktCode winningPkt `elem` [AccessAccept, AccessReject, AccessChallenge]
+              needMa =
+                hasMessageAuthenticator dict winningPkt
+                  || hasMessageAuthenticator dict (mpRequestPacket plan)
+                  || secRequireMessageAuthenticatorAll secCfg
+                  || (isAccessResp && secRequireMessageAuthenticator secCfg)
               cleanedAvps = filter (\a -> avpType a /= maCode) (pktAvps winningPkt)
               finalPkt =
                 finalizeResponse
@@ -424,7 +430,7 @@ executeMux mr dict upMap ctx mSpanCtx plan = do
                   clientReqAuth
                   needMa
                   winningPkt {pktId = pktId (mpRequestPacket plan), pktAvps = cleanedAvps}
-           in pure (Right finalPkt)
+          pure (Right finalPkt)
         Nothing
           | completed ->
               let summary =
@@ -538,6 +544,7 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
     dispatchWithPolicy tel tidTxt reqCodeTxt secCfg retxPolicy upSec clientSec clientReqAuth pkt = do
       upReqAuth <- generateRequestAuthenticator
       sentAuthVar <- newTVarIO upReqAuth
+      sentOutMaVar <- newTVarIO False
       let proxyTag = mrInstanceTag mr <> unAuthenticator clientReqAuth
           pktWithProxy =
             if addProxyState
@@ -568,18 +575,26 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
                     if needOutMa
                       then finalizeRequest dict upSec True rekeyed
                       else rekeyed
-              atomically (writeTVar sentAuthVar (pktAuthenticator finalReq))
+              atomically $ do
+                writeTVar sentAuthVar (pktAuthenticator finalReq)
+                writeTVar sentOutMaVar (hasMessageAuthenticator dict finalReq)
               pure finalReq
         )
           `catch` (\(ex :: SomeException) -> pure (Left (T.pack (show ex))))
       case eResp of
         Left err -> pure (Left (classifyTransportError err, err))
         Right (upResp, retxCount) -> do
-          actualUpAuth <- readTVarIO sentAuthVar
+          (actualUpAuth, sentOutMa) <- atomically $ (,) <$> readTVar sentAuthVar <*> readTVar sentOutMaVar
           let codeOk = pktCode upResp `elem` expectedResponseCodes (pktCode reqPkt)
               authOk = verifyResponseAuth upSec actualUpAuth upResp
+              reqUpMaAccess =
+                secRequireMessageAuthenticator secCfg
+                  || (sentOutMa && pktCode reqPkt == AccessRequest)
+              reqUpMaAll =
+                secRequireMessageAuthenticatorAll secCfg
+                  || (sentOutMa && pktCode reqPkt /= AccessRequest)
               maOk =
-                case validateStrictMessageAuthenticator dict upSec actualUpAuth (secRequireMessageAuthenticator secCfg) (secRequireMessageAuthenticatorAll secCfg) False upResp of
+                case validateStrictMessageAuthenticator dict upSec actualUpAuth reqUpMaAccess reqUpMaAll False upResp of
                   Right () -> True
                   Left _ -> False
           if not codeOk

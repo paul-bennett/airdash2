@@ -245,9 +245,10 @@ validateBlastRadius dict secret authForHmac requireMa limitProxyState pkt =
 -- | Strict post-Blast-RADIUS (@draft-ietf-radext-deprecating-radius@) @Message-Authenticator@
 -- validation extending 'validateBlastRadius':
 --
---   * When @requireMaAll@ is @True@, requires a valid @Message-Authenticator@ on **all** packet
---     codes (including @Accounting-*@, @CoA-*@, and @Disconnect-*@, not only @Access-*@).
---   * When @requireMaAccess@ is @True@, requires it on all @Access-*@ packets.
+--   * When @requireMaAll@ is @True@, requires a valid @Message-Authenticator@ placed as the
+--     **first** AVP on **all** packet codes (including @Accounting-*@, @CoA-*@, and @Disconnect-*@).
+--   * When @requireMaAccess@ is @True@, requires a valid @Message-Authenticator@ placed as the
+--     **first** AVP on all @Access-*@ packets (per CVE-2024-3596).
 --   * When @limitProxyState@ is @True@, rejects @Access-Request@ carrying @Proxy-State@ without
 --     @Message-Authenticator@.
 validateStrictMessageAuthenticator ::
@@ -267,15 +268,19 @@ validateStrictMessageAuthenticator dict secret authForHmac requireMaAccess requi
           || pktCode pkt == StatusServer
           || (requireMaAccess && isAccess)
           || (limitProxyState && pktCode pkt == AccessRequest && hasProxyState dict pkt)
+      requireFirst = requireMaAll || (requireMaAccess && isAccess)
       present = hasMessageAuthenticator dict pkt
    in if required && not present
         then Left CryptoMissingMessageAuthenticator
         else
           if present
             then
-              if verifyMessageAuthenticator dict secret authForHmac pkt
-                then Right ()
-                else Left CryptoInvalidMessageAuthenticator
+              if requireFirst && not (isMessageAuthenticatorFirst dict pkt)
+                then Left CryptoInvalidMessageAuthenticator
+                else
+                  if verifyMessageAuthenticator dict secret authForHmac pkt
+                    then Right ()
+                    else Left CryptoInvalidMessageAuthenticator
             else Right ()
 
 -- | Finalize an outgoing request by signing @Message-Authenticator@ (when requested or required)
