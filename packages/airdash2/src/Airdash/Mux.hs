@@ -106,11 +106,12 @@ stepResponsePolicy policy st =
     Quorum k mergePol ->
       let needed = max 1 k
           positives = filter (\(_, p) -> isPositiveResponse (pktCode p)) (fosResponses st)
+          negatives = filter (\(_, p) -> not (isPositiveResponse (pktCode p))) (fosResponses st)
        in if length positives >= needed
             then pickPrimaryOrFirst mergePol st {fosResponses = positives}
             else
               if fosCompleted st
-                then pickPrimaryOrFirst mergePol st
+                then pickPrimaryOrFirst MergeFromPrimary st {fosResponses = negatives}
                 else Nothing
     AllAccept mergePol ->
       -- Short-circuit immediately on any non-positive (e.g. Access-Reject) response!
@@ -120,10 +121,7 @@ stepResponsePolicy policy st =
           let total = length (fosTargets st)
            in if total > 0 && length (fosResponses st) >= total
                 then pickPrimaryOrFirst mergePol st
-                else
-                  if fosCompleted st
-                    then pickPrimaryOrFirst mergePol st
-                    else Nothing
+                else Nothing
 
 pickPrimaryOrFirst :: AttrMergePolicy -> FanOutState -> Maybe Packet
 pickPrimaryOrFirst mergePol st =

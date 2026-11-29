@@ -140,10 +140,11 @@ pureCoreTests dict =
         (pktCode <$> stepResponsePolicy FirstAccept (FanOutState [t1, t2, t3] [(t2, reject2), (t3, accept3)] [] False))
           @?= Just AccessAccept
 
-        -- AllAccept short-circuits immediately on first reject!
+        -- AllAccept short-circuits immediately on first reject, and fails closed on partial timeout/error (#121)!
         (pktCode <$> stepResponsePolicy (AllAccept MergeFromPrimary) (FanOutState [t1, t2, t3] [(t1, accept1), (t2, reject2)] [] False))
           @?= Just AccessReject
         stepResponsePolicy (AllAccept MergeFromPrimary) (FanOutState [t1, t2] [(t1, accept1)] [] False) @?= Nothing
+        stepResponsePolicy (AllAccept MergeFromPrimary) (FanOutState [t1, t2] [(t1, accept1)] [(t2, "timeout")] True) @?= Nothing
         (pktCode <$> stepResponsePolicy (AllAccept MergePreferOrder) (FanOutState [t1, t3] [(t1, accept1), (t3, accept3)] [] True))
           @?= Just AccessAccept
 
@@ -151,6 +152,11 @@ pureCoreTests dict =
         stepResponsePolicy (Quorum 2 MergePreferOrder) (FanOutState [t1, t2, t3] [(t1, accept1)] [] False) @?= Nothing
         Just qRes <- pure (stepResponsePolicy (Quorum 2 MergePreferOrder) (FanOutState [t1, t2, t3] [(t1, accept1), (t3, accept3)] [] False))
         pktAvps qRes @?= [RawAvp 18 "from-t1", RawAvp 18 "from-t3"]
+        -- Quorum 2 fails closed when primary accepts but secondary targets reject or time out (#121)!
+        (pktCode <$> stepResponsePolicy (Quorum 2 MergePreferOrder) (FanOutState [t1, t2, t3] [(t1, accept1), (t2, reject2)] [(t3, "timeout")] True))
+          @?= Just AccessReject
+        stepResponsePolicy (Quorum 2 MergePreferOrder) (FanOutState [t1, t2, t3] [(t1, accept1)] [(t2, "timeout"), (t3, "timeout")] True)
+          @?= Nothing
 
         -- AllAck waits for all positive acks
         stepResponsePolicy AllAck (FanOutState [t1, t3] [(t1, accept1)] [] False) @?= Nothing
@@ -425,6 +431,7 @@ propertyTests =
   testGroup
     "Hedgehog Properties"
     [ testProperty "AllAccept rejects immediately iff any response is non-positive" prop_allAcceptShortCircuit
+    , testProperty "AllAccept and Quorum never return positive response unless threshold is met (#121)" prop_quorumAndAllAcceptFailClosed
     , testProperty "FirstResponse returns Just iff responses non-empty" prop_firstResponseNonEmpty
     , testProperty "Consistent-hash ordering is deterministic and permutation-invariant" prop_consistentHashPermutationInvariant
     , testProperty "Consistent-hash removal never reshuffles keys mapped to surviving targets" prop_consistentHashMinimalDisruption
@@ -442,6 +449,26 @@ prop_allAcceptShortCircuit = property $ do
   case mWin of
     Nothing -> failure
     Just p -> isPositiveResponse (pktCode p) === all isPositiveResponse codes
+
+prop_quorumAndAllAcceptFailClosed :: Property
+prop_quorumAndAllAcceptFailClosed = property $ do
+  n <- forAll (Gen.int (Range.linear 1 6))
+  k <- forAll (Gen.int (Range.linear 1 n))
+  outcomes <- forAll (Gen.list (Range.singleton n) (Gen.element [Nothing, Just AccessAccept, Just AccessReject, Just AccessChallenge]))
+  completed <- forAll Gen.bool
+  let targets = [TargetId ("t" <> T.pack (show i)) | i <- [1 .. n]]
+      resps = [(t, Packet c 1 zeroAuthenticator []) | (t, Just c) <- zip targets outcomes]
+      errs = [(t, "timeout") | (t, Nothing) <- zip targets outcomes]
+      st = FanOutState targets resps errs completed
+      posCount = length [() | (_, p) <- resps, isPositiveResponse (pktCode p)]
+      qWin = stepResponsePolicy (Quorum k MergePreferOrder) st
+      aWin = stepResponsePolicy (AllAccept MergePreferOrder) st
+  case qWin of
+    Just p | isPositiveResponse (pktCode p) -> Hedgehog.assert (posCount >= k)
+    _ -> pure ()
+  case aWin of
+    Just p | isPositiveResponse (pktCode p) -> Hedgehog.assert (posCount == n && length resps == n)
+    _ -> pure ()
 
 prop_firstResponseNonEmpty :: Property
 prop_firstResponseNonEmpty = property $ do
