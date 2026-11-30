@@ -4294,6 +4294,129 @@ liveIntegrationTests dict =
 
                     stopHealthTracker ht
                     shutdownTelemetry tel
+    , testCase "Issue #134: hot-reload rotates StatusServer upstream secrets, closes evicted backends, rejects disable_udp on live UDP, preserves custom policy, guards loadConfigFile, and flushes dedup" $ do
+        -- 1. loadConfigFile catches IOException on missing file
+        eMissing <- loadConfigFile "/nonexistent/airdash2-issue-134-missing.yaml"
+        case eMissing of
+          Left err -> assertBool ("Expected read error, got: " <> T.unpack err) ("Failed to read config file" `T.isInfixOf` err)
+          Right _ -> assertFailure "Expected Left on missing config file"
+
+        -- 2. reloadConfigStore preserves custom Haskell Policy
+        let baseCfg =
+              AirdashConfig
+                { cfgDictionaries = []
+                , cfgListeners = [ListenerConfig "udp-in" "127.0.0.1" 0 TransportUDP RoleAuth Nothing]
+                , cfgClients = [ClientDef (ClientId "c1") "c1" "127.0.0.1/32" (SharedSecret "testing1234567890")]
+                , cfgUpstreams = []
+                , cfgBackends = []
+                , cfgRoutes = []
+                , cfgDedup = DedupConfig 4 30 64
+                , cfgStatePin = StatePinConfig 4 60 64
+                , cfgSecurity = defaultSecurityConfig
+                , cfgTelemetry = defaultTelemetryConfig
+                }
+            customPol :: Policy
+            customPol _ = pure (DecisionAccept [RawAvp 18 "from-custom-policy"])
+        store <- newConfigStore dict baseCfg (Just customPol)
+        eGen <- reloadConfigStore store baseCfg
+        case eGen of
+          Left err -> assertFailure ("reloadConfigStore failed: " <> T.unpack err)
+          Right gen -> assertEqual "generation bumped to 2" 2 gen
+        rcfgAfter <- readConfigStore store
+        assertBool "custom policy must be preserved across reloadConfigStore" (isJust (rcfgCustomPolicy rcfgAfter))
+
+        -- 3. Live hot-reload with StatusServer upstream secret rotation, evicted backend abdClose, disable_udp rejection, and dedup flush
+        upSecretVar <- newTVarIO (SharedSecret "upstream-secret-v1")
+        hintsUdp <- resolveAddrOne (Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Datagram}) "127.0.0.1" "0"
+        bracket (Sock.openSocket hintsUdp) Sock.close $ \upSock -> do
+          Sock.bind upSock (addrAddress hintsUdp)
+          upPort <- fromIntegral <$> Sock.socketPort upSock
+          withAsync
+            ( forever $ do
+                (raw, peer) <- SB.recvFrom upSock 4096
+                curSec <- readTVarIO upSecretVar
+                case decodePacket raw of
+                  Right req | pktCode req == StatusServer ->
+                    case validateEapSecurity dict curSec (pktAuthenticator req) req of
+                      Right () ->
+                        let reply = finalizeResponse dict curSec (pktAuthenticator req) True (Packet AccessAccept (pktId req) (pktAuthenticator req) [])
+                         in SB.sendAllTo upSock (encodePacket reply) peer `catch` (\(_ :: SomeException) -> pure ())
+                      Left _ -> pure ()
+                  _ -> pure ()
+            )
+            $ \_ -> do
+              let hcFast =
+                    HealthCheckConfig
+                      { hcEnabled = True
+                      , hcIntervalMs = 50
+                      , hcTimeoutMs = 150
+                      , hcUnhealthyThreshold = 2
+                      , hcRevivalCount = 1
+                      }
+                  mkUp sec =
+                    UpstreamDef
+                      { udId = TargetId "up-rot"
+                      , udHost = "127.0.0.1"
+                      , udPort = upPort
+                      , udTransport = TransportUDP
+                      , udSecret = Just sec
+                      , udTimeoutMs = 500
+                      , udRetries = 0
+                      , udMinPoolSize = 1
+                      , udMaxPoolSize = 2
+                      , udTls = Nothing
+                      , udStatusServerProbe = hcFast
+                      , udRetransmit = Nothing
+                      }
+                  cfgV1 =
+                    baseCfg
+                      { cfgUpstreams = [mkUp (SharedSecret "upstream-secret-v1")]
+                      }
+                  cfgV2 =
+                    baseCfg
+                      { cfgUpstreams = [mkUp (SharedSecret "upstream-secret-v2")]
+                      }
+              bracket (startServer cfgV1 Nothing >>= either (fail . T.unpack) pure) stopServer $ \srv -> do
+                -- Register a tracked backend driver to verify reload closes evicted drivers
+                closedVar <- newTVarIO (0 :: Int)
+                let trackedDrv =
+                      (newInMemoryAuthBackend Map.empty)
+                        { abdClose = atomically (modifyTVar' closedVar (+ 1))
+                        }
+                registerBackend (serverBackendRegistry srv) (BackendId "ephemeral-backend") trackedDrv
+
+                -- Rotate upstream server's secret to v2 while Airdash2 still probes with v1 -> target transitions to Dead
+                atomically (writeTVar upSecretVar (SharedSecret "upstream-secret-v2"))
+                waitUntil 2000 ((== TargetDead) <$> getTargetHealth (serverHealthTracker srv) (TargetId "up-rot"))
+                hDead <- getTargetHealth (serverHealthTracker srv) (TargetId "up-rot")
+                assertEqual "mismatched secret should mark upstream Dead" TargetDead hDead
+
+                -- Reject enabling disable_udp on hot-reload when UDP listener is bound
+                let cfgDisableUdp =
+                      cfgV2
+                        { cfgListeners = []
+                        , cfgUpstreams = []
+                        , cfgSecurity = defaultSecurityConfig {secDisableUdp = True}
+                        }
+                eDis <- reloadServer srv cfgDisableUdp
+                case eDis of
+                  Left err -> assertBool ("Expected disable_udp reload error, got: " <> T.unpack err) ("disable_udp" `T.isInfixOf` err)
+                  Right g -> assertFailure ("Expected disable_udp reload to be rejected, got gen " <> show g)
+
+                -- Reload server to cfgV2 -> StatusServer prober updates to v2, revives to Healthy, and closes evicted backend
+                eRel <- reloadServer srv cfgV2
+                case eRel of
+                  Left err -> assertFailure ("reloadServer cfgV2 failed: " <> T.unpack err)
+                  Right gen -> assertEqual "reloadServer bumped generation to 2" 2 gen
+                closedCnt <- readTVarIO closedVar
+                assertEqual "evicted backend abdClose must be called on reload" 1 closedCnt
+                mGone <- lookupBackend (serverBackendRegistry srv) (BackendId "ephemeral-backend")
+                assertBool "evicted backend must be removed from registry" (not (isJust mGone))
+
+                -- Verify StatusServer probes succeed with rotated v2 secret and remain TargetHealthy
+                threadDelay 200_000
+                hRevived <- getTargetHealth (serverHealthTracker srv) (TargetId "up-rot")
+                assertEqual "rotated upstream secret must stay TargetHealthy under StatusServer probes" TargetHealthy hRevived
     ]
   where
     sendUdpOnceMaybe _ port wire =

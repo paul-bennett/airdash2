@@ -2,7 +2,8 @@
 
 module Main (main) where
 
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
+import Control.Concurrent.MVar (newEmptyMVar, takeMVar, tryPutMVar)
+import Control.Monad (void)
 import Data.List (sortOn)
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
@@ -95,8 +96,8 @@ main = do
         Right s -> pure s
       putStrLn ("Airdash2 started. Bound listeners: " <> show (Map.toList (serverBoundPorts srv)))
       shutdownVar <- newEmptyMVar
-      _ <- Sig.installHandler Sig.sigINT (Sig.CatchOnce (putMVar shutdownVar ())) Nothing
-      _ <- Sig.installHandler Sig.sigTERM (Sig.CatchOnce (putMVar shutdownVar ())) Nothing
+      _ <- Sig.installHandler Sig.sigINT (Sig.CatchOnce (void (tryPutMVar shutdownVar ()))) Nothing
+      _ <- Sig.installHandler Sig.sigTERM (Sig.CatchOnce (void (tryPutMVar shutdownVar ()))) Nothing
       _ <-
         Sig.installHandler
           Sig.sigHUP

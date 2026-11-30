@@ -33,6 +33,7 @@ module Airdash.Config
   , validateConfig
   , auditConfigWarnings
   , loadConfiguredDictionaries
+  , buildConfiguredBackends
   , loadConfiguredBackends
   , compileConfigPolicy
 
@@ -49,6 +50,7 @@ module Airdash.Config
   ) where
 
 import Control.Concurrent.STM
+import Control.Exception (IOException, SomeException, catch, try)
 import Data.Aeson
 import Data.Bits (shiftL, (.&.))
 import Data.ByteString (ByteString)
@@ -445,10 +447,14 @@ parseConfigYaml bs =
       Right cfg
 
 -- | Read, parse, and validate an 't:AirdashConfig' YAML file from disk.
+-- Catches filesystem I/O errors (e.g. transiently missing files during atomic edits)
+-- and returns @Left err@ instead of throwing an uncaught 'IOException'.
 loadConfigFile :: FilePath -> IO (Either Text AirdashConfig)
 loadConfigFile path = do
-  bs <- BS.readFile path
-  pure (parseConfigYaml bs)
+  eBs <- try @IOException (BS.readFile path)
+  pure $ case eBs of
+    Left ex -> Left ("Failed to read config file " <> T.pack path <> ": " <> T.pack (show ex))
+    Right bs -> parseConfigYaml bs
 
 -- | Validate referential integrity, shard bounds, and strict security policy
 -- constraints (@disable_udp@, @min_udp_secret_bytes@) of a parsed 't:AirdashConfig'.
@@ -643,22 +649,38 @@ auditConfigWarnings cfg =
              ]
    in clientWarns <> upstreamWarns <> restWarns <> radsecNoMtlsWarns <> insecureTlsWarns
 
--- | Load and register all YAML-configured auth/directory backends into a 'BackendRegistry'.
-loadConfiguredBackends :: BackendRegistry -> [BackendConfig] -> IO (Either Text ())
-loadConfiguredBackends reg = go
+-- | Build all YAML-configured auth/directory backend drivers into a fresh 'Map'
+-- without mutating any live 'BackendRegistry'. If any backend fails to initialize,
+-- all previously initialized drivers in the batch are closed before returning @Left@.
+buildConfiguredBackends :: [BackendConfig] -> IO (Either Text (Map BackendId AuthBackendDriver))
+buildConfiguredBackends = go Map.empty
   where
-    go [] = pure (Right ())
-    go (bc : rest) =
+    closeAll m = mapM_ (\d -> abdClose d `catch` (\(_ :: SomeException) -> pure ())) (Map.elems m)
+
+    go acc [] = pure (Right acc)
+    go acc (bc : rest) =
       case bc of
         BackendFile bid path -> do
           eDrv <- newFileAuthBackend path
           case eDrv of
-            Left err -> pure (Left err)
-            Right drv -> registerBackend reg bid drv >> go rest
+            Left err -> closeAll acc >> pure (Left err)
+            Right drv -> go (Map.insert bid drv acc) rest
         BackendRest bid restCfg -> do
-          drv <- newRestAuthBackend restCfg
-          registerBackend reg bid drv
-          go rest
+          eDrv <- try @SomeException (newRestAuthBackend restCfg)
+          case eDrv of
+            Left ex -> closeAll acc >> pure (Left ("Failed to initialize REST backend " <> unBackendId bid <> ": " <> T.pack (show ex)))
+            Right drv -> go (Map.insert bid drv acc) rest
+
+-- | Build all YAML-configured auth/directory backends and atomically replace
+-- the contents of 'BackendRegistry', closing any removed or replaced drivers.
+loadConfiguredBackends :: BackendRegistry -> [BackendConfig] -> IO (Either Text ())
+loadConfiguredBackends reg cfgs = do
+  eBuilt <- buildConfiguredBackends cfgs
+  case eBuilt of
+    Left err -> pure (Left err)
+    Right builtMap -> do
+      replaceBackendRegistry reg builtMap
+      pure (Right ())
 
 -- | Load the bundled RADIUS dictionary and merge any extra dictionaries configured in YAML.
 loadConfiguredDictionaries :: AirdashConfig -> IO (Either Text Dictionary)
@@ -791,11 +813,13 @@ toRouteAction (ActionLoadBalance lbac) =
 -- Atomic TVar hot-reload ConfigStore
 
 -- | Live runtime snapshot pairing the parsed 't:AirdashConfig' with its loaded
--- 't:Dictionary', active 'Policy', indexed upstream map, and generation counter.
+-- 't:Dictionary', active 'Policy', optional pinned custom 'Policy', indexed
+-- upstream map, and generation counter.
 data RuntimeConfig = RuntimeConfig
   { rcfgRaw :: !AirdashConfig
   , rcfgDictionary :: !Dictionary
   , rcfgPolicy :: !Policy
+  , rcfgCustomPolicy :: !(Maybe Policy)
   , rcfgUpstreams :: !(Map TargetId UpstreamDef)
   , rcfgGeneration :: !Int
   }
@@ -817,7 +841,8 @@ readConfigStore :: ConfigStore -> IO RuntimeConfig
 readConfigStore (ConfigStore var) = readTVarIO var
 
 -- | Validate and atomically swap a new 't:AirdashConfig' into the store,
--- returning the incremented generation number on success.
+-- preserving any custom Haskell 'Policy' and returning the incremented generation
+-- number on success.
 reloadConfigStore :: ConfigStore -> AirdashConfig -> IO (Either Text Int)
 reloadConfigStore (ConfigStore var) newCfg =
   case validateConfig newCfg of
@@ -826,7 +851,7 @@ reloadConfigStore (ConfigStore var) newCfg =
       atomically $ do
         old <- readTVar var
         let nextGen = rcfgGeneration old + 1
-            nextRcfg = buildRuntimeConfig (rcfgDictionary old) newCfg nextGen Nothing
+            nextRcfg = buildRuntimeConfig (rcfgDictionary old) newCfg nextGen (rcfgCustomPolicy old)
         writeTVar var nextRcfg
         pure (Right nextGen)
 
@@ -844,7 +869,7 @@ setCustomPolicy (ConfigStore var) customPol =
   atomically $ do
     old <- readTVar var
     let nextGen = rcfgGeneration old + 1
-    writeTVar var old {rcfgPolicy = customPol, rcfgGeneration = nextGen}
+    writeTVar var old {rcfgPolicy = customPol, rcfgCustomPolicy = Just customPol, rcfgGeneration = nextGen}
     pure nextGen
 
 buildRuntimeConfig :: Dictionary -> AirdashConfig -> Int -> Maybe Policy -> RuntimeConfig
@@ -853,6 +878,7 @@ buildRuntimeConfig dict cfg gen mCustom =
     { rcfgRaw = cfg
     , rcfgDictionary = dict
     , rcfgPolicy = maybe (compileConfigPolicy cfg) id mCustom
+    , rcfgCustomPolicy = mCustom
     , rcfgUpstreams = Map.fromList [(udId u, u) | u <- cfgUpstreams cfg]
     , rcfgGeneration = gen
     }

@@ -18,6 +18,7 @@ module Airdash.StatusServer
     -- * Outbound RFC 5997 Health & Revival Prober
   , HealthTracker
   , startHealthTracker
+  , syncHealthTracker
   , stopHealthTracker
   , getTargetHealth
   , getAllTargetHealth
@@ -27,7 +28,7 @@ module Airdash.StatusServer
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, async, cancel)
 import Control.Concurrent.STM
-import Control.Exception (SomeException, catch)
+import Control.Exception (SomeAsyncException, SomeException, catch, fromException, throwIO)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Network.ProtoDict.Types (Dictionary)
@@ -81,8 +82,11 @@ data TargetHealthState = TargetHealthState
 
 -- | Opaque handle to background RFC 5997 health-probing workers and live upstream health state.
 data HealthTracker = HealthTracker
-  { htStates :: !(TVar (Map TargetId TargetHealthState))
-  , htWorkers :: ![Async ()]
+  { htDict :: !Dictionary
+  , htPoolMgr :: !UpstreamPoolManager
+  , htTelemetry :: !TelemetryHandle
+  , htStates :: !(TVar (Map TargetId TargetHealthState))
+  , htWorkers :: !(TVar (Map TargetId (UpstreamDef, Async ())))
   }
 
 -- | Start periodic RFC 5997 @Status-Server@ health-check workers for all upstreams with probes enabled.
@@ -95,20 +99,83 @@ startHealthTracker ::
 startHealthTracker dict poolMgr tel upstreams = do
   let initMap = Map.fromList [(udId u, TargetHealthState TargetHealthy 0 0) | u <- upstreams]
   stVar <- newTVarIO initMap
-  workers <-
+  workerPairs <-
     traverse
-      ( \u ->
-          async $
-            if hcEnabled (udStatusServerProbe u)
-              then probeLoop dict poolMgr tel stVar u
-              else pure ()
+      ( \u -> do
+          w <- async (probeLoop dict poolMgr tel stVar u)
+          pure (udId u, (u, w))
       )
-      upstreams
-  pure HealthTracker {htStates = stVar, htWorkers = workers}
+      [u | u <- upstreams, hcEnabled (udStatusServerProbe u)]
+  workersVar <- newTVarIO (Map.fromList workerPairs)
+  pure
+    HealthTracker
+      { htDict = dict
+      , htPoolMgr = poolMgr
+      , htTelemetry = tel
+      , htStates = stVar
+      , htWorkers = workersVar
+      }
+
+-- | Reconcile running @Status-Server@ health-probe workers against a reloaded
+-- upstream list: cancels removed or modified probe workers, spawns fresh probes
+-- for added or modified upstreams (e.g. after rotating an upstream shared secret),
+-- and updates the tracked health state map atomically.
+syncHealthTracker :: HealthTracker -> [UpstreamDef] -> IO ()
+syncHealthTracker ht newUpstreams = do
+  oldWorkers <- readTVarIO (htWorkers ht)
+  let newDefMap = Map.fromList [(udId u, u) | u <- newUpstreams]
+      removedOrChanged =
+        [ w
+        | (tid, (oldU, w)) <- Map.toList oldWorkers
+        , case Map.lookup tid newDefMap of
+            Nothing -> True
+            Just newU -> oldU /= newU || not (hcEnabled (udStatusServerProbe newU))
+        ]
+      keptWorkers =
+        Map.fromList
+          [ (tid, entry)
+          | (tid, entry@(oldU, _)) <- Map.toList oldWorkers
+          , Just newU <- [Map.lookup tid newDefMap]
+          , oldU == newU && hcEnabled (udStatusServerProbe newU)
+          ]
+      toSpawn =
+        [ newU
+        | newU <- newUpstreams
+        , hcEnabled (udStatusServerProbe newU)
+        , not (Map.member (udId newU) keptWorkers)
+        ]
+  spawnedPairs <-
+    traverse
+      ( \u -> do
+          w <- async (probeLoop (htDict ht) (htPoolMgr ht) (htTelemetry ht) (htStates ht) u)
+          pure (udId u, (u, w))
+      )
+      toSpawn
+  let nextWorkers = Map.union keptWorkers (Map.fromList spawnedPairs)
+      unchangedIds = Map.keysSet keptWorkers
+  atomically $ do
+    writeTVar (htWorkers ht) nextWorkers
+    oldStates <- readTVar (htStates ht)
+    let nextStates =
+          Map.fromList
+            [ ( udId u
+              , if udId u `elem` unchangedIds
+                  then Map.findWithDefault (TargetHealthState TargetHealthy 0 0) (udId u) oldStates
+                  else TargetHealthState TargetHealthy 0 0
+              )
+            | u <- newUpstreams
+            ]
+    writeTVar (htStates ht) nextStates
+  mapM_ (\w -> cancel w `catch` (\(_ :: SomeException) -> pure ())) removedOrChanged
 
 -- | Cancel all background health-probe workers.
 stopHealthTracker :: HealthTracker -> IO ()
-stopHealthTracker ht = mapM_ cancel (htWorkers ht)
+stopHealthTracker ht = do
+  ws <- atomically $ do
+    m <- readTVar (htWorkers ht)
+    writeTVar (htWorkers ht) Map.empty
+    pure (map snd (Map.elems m))
+  mapM_ (\w -> cancel w `catch` (\(_ :: SomeException) -> pure ())) ws
 
 -- | Read the current 'TargetHealth' for an upstream 't:TargetId' (defaults to 'TargetHealthy' if untracked).
 getTargetHealth :: HealthTracker -> TargetId -> IO TargetHealth
@@ -132,7 +199,13 @@ probeLoop dict poolMgr tel stVar ud = go
     hc = udStatusServerProbe ud
     go = do
       threadDelay (max 50 (hcIntervalMs hc) * 1000)
-      ok <- probeTargetOnce dict poolMgr ud `catch` (\(_ :: SomeException) -> pure False)
+      ok <-
+        probeTargetOnce dict poolMgr ud
+          `catch` ( \(ex :: SomeException) ->
+                      case fromException @SomeAsyncException ex of
+                        Just _ -> throwIO ex
+                        Nothing -> pure False
+                  )
       newH <- atomically $ updateHealthState stVar (udId ud) hc ok
       let gaugeVal =
             case newH of

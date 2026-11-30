@@ -37,7 +37,7 @@ module Airdash.Server
   , checkPacketRealmAllowlist
   ) where
 
-import Control.Concurrent (threadDelay)
+import Control.Concurrent (MVar, newMVar, threadDelay, withMVar)
 import Control.Concurrent.Async (Async, async, cancel)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, writeTVar)
 import Control.Exception (IOException, SomeException, catch, finally, mask, onException, try)
@@ -115,6 +115,8 @@ data AirdashServer = AirdashServer
   , srvBoundPorts :: !(Map Text Int)
   , srvSockets :: ![Socket]
   , srvWorkers :: ![Async ()]
+  , srvReloadLock :: !(MVar ())
+  , srvHasUdpListeners :: !Bool
   }
 
 -- | Return the map from configured listener name to bound OS port number.
@@ -241,6 +243,8 @@ startServerWithDict dict cfg mCustomPolicy runner = do
           shutdownTelemetry tel
           pure (Left err)
         Right (portsMap, radSecTlsMap, socks, listenerAsyncs) -> do
+          reloadLock <- newMVar ()
+          let hasUdp = any (\l -> lcTransport l == TransportUDP) (cfgListeners cfg)
           recordGauge tel "airdash.config.generation" 1.0 []
           emitRuntimeGauges tel startNs dedup pinCache
           pure $
@@ -259,6 +263,8 @@ startServerWithDict dict cfg mCustomPolicy runner = do
                 , srvBoundPorts = portsMap
                 , srvSockets = socks
                 , srvWorkers = sweeper : listenerAsyncs
+                , srvReloadLock = reloadLock
+                , srvHasUdpListeners = hasUdp
                 }
 
 -- | Gracefully shut down a running 't:AirdashServer', cancelling listener and
@@ -273,44 +279,59 @@ stopServer srv = do
   shutdownTelemetry (srvTelemetry srv)
 
 -- | Validate and atomically hot-reload configuration, RadSec TLS parameters,
--- upstream pools, local backends, and security controls without downtime.
+-- upstream pools, health prober workers, local backends, and security controls
+-- without downtime. Serialized against concurrent reloads and TLS refreshes.
 -- Returns the new configuration generation number on success.
 reloadServer :: AirdashServer -> AirdashConfig -> IO (Either Text Int)
-reloadServer srv newCfg = do
-  -- Phase 1: Eagerly validate & build all inbound RadSec TLS.ServerParams and
-  -- outbound RadSec TLS.ClientParams before mutating any live server state.
-  eSrvTls <- buildRadSecListenerTlsUpdates (srvRadSecTls srv) (cfgListeners newCfg)
-  case eSrvTls of
-    Left err -> do
-      recordCounter (srvTelemetry srv) "airdash.tls.reload_failed" 1 []
-      pure (Left err)
-    Right srvTlsUpdates -> do
-      eCliTls <- buildUpstreamTlsMap (cfgUpstreams newCfg)
-      case eCliTls of
-        Left err -> do
-          recordCounter (srvTelemetry srv) "airdash.tls.reload_failed" 1 []
-          pure (Left err)
-        Right cliTlsMap -> do
-          eBackends <- loadConfiguredBackends (srvBackends srv) (cfgBackends newCfg)
-          case eBackends of
-            Left err -> pure (Left err)
-            Right () -> do
-              res <- reloadConfigStore (srvConfigStore srv) newCfg
-              case res of
-                Left err -> pure (Left err)
-                Right gen -> do
-                  -- Phase 2: Atomically commit all TLS ServerParams, upstream pools + ClientParams,
-                  -- security controls, and rate-limiter client table.
-                  atomically $ mapM_ (uncurry writeTVar) srvTlsUpdates
-                  setMuxSecurity (srvMux srv) (cfgSecurity newCfg)
-                  syncUpstreamPoolsWithTls (srvPoolMgr srv) (cfgUpstreams newCfg) cliTlsMap
-                  let activeClientIds = Map.fromList [(cdId c, ()) | c <- cfgClients newCfg]
-                  atomically $ modifyTVar' (srvRateLimiter srv) (`Map.intersection` activeClientIds)
-                  let tlsCount = length srvTlsUpdates + Map.size cliTlsMap
-                  when (tlsCount > 0) $
-                    recordCounter (srvTelemetry srv) "airdash.tls.reloaded" (fromIntegral tlsCount) []
-                  recordGauge (srvTelemetry srv) "airdash.config.generation" (fromIntegral gen) []
-                  pure (Right gen)
+reloadServer srv newCfg = withMVar (srvReloadLock srv) $ \_ -> do
+  -- Phase 0: Validate the new configuration and live-listener invariants before
+  -- loading any external files, TLS contexts, or backends.
+  case validateConfig newCfg of
+    Left err -> pure (Left err)
+    Right ()
+      | secDisableUdp (cfgSecurity newCfg) && srvHasUdpListeners srv ->
+          pure (Left "Cannot enable security.disable_udp on hot-reload while UDP listeners remain bound; restart required")
+      | otherwise -> do
+          -- Phase 1: Eagerly build all inbound RadSec TLS.ServerParams, outbound
+          -- RadSec TLS.ClientParams, and local auth backends before mutating any state.
+          eSrvTls <- buildRadSecListenerTlsUpdates (srvRadSecTls srv) (cfgListeners newCfg)
+          case eSrvTls of
+            Left err -> do
+              recordCounter (srvTelemetry srv) "airdash.tls.reload_failed" 1 []
+              pure (Left err)
+            Right srvTlsUpdates -> do
+              eCliTls <- buildUpstreamTlsMap (cfgUpstreams newCfg)
+              case eCliTls of
+                Left err -> do
+                  recordCounter (srvTelemetry srv) "airdash.tls.reload_failed" 1 []
+                  pure (Left err)
+                Right cliTlsMap -> do
+                  eNewBackends <- buildConfiguredBackends (cfgBackends newCfg)
+                  case eNewBackends of
+                    Left err -> pure (Left err)
+                    Right newBackendsMap -> do
+                      res <- reloadConfigStore (srvConfigStore srv) newCfg
+                      case res of
+                        Left err -> do
+                          mapM_ (\d -> abdClose d `catch` (\(_ :: SomeException) -> pure ())) (Map.elems newBackendsMap)
+                          pure (Left err)
+                        Right gen -> do
+                          -- Phase 2: Atomically commit TLS ServerParams, backends, security controls,
+                          -- upstream pools + ClientParams, Status-Server health probers, dedup flush,
+                          -- and rate-limiter client table.
+                          atomically $ mapM_ (uncurry writeTVar) srvTlsUpdates
+                          replaceBackendRegistry (srvBackends srv) newBackendsMap
+                          setMuxSecurity (srvMux srv) (cfgSecurity newCfg)
+                          syncUpstreamPoolsWithTls (srvPoolMgr srv) (cfgUpstreams newCfg) cliTlsMap
+                          syncHealthTracker (srvHealth srv) (cfgUpstreams newCfg)
+                          flushDedup (srvDedup srv)
+                          let activeClientIds = Map.fromList [(cdId c, ()) | c <- cfgClients newCfg]
+                          atomically $ modifyTVar' (srvRateLimiter srv) (`Map.intersection` activeClientIds)
+                          let tlsCount = length srvTlsUpdates + Map.size cliTlsMap
+                          when (tlsCount > 0) $
+                            recordCounter (srvTelemetry srv) "airdash.tls.reloaded" (fromIntegral tlsCount) []
+                          recordGauge (srvTelemetry srv) "airdash.config.generation" (fromIntegral gen) []
+                          pure (Right gen)
 
 -- | Load an 't:AirdashConfig' YAML file from disk and apply it via 'reloadServer'.
 reloadServerFromFile :: AirdashServer -> FilePath -> IO (Either Text Int)
@@ -323,9 +344,10 @@ reloadServerFromFile srv fp = do
 -- | Re-read PEM certificates, private keys, and CA trust stores from disk for
 -- the server's currently active configuration and swap all RadSec listener
 -- 'TLS.ServerParams' and RadSec upstream 'TLS.ClientParams' atomically with
--- zero downtime. Returns the number of TLS contexts refreshed.
+-- zero downtime. Serialized against concurrent 'reloadServer' calls.
+-- Returns the number of TLS contexts refreshed.
 reloadTlsCertificates :: AirdashServer -> IO (Either Text Int)
-reloadTlsCertificates srv = do
+reloadTlsCertificates srv = withMVar (srvReloadLock srv) $ \_ -> do
   cfg <- rcfgRaw <$> readConfigStore (srvConfigStore srv)
   eSrvTls <- buildRadSecListenerTlsUpdates (srvRadSecTls srv) (cfgListeners cfg)
   case eSrvTls of

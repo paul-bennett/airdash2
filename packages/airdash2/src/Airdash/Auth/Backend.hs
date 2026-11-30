@@ -15,6 +15,7 @@ module Airdash.Auth.Backend
   , BackendRegistry
   , newBackendRegistry
   , registerBackend
+  , replaceBackendRegistry
   , unregisterBackend
   , lookupBackend
   , closeBackendRegistry
@@ -27,7 +28,7 @@ module Airdash.Auth.Backend
   ) where
 
 import Control.Concurrent.STM
-import Control.Exception (SomeException, displayException, fromException, try)
+import Control.Exception (SomeException, catch, displayException, fromException, try)
 import Data.Aeson (FromJSON (..), decode, encode, object, withObject, (.!=), (.:), (.:?), (.=))
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
@@ -64,10 +65,25 @@ newtype BackendRegistry = BackendRegistry (TVar (Map BackendId AuthBackendDriver
 newBackendRegistry :: IO BackendRegistry
 newBackendRegistry = BackendRegistry <$> newTVarIO Map.empty
 
--- | Register or replace an 't:AuthBackendDriver' under the given 't:BackendId'.
+-- | Register or replace an 't:AuthBackendDriver' under the given 't:BackendId',
+-- closing any previously registered driver for the same ID.
 registerBackend :: BackendRegistry -> BackendId -> AuthBackendDriver -> IO ()
-registerBackend (BackendRegistry var) bid drv =
-  atomically $ modifyTVar' var (Map.insert bid drv)
+registerBackend (BackendRegistry var) bid drv = do
+  mOld <- atomically $ do
+    m <- readTVar var
+    writeTVar var (Map.insert bid drv m)
+    pure (Map.lookup bid m)
+  maybe (pure ()) (\old -> abdClose old `catch` (\(_ :: SomeException) -> pure ())) mOld
+
+-- | Atomically replace the entire 't:BackendRegistry' contents with a freshly built
+-- map of drivers and close every replaced or removed driver afterward.
+replaceBackendRegistry :: BackendRegistry -> Map BackendId AuthBackendDriver -> IO ()
+replaceBackendRegistry (BackendRegistry var) newMap = do
+  oldDrvs <- atomically $ do
+    old <- readTVar var
+    writeTVar var newMap
+    pure (Map.elems old)
+  mapM_ (\d -> abdClose d `catch` (\(_ :: SomeException) -> pure ())) oldDrvs
 
 -- | Remove a backend from the registry and invoke its 'abdClose' hook if present.
 unregisterBackend :: BackendRegistry -> BackendId -> IO ()
@@ -76,7 +92,7 @@ unregisterBackend (BackendRegistry var) bid = do
     m <- readTVar var
     writeTVar var (Map.delete bid m)
     pure (Map.lookup bid m)
-  maybe (pure ()) abdClose mOld
+  maybe (pure ()) (\old -> abdClose old `catch` (\(_ :: SomeException) -> pure ())) mOld
 
 -- | Look up a registered 't:AuthBackendDriver' by 't:BackendId'.
 lookupBackend :: BackendRegistry -> BackendId -> IO (Maybe AuthBackendDriver)
@@ -89,7 +105,7 @@ closeBackendRegistry (BackendRegistry var) = do
     m <- readTVar var
     writeTVar var Map.empty
     pure (Map.elems m)
-  mapM_ abdClose drvs
+  mapM_ (\d -> abdClose d `catch` (\(_ :: SomeException) -> pure ())) drvs
 
 -- | Simple in-memory backend backed by an immutable or TVar user map.
 newInMemoryAuthBackend :: Map Text UserRecord -> AuthBackendDriver

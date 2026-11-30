@@ -22,6 +22,7 @@ module Airdash.Mux.Dedup
   , cancelDedup
   , cancelDedupWithToken
   , sweepDedup
+  , flushDedup
   , dedupEntryCount
   ) where
 
@@ -254,6 +255,12 @@ sweepDedup cache = do
         writeTVar var DedupShard {dsByKey = liveMap, dsByExpiry = liveSet}
         pure (Set.size expiredSet)
       pure (acc + removed)
+
+-- | Atomically clear all entries across every shard (e.g. on configuration hot-reload
+-- so cached replies cannot be replayed after secret or policy rotation).
+flushDedup :: DedupCache -> IO ()
+flushDedup cache =
+  atomically $ V.mapM_ (`writeTVar` emptyDedupShard) (dcShardsVec cache)
 
 -- | Return the current total number of entries stored across all shards.
 dedupEntryCount :: DedupCache -> IO Int

@@ -130,7 +130,7 @@ syncUpstreamPoolsWithTls mgr newDefs tlsMap = do
   oldMap <- readTVarIO var
   let newDefMap = Map.fromList [(udId d, d) | d <- newDefs]
       removed = Map.elems (Map.difference oldMap newDefMap)
-  rebuilt <-
+  rebuiltWithEvicted <-
     traverse
       ( \d ->
           case Map.lookup (udId d) oldMap of
@@ -144,16 +144,20 @@ syncUpstreamPoolsWithTls mgr newDefs tlsMap = do
                       atomically (writeTVar tlsVar (Right newParams))
                       retireStreamPoolSlots pool
                     Nothing -> pure ()
-                  pure (udId d, PoolRadSec d tlsVar pool)
-            Just existing | poolDef existing == d -> pure (udId d, existing)
+                  pure ((udId d, PoolRadSec d tlsVar pool), Nothing)
+            Just existing | poolDef existing == d -> pure ((udId d, existing), Nothing)
             Just existing -> do
-              closePool existing
-              (udId d,) <$> openPoolWithTls onDrop tlsMap d
-            Nothing -> (udId d,) <$> openPoolWithTls onDrop tlsMap d
+              newPool <- openPoolWithTls onDrop tlsMap d
+              pure ((udId d, newPool), Just existing)
+            Nothing -> do
+              newPool <- openPoolWithTls onDrop tlsMap d
+              pure ((udId d, newPool), Nothing)
       )
       newDefs
+  let rebuilt = map fst rebuiltWithEvicted
+      replaced = [p | (_, Just p) <- rebuiltWithEvicted]
   atomically $ writeTVar var (Map.fromList rebuilt)
-  mapM_ closePool removed
+  mapM_ closePool (removed <> replaced)
 
 -- | Send a single-shot request to the named upstream target with a millisecond timeout.
 sendToUpstream ::
