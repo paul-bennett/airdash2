@@ -18,6 +18,7 @@ module Airdash.Telemetry.OTLP
 
 import Control.Exception (SomeException, try)
 import Data.Aeson (Value, encode, object, (.=))
+import Data.ByteString qualified as BS
 import Data.CaseInsensitive qualified as CI
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -216,7 +217,24 @@ encodeAttr (k, v) =
     , "value" .= object ["stringValue" .= v]
     ]
 
--- | POST an OTLP/HTTP JSON payload to the given endpoint URL.
+-- | Maximum OTLP/HTTP response body size read before failing closed (64 KiB).
+maxOtlpResponseBytes :: Int
+maxOtlpResponseBytes = 65536
+
+drainBodyBounded :: Int -> BodyReader -> IO (Either Text ())
+drainBodyBounded limit reader = go 0
+  where
+    go total = do
+      chunk <- brRead reader
+      if BS.null chunk
+        then pure (Right ())
+        else
+          let nextTotal = total + BS.length chunk
+           in if nextTotal > limit
+                then pure (Left ("OTLP HTTP response body exceeded " <> T.pack (show limit) <> "-byte limit"))
+                else go nextTotal
+
+-- | POST an OTLP/HTTP JSON payload to the given endpoint URL with bounded response buffering.
 postOtlpJson :: Manager -> Text -> Map Text Text -> Value -> IO (Either Text Int)
 postOtlpJson mgr url extraHeaders payload = do
   eRes <- try $ do
@@ -231,10 +249,13 @@ postOtlpJson mgr url extraHeaders payload = do
             , requestBody = RequestBodyLBS (encode payload)
             , responseTimeout = responseTimeoutMicro 3_000_000
             }
-    resp <- httpLbs req mgr
-    pure (statusCode (responseStatus resp))
+    withResponse req mgr $ \resp -> do
+      let code = statusCode (responseStatus resp)
+      eDrain <- drainBodyBounded maxOtlpResponseBytes (responseBody resp)
+      pure (code, eDrain)
   case eRes of
     Left (ex :: SomeException) -> pure (Left (T.pack (show ex)))
-    Right code
+    Right (_, Left bodyErr) -> pure (Left bodyErr)
+    Right (code, Right ())
       | code >= 200 && code < 300 -> pure (Right code)
       | otherwise -> pure (Left ("OTLP HTTP status " <> T.pack (show code) <> " for " <> url))

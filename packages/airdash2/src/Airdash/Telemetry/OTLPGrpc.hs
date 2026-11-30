@@ -16,11 +16,15 @@ module Airdash.Telemetry.OTLPGrpc
   ( otlpTracesGrpcPath
   , otlpMetricsGrpcPath
   , otlpLogsGrpcPath
+  , h2MaxFrameSize
   , encodeOtlpTracesProto
   , encodeOtlpMetricsProto
   , encodeOtlpLogsProto
   , frameGrpcMessage
   , unframeGrpcMessage
+  , encodeH2DataFrames
+  , formatGrpcAuthority
+  , decodeHpackHeaders
   , parseGrpcEndpoint
   , postOtlpGrpc
   , postOtlpGrpcWithTls
@@ -305,6 +309,10 @@ parseGrpcEndpoint raw =
 
 -- RFC 9113 HTTP/2 Client Framing for Unary gRPC Export
 
+-- | RFC 9113 §6.5.2 mandatory default HTTP/2 @SETTINGS_MAX_FRAME_SIZE@ (16,384 octets).
+h2MaxFrameSize :: Int
+h2MaxFrameSize = 16384
+
 h2ClientPreface :: ByteString
 h2ClientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 
@@ -320,6 +328,34 @@ encodeH2Frame fType flags streamId payload =
           <> BB.word32BE (streamId .&. 0x7fffffff)
           <> BB.byteString payload
 
+-- | Fragment a gRPC message payload into one or more HTTP/2 @DATA@ frames, each
+-- strictly respecting the RFC 9113 16,384-byte default @SETTINGS_MAX_FRAME_SIZE@,
+-- setting @END_STREAM@ (@0x01@) only on the final frame.
+encodeH2DataFrames :: Word32 -> ByteString -> [ByteString]
+encodeH2DataFrames streamId payload
+  | BS.null payload = [encodeH2Frame 0x00 0x01 streamId BS.empty]
+  | otherwise = go payload
+  where
+    go bs
+      | BS.length bs <= h2MaxFrameSize = [encodeH2Frame 0x00 0x01 streamId bs]
+      | otherwise =
+          let (chunk, rest) = BS.splitAt h2MaxFrameSize bs
+           in encodeH2Frame 0x00 0x00 streamId chunk : go rest
+
+-- | Format the HTTP/2 @:authority@ pseudo-header for a gRPC target, bracketing
+-- literal IPv6 addresses per RFC 3986 §3.2.2 (e.g., @[::1]:4317@).
+formatGrpcAuthority :: String -> Int -> ByteString
+formatGrpcAuthority host port =
+  let formattedHost =
+        if ':' `elem` host && not ("[" `isPrefixOfStr` host)
+          then "[" <> host <> "]"
+          else host
+   in BS8.pack (formattedHost <> ":" <> show port)
+  where
+    isPrefixOfStr [] _ = True
+    isPrefixOfStr (x : xs) (y : ys) = x == y && isPrefixOfStr xs ys
+    isPrefixOfStr _ [] = False
+
 encodeHpackInt7 :: Int -> BB.Builder
 encodeHpackInt7 n
   | n < 127 = BB.word8 (fromIntegral n)
@@ -334,7 +370,7 @@ encodeHpackLiteralHeader name val =
 
 encodeGrpcRequestHeaders :: Bool -> String -> Int -> Text -> Map Text Text -> ByteString
 encodeGrpcRequestHeaders useTls host port path extraHeaders =
-  let authority = BS8.pack (host <> ":" <> show port)
+  let authority = formatGrpcAuthority host port
       schemeByte = if useTls then 0x87 else 0x86 -- Static HPACK index 7 (https) / 6 (http)
    in toStrict $
         BB.word8 0x83 -- :method POST (static index 3)
@@ -347,6 +383,279 @@ encodeGrpcRequestHeaders useTls host port path extraHeaders =
           <> foldMap
             (\(k, v) -> encodeHpackLiteralHeader (TE.encodeUtf8 (T.toLower k)) (TE.encodeUtf8 v))
             (Map.toList extraHeaders)
+
+-- RFC 7541 HPACK Response Header / Trailer Decoder
+
+hpackStaticTable :: [(ByteString, ByteString)]
+hpackStaticTable =
+  [ (":authority", "")
+  , (":method", "GET")
+  , (":method", "POST")
+  , (":path", "/")
+  , (":path", "/index.html")
+  , (":scheme", "http")
+  , (":scheme", "https")
+  , (":status", "200")
+  , (":status", "204")
+  , (":status", "206")
+  , (":status", "304")
+  , (":status", "400")
+  , (":status", "404")
+  , (":status", "500")
+  , ("accept-charset", "")
+  , ("accept-encoding", "gzip, deflate")
+  , ("accept-language", "")
+  , ("accept-ranges", "")
+  , ("accept", "")
+  , ("access-control-allow-origin", "")
+  , ("age", "")
+  , ("allow", "")
+  , ("authorization", "")
+  , ("cache-control", "")
+  , ("content-disposition", "")
+  , ("content-encoding", "")
+  , ("content-language", "")
+  , ("content-length", "")
+  , ("content-location", "")
+  , ("content-range", "")
+  , ("content-type", "")
+  , ("cookie", "")
+  , ("date", "")
+  , ("etag", "")
+  , ("expect", "")
+  , ("expires", "")
+  , ("from", "")
+  , ("host", "")
+  , ("if-match", "")
+  , ("if-modified-since", "")
+  , ("if-none-match", "")
+  , ("if-range", "")
+  , ("if-unmodified-since", "")
+  , ("last-modified", "")
+  , ("link", "")
+  , ("location", "")
+  , ("max-forwards", "")
+  , ("proxy-authenticate", "")
+  , ("proxy-authorization", "")
+  , ("range", "")
+  , ("referer", "")
+  , ("refresh", "")
+  , ("retry-after", "")
+  , ("server", "")
+  , ("set-cookie", "")
+  , ("strict-transport-security", "")
+  , ("transfer-encoding", "")
+  , ("user-agent", "")
+  , ("vary", "")
+  , ("via", "")
+  , ("www-authenticate", "")
+  ]
+
+-- | Decode an RFC 7541 HPACK header block fragment given the current dynamic table,
+-- returning the updated dynamic table and decoded @(name, value)@ pairs.
+decodeHpackHeaders ::
+  [(ByteString, ByteString)] ->
+  ByteString ->
+  Either Text ([(ByteString, ByteString)], [(ByteString, ByteString)])
+decodeHpackHeaders initDyn bs = go initDyn [] 0
+  where
+    total = BS.length bs
+
+    lookupTable dyn idx
+      | idx <= 0 = Left "HPACK index 0 out of range"
+      | idx <= length hpackStaticTable = Right (hpackStaticTable !! (idx - 1))
+      | otherwise =
+          let dynIdx = idx - length hpackStaticTable - 1
+           in if dynIdx < length dyn
+                then Right (dyn !! dynIdx)
+                else Left ("HPACK dynamic table index out of range: " <> T.pack (show idx))
+
+    decodeInt prefixBits off
+      | off >= total = Left "Truncated HPACK integer"
+      | otherwise =
+          let mask = (1 `shiftL` prefixBits) - 1
+              b0 = fromIntegral (BS.index bs off) :: Int
+              val0 = b0 .&. mask
+           in if val0 < mask
+                then Right (val0, off + 1)
+                else decodeMore val0 0 (off + 1)
+      where
+        decodeMore acc shiftAmt i
+          | i >= total = Left "Truncated HPACK varint"
+          | shiftAmt > 28 = Left "HPACK integer overflow"
+          | otherwise =
+              let b = fromIntegral (BS.index bs i) :: Int
+                  acc' = acc + ((b .&. 0x7f) `shiftL` shiftAmt)
+               in if b .&. 0x80 /= 0
+                    then decodeMore acc' (shiftAmt + 7) (i + 1)
+                    else Right (acc', i + 1)
+
+    decodeStr off
+      | off >= total = Left "Truncated HPACK string"
+      | otherwise = do
+          let huffman = (BS.index bs off .&. 0x80) /= 0
+          (strLen, off1) <- decodeInt 7 off
+          if off1 + strLen > total
+            then Left "Truncated HPACK string bytes"
+            else do
+              let raw = BS.take strLen (BS.drop off1 bs)
+              if not huffman
+                then Right (raw, off1 + strLen)
+                else case decodeHpackHuffmanAscii raw of
+                  Just txt -> Right (txt, off1 + strLen)
+                  Nothing -> Left "Unsupported HPACK Huffman symbol in response header"
+
+    go dyn acc off
+      | off == total = Right (dyn, reverse acc)
+      | otherwise =
+          let b = BS.index bs off
+           in if b .&. 0x80 /= 0
+                then do
+                  -- Indexed Header Field (1xxxxxxx)
+                  (idx, off1) <- decodeInt 7 off
+                  hdr <- lookupTable dyn idx
+                  go dyn (hdr : acc) off1
+                else
+                  if b .&. 0x40 /= 0
+                    then do
+                      -- Literal Header Field with Incremental Indexing (01xxxxxx)
+                      (nameIdx, off1) <- decodeInt 6 off
+                      (hdr, off2) <- decodeLiteral dyn nameIdx off1
+                      let dyn' = take 128 (hdr : dyn)
+                      go dyn' (hdr : acc) off2
+                    else
+                      if b .&. 0x20 /= 0
+                        then do
+                          -- Dynamic Table Size Update (001xxxxx)
+                          (_newMax, off1) <- decodeInt 5 off
+                          go dyn acc off1
+                        else do
+                          -- Literal Header Field without Indexing (0000xxxx) or Never Indexed (0001xxxx)
+                          (nameIdx, off1) <- decodeInt 4 off
+                          (hdr, off2) <- decodeLiteral dyn nameIdx off1
+                          go dyn (hdr : acc) off2
+
+    decodeLiteral dyn nameIdx off1 = do
+      (name, off2) <-
+        if nameIdx == 0
+          then decodeStr off1
+          else do
+            (n, _) <- lookupTable dyn nameIdx
+            Right (n, off1)
+      (val, off3) <- decodeStr off2
+      Right ((name, val), off3)
+
+-- | Minimal RFC 7541 Appendix B Huffman decoder covering the common ASCII header
+-- alphabet (digits, lowercase/uppercase letters, punctuation) used by gRPC/HTTP2
+-- status and error headers.
+decodeHpackHuffmanAscii :: ByteString -> Maybe ByteString
+decodeHpackHuffmanAscii bs = BS.pack <$> go 0 (0 :: Int) 0
+  where
+    totalBits = BS.length bs * 8
+
+    bitAt pos =
+      let byteIdx = pos `shiftR` 3
+          bitIdx = 7 - (pos .&. 7)
+       in (fromIntegral (BS.index bs byteIdx) `shiftR` bitIdx) .&. 1
+
+    go pos curCode curLen
+      | pos == totalBits =
+          if curLen == 0
+            then Just []
+            else
+              -- RFC 7541 §5.2: trailing padding must be <= 7 bits of all 1s
+              let allOnes = (1 `shiftL` curLen) - 1
+               in if curLen <= 7 && curCode == allOnes then Just [] else Nothing
+      | curLen > 8 = Nothing
+      | otherwise =
+          let nextCode = (curCode `shiftL` 1) .|. bitAt pos
+              nextLen = curLen + 1
+           in case Map.lookup (nextLen, nextCode) hpackHuffmanTable of
+                Just sym -> (sym :) <$> go (pos + 1) 0 0
+                Nothing -> go (pos + 1) nextCode nextLen
+
+hpackHuffmanTable :: Map (Int, Int) Word8
+hpackHuffmanTable =
+  Map.fromList
+    [ -- RFC 7541 Appendix B 5-bit codes
+      ((5, 0x00), 48) -- '0'
+    , ((5, 0x01), 49) -- '1'
+    , ((5, 0x02), 50) -- '2'
+    , ((5, 0x03), 97) -- 'a'
+    , ((5, 0x04), 99) -- 'c'
+    , ((5, 0x05), 101) -- 'e'
+    , ((5, 0x06), 105) -- 'i'
+    , ((5, 0x07), 111) -- 'o'
+    , ((5, 0x08), 115) -- 's'
+    , ((5, 0x09), 116) -- 't'
+    -- RFC 7541 Appendix B 6-bit codes
+    , ((6, 0x14), 32) -- ' '
+    , ((6, 0x15), 37) -- '%'
+    , ((6, 0x16), 45) -- '-'
+    , ((6, 0x17), 46) -- '.'
+    , ((6, 0x18), 47) -- '/'
+    , ((6, 0x19), 51) -- '3'
+    , ((6, 0x1a), 52) -- '4'
+    , ((6, 0x1b), 53) -- '5'
+    , ((6, 0x1c), 54) -- '6'
+    , ((6, 0x1d), 55) -- '7'
+    , ((6, 0x1e), 56) -- '8'
+    , ((6, 0x1f), 57) -- '9'
+    , ((6, 0x20), 61) -- '='
+    , ((6, 0x21), 65) -- 'A'
+    , ((6, 0x22), 95) -- '_'
+    , ((6, 0x23), 98) -- 'b'
+    , ((6, 0x24), 100) -- 'd'
+    , ((6, 0x25), 102) -- 'f'
+    , ((6, 0x26), 103) -- 'g'
+    , ((6, 0x27), 104) -- 'h'
+    , ((6, 0x28), 108) -- 'l'
+    , ((6, 0x29), 109) -- 'm'
+    , ((6, 0x2a), 110) -- 'n'
+    , ((6, 0x2b), 112) -- 'p'
+    , ((6, 0x2c), 114) -- 'r'
+    , ((6, 0x2d), 117) -- 'u'
+    -- RFC 7541 Appendix B 7-bit codes
+    , ((7, 0x5c), 58) -- ':'
+    , ((7, 0x5d), 66) -- 'B'
+    , ((7, 0x5e), 67) -- 'C'
+    , ((7, 0x5f), 68) -- 'D'
+    , ((7, 0x60), 69) -- 'E'
+    , ((7, 0x61), 70) -- 'F'
+    , ((7, 0x62), 71) -- 'G'
+    , ((7, 0x63), 72) -- 'H'
+    , ((7, 0x64), 73) -- 'I'
+    , ((7, 0x65), 74) -- 'J'
+    , ((7, 0x66), 75) -- 'K'
+    , ((7, 0x67), 76) -- 'L'
+    , ((7, 0x68), 77) -- 'M'
+    , ((7, 0x69), 78) -- 'N'
+    , ((7, 0x6a), 79) -- 'O'
+    , ((7, 0x6b), 80) -- 'P'
+    , ((7, 0x6c), 81) -- 'Q'
+    , ((7, 0x6d), 82) -- 'R'
+    , ((7, 0x6e), 83) -- 'S'
+    , ((7, 0x6f), 84) -- 'T'
+    , ((7, 0x70), 85) -- 'U'
+    , ((7, 0x71), 86) -- 'V'
+    , ((7, 0x72), 87) -- 'W'
+    , ((7, 0x73), 89) -- 'Y'
+    , ((7, 0x74), 106) -- 'j'
+    , ((7, 0x75), 107) -- 'k'
+    , ((7, 0x76), 113) -- 'q'
+    , ((7, 0x77), 118) -- 'v'
+    , ((7, 0x78), 119) -- 'w'
+    , ((7, 0x79), 120) -- 'x'
+    , ((7, 0x7a), 121) -- 'y'
+    , ((7, 0x7b), 122) -- 'z'
+    -- RFC 7541 Appendix B 8-bit codes
+    , ((8, 0xf8), 38) -- '&'
+    , ((8, 0xf9), 42) -- '*'
+    , ((8, 0xfa), 44) -- ','
+    , ((8, 0xfb), 59) -- ';'
+    , ((8, 0xfc), 88) -- 'X'
+    , ((8, 0xfd), 90) -- 'Z'
+    ]
 
 openGrpcStream :: Maybe TlsConfig -> Bool -> String -> Int -> IO (Either Text ByteStream)
 openGrpcStream mTls useTls host port = do
@@ -410,6 +719,25 @@ readH2Frame bs = do
             Left err -> pure (Left err)
             Right payload -> pure (Right (fType, fFlags, streamId, payload))
 
+stripHeadersFrameOverhead :: Word8 -> ByteString -> Either Text ByteString
+stripHeadersFrameOverhead flags payload = do
+  (padLen, rest1) <-
+    if flags .&. 0x08 /= 0
+      then case BS.uncons payload of
+        Nothing -> Left "Truncated padded HTTP/2 HEADERS frame"
+        Just (p, r) -> Right (fromIntegral p, r)
+      else Right (0 :: Int, payload)
+  rest2 <-
+    if flags .&. 0x20 /= 0
+      then
+        if BS.length rest1 < 5
+          then Left "Truncated PRIORITY field in HTTP/2 HEADERS frame"
+          else Right (BS.drop 5 rest1)
+      else Right rest1
+  if padLen > BS.length rest2
+    then Left "Invalid HTTP/2 HEADERS padding length"
+    else Right (BS.take (BS.length rest2 - padLen) rest2)
+
 -- | Send a binary proto3 OTLP payload via unary HTTP/2 gRPC POST to the given
 -- collector endpoint (@http://host:4317@ for @h2c@ or @https://host:4317@ for TLS ALPN @h2@),
 -- using system CA verification for @https://@.
@@ -417,7 +745,8 @@ postOtlpGrpc :: Text -> Text -> Map Text Text -> ByteString -> IO (Either Text I
 postOtlpGrpc = postOtlpGrpcWithTls Nothing
 
 -- | Like 'postOtlpGrpc', using optional custom CA / mTLS 't:TlsConfig' for @https://@ endpoints.
--- Returns @Right 0@ on gRPC @OK@ status, or @Left err@ on transport/protocol error.
+-- Fragments @DATA@ frames to <= 16,384 octets per RFC 9113 and validates both HTTP @:status == 200@
+-- and @grpc-status == 0@ from response headers/trailers.
 postOtlpGrpcWithTls :: Maybe TlsConfig -> Text -> Text -> Map Text Text -> ByteString -> IO (Either Text Int)
 postOtlpGrpcWithTls mTls endpoint grpcPath extraHeaders protoPayload =
   case parseGrpcEndpoint endpoint of
@@ -433,17 +762,39 @@ postOtlpGrpcWithTls mTls endpoint grpcPath extraHeaders protoPayload =
                 let settingsFrame = encodeH2Frame 0x04 0x00 0 BS.empty
                     hdrBlock = encodeGrpcRequestHeaders useTls host port grpcPath extraHeaders
                     headersFrame = encodeH2Frame 0x01 0x04 1 hdrBlock -- END_HEADERS
-                    dataFrame = encodeH2Frame 0x00 0x01 1 (frameGrpcMessage protoPayload) -- END_STREAM
-                bsWriteAll stream (h2ClientPreface <> settingsFrame <> headersFrame <> dataFrame)
+                    dataFrames = encodeH2DataFrames 1 (frameGrpcMessage protoPayload)
+                bsWriteAll stream (BS.concat ([h2ClientPreface, settingsFrame, headersFrame] <> dataFrames))
               case eSend of
                 Left (ex :: SomeException) -> pure (Left ("OTLP/gRPC write failed: " <> T.pack (show ex)))
-                Right () -> waitStream1End stream
+                Right () -> waitStream1End stream [] [] Nothing False
       case mRes of
         Nothing -> pure (Left ("OTLP/gRPC request timed out for " <> endpoint))
         Just res -> pure res
   where
-    waitStream1End :: ByteStream -> IO (Either Text Int)
-    waitStream1End stream = do
+    validateGrpcStatus :: [(ByteString, ByteString)] -> Either Text Int
+    validateGrpcStatus hdrs =
+      let mHttpStatus = lookup ":status" (reverse hdrs)
+          mGrpcStatus = lookup "grpc-status" (reverse hdrs)
+          mGrpcMsg = lookup "grpc-message" (reverse hdrs)
+       in case mHttpStatus of
+            Nothing -> Left "OTLP/gRPC response missing :status header"
+            Just st | st /= "200" -> Left ("OTLP/gRPC HTTP status " <> TE.decodeUtf8Lenient st)
+            Just _ ->
+              case mGrpcStatus of
+                Nothing -> Left "OTLP/gRPC response missing grpc-status trailer"
+                Just "0" -> Right 0
+                Just gs ->
+                  let msgSuffix = maybe "" (\m -> " (" <> TE.decodeUtf8Lenient m <> ")") mGrpcMsg
+                   in Left ("OTLP/gRPC error grpc-status=" <> TE.decodeUtf8Lenient gs <> msgSuffix)
+
+    waitStream1End ::
+      ByteStream ->
+      [(ByteString, ByteString)] ->
+      [(ByteString, ByteString)] ->
+      Maybe ByteString ->
+      Bool ->
+      IO (Either Text Int)
+    waitStream1End stream dynTable seenHdrs mPendingHdrBlock sawEndStream = do
       eTryFrame <- try (readH2Frame stream)
       case eTryFrame of
         Left (ex :: SomeException) -> pure (Left ("OTLP/gRPC read error: " <> T.pack (show ex)))
@@ -455,20 +806,52 @@ postOtlpGrpcWithTls mTls endpoint grpcPath extraHeaders protoPayload =
               if fFlags .&. 0x01 == 0
                 then bsWriteAll stream (encodeH2Frame 0x04 0x01 0 BS.empty) `catch` (\(_ :: SomeException) -> pure ())
                 else pure ()
-              waitStream1End stream
+              waitStream1End stream dynTable seenHdrs mPendingHdrBlock sawEndStream
             -- PING: reply with PING ACK
             0x06 -> do
               if fFlags .&. 0x01 == 0 && BS.length payload == 8
                 then bsWriteAll stream (encodeH2Frame 0x06 0x01 0 payload) `catch` (\(_ :: SomeException) -> pure ())
                 else pure ()
-              waitStream1End stream
+              waitStream1End stream dynTable seenHdrs mPendingHdrBlock sawEndStream
             -- RST_STREAM on stream 1
             0x03 | streamId == 1 ->
               pure (Left "OTLP/gRPC server sent RST_STREAM")
             -- GOAWAY
             0x07 ->
               pure (Left "OTLP/gRPC server sent GOAWAY")
-            -- HEADERS or DATA on stream 1 with END_STREAM
-            _ | streamId == 1 && (fFlags .&. 0x01 /= 0) ->
-              pure (Right 0)
-            _ -> waitStream1End stream
+            -- HEADERS on stream 1
+            0x01 | streamId == 1 ->
+              case stripHeadersFrameOverhead fFlags payload of
+                Left err -> pure (Left err)
+                Right frag ->
+                  let endHdrs = fFlags .&. 0x04 /= 0
+                      endStream = sawEndStream || (fFlags .&. 0x01 /= 0)
+                   in if endHdrs
+                        then case decodeHpackHeaders dynTable frag of
+                          Left err -> pure (Left ("OTLP/gRPC HPACK decode failed: " <> err))
+                          Right (dyn', decoded) ->
+                            let allHdrs = seenHdrs <> decoded
+                             in if endStream
+                                  then pure (validateGrpcStatus allHdrs)
+                                  else waitStream1End stream dyn' allHdrs Nothing False
+                        else waitStream1End stream dynTable seenHdrs (Just frag) endStream
+            -- CONTINUATION on stream 1
+            0x09 | streamId == 1 ->
+              case mPendingHdrBlock of
+                Nothing -> pure (Left "Unexpected HTTP/2 CONTINUATION frame")
+                Just accFrag ->
+                  let fullFrag = accFrag <> payload
+                      endHdrs = fFlags .&. 0x04 /= 0
+                   in if endHdrs
+                        then case decodeHpackHeaders dynTable fullFrag of
+                          Left err -> pure (Left ("OTLP/gRPC HPACK decode failed: " <> err))
+                          Right (dyn', decoded) ->
+                            let allHdrs = seenHdrs <> decoded
+                             in if sawEndStream
+                                  then pure (validateGrpcStatus allHdrs)
+                                  else waitStream1End stream dyn' allHdrs Nothing False
+                        else waitStream1End stream dynTable seenHdrs (Just fullFrag) sawEndStream
+            -- DATA on stream 1 with END_STREAM
+            0x00 | streamId == 1 && (fFlags .&. 0x01 /= 0) ->
+              pure (validateGrpcStatus seenHdrs)
+            _ -> waitStream1End stream dynTable seenHdrs mPendingHdrBlock sawEndStream

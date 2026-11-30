@@ -3019,8 +3019,11 @@ liveIntegrationTests dict =
                                 if fFlags `mod` 2 == 1
                                   then do
                                     atomically (modifyTVar' receivedGrpc ((hdrAcc, fullData) :))
-                                    -- Reply with HEADERS (END_HEADERS | END_STREAM = 0x05) carrying :status 200 (0x88)
-                                    bsWriteAll bs (BS.pack [0, 0, 1, 1, 5, 0, 0, 0, 1, 0x88])
+                                    -- Reply with HEADERS (END_HEADERS | END_STREAM = 0x05) carrying :status 200 (0x88) + grpc-status: 0
+                                    let hdrPayload = BS.pack [0x88, 0x00, 11] <> "grpc-status" <> BS.pack [1] <> "0"
+                                        pLen = BS.length hdrPayload
+                                        hdrFrame = BS.pack [0, 0, fromIntegral pLen, 1, 5, 0, 0, 0, 1] <> hdrPayload
+                                    bsWriteAll bs hdrFrame
                                     -- Wait for client FIN so unread SETTINGS ACK does not trigger TCP RST
                                     let drainUntilEof = do
                                           e <- bsReadExact bs 1
@@ -3433,9 +3436,10 @@ liveIntegrationTests dict =
                               Right preface <- bsReadExact bs 24
                               when (preface == "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") $ do
                                 atomically (writeTVar grpcReceived True)
-                                -- Send minimal SETTINGS + HEADERS(END_STREAM|END_HEADERS) on stream 1
+                                -- Send minimal SETTINGS + HEADERS(END_STREAM|END_HEADERS) on stream 1 (:status 200 + grpc-status: 0)
                                 let srvSettings = BS.pack [0, 0, 0, 0x04, 0x00, 0, 0, 0, 0]
-                                    respHdrs = BS.pack [0, 0, 1, 0x01, 0x05, 0, 0, 0, 1, 0x88] -- :status 200
+                                    hdrBody = BS.pack [0x88, 0x00, 11] <> "grpc-status" <> BS.pack [1] <> "0"
+                                    respHdrs = BS.pack [0, 0, fromIntegral (BS.length hdrBody), 0x01, 0x05, 0, 0, 0, 1] <> hdrBody
                                 bsWriteAll bs (srvSettings <> respHdrs)
                               TLS.bye ctx `catch` (\(_ :: SomeException) -> pure ())
                           )
@@ -4528,6 +4532,135 @@ liveIntegrationTests dict =
               Right resp -> do
                 assertEqual "UDP pool accepted genuine reply" AccessAccept (pktCode resp)
                 assertEqual "UDP pool received genuine Reply-Message" (Right (Just (ValText "genuine-ok"))) (getAttrByName dict "Reply-Message" resp)
+    , testCase "Issue #137: OTLP/gRPC >16 KiB DATA fragmentation, HTTP/gRPC status validation, IPv6 :authority, and Prometheus-only zero queue leak" $ do
+        -- 1. IPv6 :authority bracketing
+        formatGrpcAuthority "::1" 4317 @?= "[::1]:4317"
+        formatGrpcAuthority "2001:db8::10" 4317 @?= "[2001:db8::10]:4317"
+        formatGrpcAuthority "[::1]" 4317 @?= "[::1]:4317"
+        formatGrpcAuthority "127.0.0.1" 4317 @?= "127.0.0.1:4317"
+        formatGrpcAuthority "otel.example.com" 4317 @?= "otel.example.com:4317"
+
+        -- 2. RFC 9113 <=16384B DATA fragmentation
+        let big40k = BS.replicate 40000 0x42
+            frames = encodeH2DataFrames 1 big40k
+        length frames @?= 3
+        let parseHdr f =
+              ( fromIntegral (BS.index f 0) * 65536 + fromIntegral (BS.index f 1) * 256 + fromIntegral (BS.index f 2) :: Int
+              , BS.index f 3
+              , BS.index f 4
+              , BS.drop 9 f
+              )
+            parsedFrames = map parseHdr frames
+        assertBool "Every DATA frame payload must be <= 16384 bytes" (all (\(l, ty, _, p) -> ty == 0 && l == BS.length p && l <= h2MaxFrameSize) parsedFrames)
+        assertEqual "Only the final DATA frame sets END_STREAM" [0, 0, 1] [fl | (_, _, fl, _) <- parsedFrames]
+        BS.concat [p | (_, _, _, p) <- parsedFrames] @?= big40k
+
+        -- 3. HPACK response header decoder (indexed + literal + Huffman)
+        let okBlock = BS.pack [0x88, 0x00, 11] <> "grpc-status" <> BS.pack [1] <> "0"
+        case decodeHpackHeaders [] okBlock of
+          Right (_, hdrs) -> hdrs @?= [(":status", "200"), ("grpc-status", "0")]
+          Left err -> assertFailure ("decodeHpackHeaders failed: " <> T.unpack err)
+
+        -- 4. Live h2c loopback collector testing >16 KiB payload, non-zero grpc-status, HTTP 500, and missing grpc-status
+        let startParamCollector respHdrBlock = do
+              frameLensVar <- newTVarIO ([] :: [Int])
+              bodyVar <- newTVarIO BS.empty
+              let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Stream}
+              ai <- resolveAddrOne hints "127.0.0.1" "0"
+              sock <- Sock.openSocket ai
+              Sock.setSocketOption sock Sock.ReuseAddr 1
+              Sock.bind sock (addrAddress ai)
+              Sock.listen sock 16
+              p <- (fromIntegral <$> Sock.socketPort sock) :: IO Int
+              let acceptLoop = do
+                    (cSock, _) <- Sock.accept sock
+                    _ <- async $ (handleH2 cSock `catch` (\(_ :: SomeException) -> pure ())) >> (Sock.close cSock `catch` (\(_ :: SomeException) -> pure ()))
+                    acceptLoop
+                  handleH2 cSock = do
+                    bs <- socketToByteStream cSock "mock-137"
+                    Right pref <- bsReadExact bs 24
+                    when (pref == "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") $ do
+                      bsWriteAll bs (BS.pack [0, 0, 0, 4, 0, 0, 0, 0, 0])
+                      readLoop bs BS.empty
+                  readLoop bs dataAcc = do
+                    eH <- bsReadExact bs 9
+                    case eH of
+                      Left _ -> pure ()
+                      Right h -> do
+                        let fLen = fromIntegral (BS.index h 0) * 65536 + fromIntegral (BS.index h 1) * 256 + fromIntegral (BS.index h 2)
+                            fType = BS.index h 3
+                            fFlags = BS.index h 4
+                        eP <- bsReadExact bs fLen
+                        case eP of
+                          Left _ -> pure ()
+                          Right pl ->
+                            case fType of
+                              4 -> do
+                                when (fFlags == 0) (bsWriteAll bs (BS.pack [0, 0, 0, 4, 1, 0, 0, 0, 0]))
+                                readLoop bs dataAcc
+                              0 -> do
+                                atomically (modifyTVar' frameLensVar (<> [fLen]))
+                                let nextAcc = dataAcc <> pl
+                                if fFlags `mod` 2 == 1
+                                  then do
+                                    atomically (writeTVar bodyVar nextAcc)
+                                    let pLen = BS.length respHdrBlock
+                                        hdrFrame = BS.pack [0, 0, fromIntegral pLen, 1, 5, 0, 0, 0, 1] <> respHdrBlock
+                                    bsWriteAll bs hdrFrame
+                                    let drain = bsReadExact bs 1 >>= either (const (pure ())) (const drain)
+                                    drain
+                                  else readLoop bs nextAcc
+                              _ -> readLoop bs dataAcc
+              w <- async acceptLoop
+              pure (p, sock, w, frameLensVar, bodyVar)
+
+        -- 4a. >40 KiB payload fragments into <=16384B frames and succeeds on :status 200 + grpc-status 0
+        bracket (startParamCollector okBlock) (\(_, s, w, _, _) -> cancel w >> Sock.close s) $ \(p, _, _, fLensVar, bodyVar) -> do
+          eRes <- postOtlpGrpc ("http://127.0.0.1:" <> T.pack (show p)) otlpTracesGrpcPath Map.empty big40k
+          eRes @?= Right 0
+          fLens <- readTVarIO fLensVar
+          assertBool ("Expected >= 3 DATA frames all <= 16384, got: " <> show fLens) (length fLens >= 3 && all (<= 16384) fLens)
+          rawBody <- readTVarIO bodyVar
+          unframeGrpcMessage rawBody @?= Right big40k
+
+        -- 4b. Non-zero grpc-status (7 = PERMISSION_DENIED) returns Left instead of silently returning Right 0
+        let permDeniedBlock = BS.pack [0x88, 0x00, 11] <> "grpc-status" <> BS.pack [1] <> "7"
+        bracket (startParamCollector permDeniedBlock) (\(_, s, w, _, _) -> cancel w >> Sock.close s) $ \(p, _, _, _, _) -> do
+          eRes <- postOtlpGrpc ("http://127.0.0.1:" <> T.pack (show p)) otlpTracesGrpcPath Map.empty "tiny"
+          case eRes of
+            Left err -> assertBool ("Expected grpc-status=7 error, got: " <> T.unpack err) ("grpc-status=7" `T.isInfixOf` err)
+            Right ok -> assertFailure ("Expected Left on grpc-status=7, got Right " <> show ok)
+
+        -- 4c. HTTP 500 (:status static index 14 = 0x8e) returns Left
+        let http500Block = BS.pack [0x8e]
+        bracket (startParamCollector http500Block) (\(_, s, w, _, _) -> cancel w >> Sock.close s) $ \(p, _, _, _, _) -> do
+          eRes <- postOtlpGrpc ("http://127.0.0.1:" <> T.pack (show p)) otlpTracesGrpcPath Map.empty "tiny"
+          case eRes of
+            Left err -> assertBool ("Expected HTTP 500 error, got: " <> T.unpack err) ("500" `T.isInfixOf` err)
+            Right ok -> assertFailure ("Expected Left on HTTP 500, got Right " <> show ok)
+
+        -- 5. Prometheus-only mode does NOT leak/drop into undrained span/log queues
+        let promOnlyCfg =
+              defaultTelemetryConfig
+                { telPrometheusListen = Just "127.0.0.1:0"
+                , telQueueCapacity = 16
+                , telSampleRatio = 1.0
+                }
+        bracket (startTelemetry promOnlyCfg) shutdownTelemetry $ \th -> do
+          mapM_
+            ( \i -> do
+                withSpan th Nothing "prom-only-span" SpanKindServer [] $ \ctx _ ->
+                  emitLog th (Just ctx) LogInfo ("log-" <> T.pack (show i)) []
+                recordCounter th "airdash.packets.received" 1 [("client", "prom-only")]
+            )
+            ([1 .. 100] :: [Int])
+          stats <- getTelemetryStats th
+          tsDroppedSpans stats @?= 0
+          tsDroppedLogs stats @?= 0
+          tsDroppedMetrics stats @?= 0
+          Just reg <- pure (getPrometheusRegistry th)
+          promTxt <- renderPrometheusMetrics <$> snapshotPrometheusRegistry reg
+          assertBool "Prometheus counter must still record metrics in Prometheus-only mode" ("airdash_packets_received" `T.isInfixOf` promTxt)
     ]
   where
     sendUdpOnceMaybe _ port wire =

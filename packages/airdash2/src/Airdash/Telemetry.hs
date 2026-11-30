@@ -330,6 +330,8 @@ startChildSpanContext parent = do
 
 -- | Execute an action inside an OpenTelemetry span.
 -- Supports always-sample-on-error and never blocks the RADIUS hot path.
+-- Short-circuits without CSPRNG ID allocation or queue writes when no batch sink is active
+-- (e.g., Prometheus-only mode).
 withSpan ::
   TelemetryHandle ->
   Maybe SpanContext ->
@@ -339,7 +341,7 @@ withSpan ::
   (SpanContext -> TVar [(Text, Text)] -> IO a) ->
   IO a
 withSpan th mParent name kind initAttrs action
-  | thNoop th = do
+  | thNoop th || maybe True (const False) (thFlusher th) = do
       let dummyCtx = SpanContext (TraceId "") (SpanId "") False
       attrsVar <- newTVarIO initAttrs
       action dummyCtx attrsVar
@@ -409,9 +411,10 @@ recordHistogram th name val attrs
       emitMetricPoint th (MetricPoint name MetricHistogram val ts attrs)
 
 -- | Enqueue a structured log record optionally correlated with an active 't:SpanContext'.
+-- Short-circuits when no batch sink is active (e.g., Prometheus-only mode).
 emitLog :: TelemetryHandle -> Maybe SpanContext -> LogLevel -> Text -> [(Text, Text)] -> IO ()
 emitLog th mCtx lvl body attrs
-  | thNoop th = pure ()
+  | thNoop th || maybe True (const False) (thFlusher th) = pure ()
   | otherwise = do
       ts <- currentEpochNanos
       let rec =
