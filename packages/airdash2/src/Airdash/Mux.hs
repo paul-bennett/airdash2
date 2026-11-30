@@ -58,7 +58,7 @@ import Text.Printf (printf)
 import Airdash.Auth.Backend (AuthBackendDriver (..), BackendRegistry, lookupBackend)
 import Airdash.Mux.ChallengePin (ChallengePinCache, insertChallengePinForClient, lookupChallengePinForClient)
 import Airdash.Policy
-import Airdash.Retransmit (applyAcctDelayTime)
+import Airdash.Retransmit (RetransmitPolicy (..), applyAcctDelayTime)
 import Airdash.StatusServer (HealthTracker, getTargetHealth)
 import Airdash.Telemetry
 import Airdash.Telemetry.Prometheus (packetCodeMetricLabel)
@@ -365,15 +365,23 @@ realizeDecision dict upMap mr ctx spanCtx req decision = do
             avpsWithPs = echoInboundProxyState dict req avps
         pure (Just (finalizeResponse dict secret reqAuth needMa (Packet code (pktId req) reqAuth avpsWithPs)))
       DecisionReject avps -> do
-        let code =
-              case pktCode req of
-                DisconnectRequest -> DisconnectNak
-                CoARequest -> CoANak
-                _ -> AccessReject
-            avpsWithPs = echoInboundProxyState dict req avps
-        when (code == AccessReject && secRejectDelayMs secCfg > 0) $
-          threadDelay (secRejectDelayMs secCfg * 1000)
-        pure (Just (finalizeResponse dict secret reqAuth needMa (Packet code (pktId req) reqAuth avpsWithPs)))
+        case pktCode req of
+          DisconnectRequest -> do
+            let avpsWithPs = echoInboundProxyState dict req avps
+            pure (Just (finalizeResponse dict secret reqAuth needMa (Packet DisconnectNak (pktId req) reqAuth avpsWithPs)))
+          CoARequest -> do
+            let avpsWithPs = echoInboundProxyState dict req avps
+            pure (Just (finalizeResponse dict secret reqAuth needMa (Packet CoANak (pktId req) reqAuth avpsWithPs)))
+          AccessRequest -> do
+            let avpsWithPs = echoInboundProxyState dict req avps
+            when (secRejectDelayMs secCfg > 0) $
+              threadDelay (secRejectDelayMs secCfg * 1000)
+            pure (Just (finalizeResponse dict secret reqAuth needMa (Packet AccessReject (pktId req) reqAuth avpsWithPs)))
+          _ -> do
+            -- Per RFC 2866, Accounting-Request has no reject reply code; drop silently.
+            emitLog (mrTelemetry mr) (Just spanCtx) LogDebug ("Suppressed invalid reject reply for " <> reqCodeTxt) []
+            recordCounter (mrTelemetry mr) "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "policy_reject")]
+            pure Nothing
       DecisionRespond customPkt -> do
         let avpsWithPs = echoInboundProxyState dict req (pktAvps customPkt)
             fixedPkt = customPkt {pktId = pktId req, pktAvps = avpsWithPs}
@@ -622,7 +630,7 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
       eResp <-
         sendToUpstreamWithRetransmit (mrPoolMgr mr) tid retxPolicy onAttempt (\pid elapsedSec -> do
           let pktForAttempt =
-                if elapsedSec > 0
+                if elapsedSec > 0 && rpUpdateAcctDelayTime retxPolicy
                   then applyAcctDelayTime dict (fromIntegral elapsedSec) (pktWithProxy {pktId = pid})
                   else pktWithProxy {pktId = pid}
           eRekeyed <- rekeyRequest dict clientSec clientReqAuth upSec upReqAuth pktForAttempt

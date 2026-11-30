@@ -33,7 +33,9 @@ import Network.ProtoDict.Types (AttrDef (..), AttrFlags (..), Dictionary, Encryp
 import Network.Radius'.Attribute
   ( addAttrByName
   , deleteAttrByName
+  , formatAttrValue
   , getAttrByName
+  , getAttrsByName
   , parseAttrValueText
   , setAttrByName
   )
@@ -124,8 +126,8 @@ evalPredicate dict ctx pkt = go
     go (PredAttrPresent aName) =
       either (const False) (/= Nothing) (getAttrByName dict aName pkt)
     go (PredAttrEquals aName expected) =
-      case getAttrByName dict aName pkt of
-        Right (Just av) -> attrValueMatchesText dict aName expected av
+      case getAttrsByName dict aName pkt of
+        Right vals -> any (attrValueMatchesText dict aName expected) vals
         _ -> False
     go (PredAnd a b) = go a && go b
     go (PredOr a b) = go a || go b
@@ -149,8 +151,13 @@ attrValueMatchesText dict aName expected av =
       T.pack (show w) == expected
         || lookupValueNumber aName expected dict == Just (fromIntegral w)
     ValIPv4 (IPv4 w) -> formatIPv4 w == expected
-    ValTagged _ inner -> attrValueMatchesText dict aName expected inner
-    _ -> T.pack (show av) == expected
+    ValIPv6 ip6 ->
+      formatAttrValue dict aName av == expected
+        || parseIPv6 expected == Just ip6
+    ValTagged _ inner ->
+      formatAttrValue dict aName av == expected
+        || attrValueMatchesText dict aName expected inner
+    _ -> formatAttrValue dict aName av == expected
 
 -- | Apply a single 'AttrTransform' to a RADIUS 't:Packet'.
 applyTransform :: Dictionary -> AttrTransform -> Packet -> Packet

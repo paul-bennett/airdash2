@@ -32,41 +32,49 @@ import Data.Text.Encoding qualified as TE
 import Data.Word (Word8)
 import Network.ProtoDict.Compile (lookupByName)
 import Network.ProtoDict.Types (AttrDef (..), AttrOid (..), Dictionary)
-import Network.Radius'.Crypto (constTimeEq, getDecryptedAttr, md5)
+import Network.Radius'.Crypto (constTimeEq, getDecryptedAttrs, md5)
 import Network.Radius'.Types
 import Numeric (showHex)
 
--- | Decrypt and extract the cleartext PAP @User-Password@ (Attr 2) from an
+-- | Decrypt and extract the single cleartext PAP @User-Password@ (Attr 2) from an
 -- @Access-Request@ packet using the dictionary and client 't:SharedSecret'.
+-- Returns @Right Nothing@ for non-@Access-Request@ packets and fails closed on
+-- duplicate @User-Password@ attributes.
 extractPapPassword ::
   Dictionary ->
   SharedSecret ->
   Packet ->
   Either CryptoError (Maybe ByteString)
-extractPapPassword dict secret pkt =
-  let oid =
-        case lookupByName "User-Password" dict of
-          Just def -> adOid def
-          Nothing -> StandardAttr 2
-   in case getDecryptedAttr dict oid secret (pktAuthenticator pkt) pkt of
-        Left (CodecCryptoError ce) -> Left ce
-        Left other -> Left (CryptoCodecError (T.pack (show other)))
-        Right Nothing -> Right Nothing
-        Right (Just (_, plain)) -> Right (Just plain)
+extractPapPassword dict secret pkt
+  | pktCode pkt /= AccessRequest = Right Nothing
+  | otherwise =
+      let oid =
+            case lookupByName "User-Password" dict of
+              Just def -> adOid def
+              Nothing -> StandardAttr 2
+       in case getDecryptedAttrs dict oid secret (pktAuthenticator pkt) pkt of
+            Left (CodecCryptoError ce) -> Left ce
+            Left other -> Left (CryptoCodecError (T.pack (show other)))
+            Right [] -> Right Nothing
+            Right [(_, plain)] -> Right (Just plain)
+            Right _ -> Left (CryptoCodecError "Duplicate User-Password attribute in Access-Request")
 
 -- | Pure RFC 2865 §5.2 PAP verification against an expected cleartext password
--- using constant-time equality.
+-- using constant-time equality. Requires @Access-Request@ packet code and at most
+-- one @User-Password@ attribute.
 verifyPap ::
   Dictionary ->
   SharedSecret ->
   Packet ->
   ByteString ->
   Either CryptoError Bool
-verifyPap dict secret pkt expectedPlain = do
-  mPlain <- extractPapPassword dict secret pkt
-  pure $ case mPlain of
-    Nothing -> False
-    Just provided -> constTimeEq provided expectedPlain
+verifyPap dict secret pkt expectedPlain
+  | pktCode pkt /= AccessRequest = Right False
+  | otherwise = do
+      mPlain <- extractPapPassword dict secret pkt
+      pure $ case mPlain of
+        Nothing -> False
+        Just provided -> constTimeEq provided expectedPlain
 
 -- | Compute the 16-byte MD5 CHAP response per RFC 2865 §5.3:
 -- @MD5(CHAP-Ident || secret || CHAP-Challenge)@.
@@ -75,24 +83,31 @@ computeChapResponse chapId secret challenge =
   md5 (BS.cons chapId (secret <> challenge))
 
 -- | Pure RFC 2865 §5.3 CHAP verification.
--- Reads @CHAP-Password@ (1-byte ident + 16-byte hash) and @CHAP-Challenge@
--- (falling back to the 16-byte Request Authenticator if Attr 60 is absent).
+-- Requires @Access-Request@, a single 17-byte @CHAP-Password@ (1-byte ident + 16-byte hash),
+-- and at most one non-empty @CHAP-Challenge@ (falling back to the 16-byte Request
+-- Authenticator if Attr 60 is absent).
 verifyChap :: Dictionary -> Packet -> ByteString -> Bool
-verifyChap dict pkt expectedSecret =
-  let chapPwCode = resolveStdCode dict "CHAP-Password" 3
-      chapChalCode = resolveStdCode dict "CHAP-Challenge" 60
-      mChapPw = [avpValue a | a <- pktAvps pkt, avpType a == chapPwCode]
-      challenge =
-        case [avpValue a | a <- pktAvps pkt, avpType a == chapChalCode] of
-          (c : _) -> c
-          [] -> unAuthenticator (pktAuthenticator pkt)
-   in case mChapPw of
-        (raw : _) | BS.length raw == 17 ->
-          let chapId = BS.index raw 0
-              providedHash = BS.drop 1 raw
-              expectedHash = computeChapResponse chapId expectedSecret challenge
-           in constTimeEq providedHash expectedHash
-        _ -> False
+verifyChap dict pkt expectedSecret
+  | pktCode pkt /= AccessRequest = False
+  | otherwise =
+      let chapPwCode = resolveStdCode dict "CHAP-Password" 3
+          chapChalCode = resolveStdCode dict "CHAP-Challenge" 60
+          chapPws = [avpValue a | a <- pktAvps pkt, avpType a == chapPwCode]
+          chapChals = [avpValue a | a <- pktAvps pkt, avpType a == chapChalCode]
+          mChallenge =
+            case chapChals of
+              [] ->
+                let ra = unAuthenticator (pktAuthenticator pkt)
+                 in if BS.length ra == 16 then Just ra else Nothing
+              [c] | not (BS.null c) -> Just c
+              _ -> Nothing
+       in case (chapPws, mChallenge) of
+            ([raw], Just challenge) | BS.length raw == 17 ->
+              let chapId = BS.index raw 0
+                  providedHash = BS.drop 1 raw
+                  expectedHash = computeChapResponse chapId expectedSecret challenge
+               in constTimeEq providedHash expectedHash
+            _ -> False
 
 resolveStdCode :: Dictionary -> Text -> Word8 -> Word8
 resolveStdCode dict name fallback =
@@ -116,7 +131,7 @@ sha256Hex bs =
 --
 --   * @plain:<cleartext>@
 --   * @sha256:<hex-digest>@
---   * @salted-sha256:<salt>:<hex-digest>@ (computes @SHA256(salt || password)@)
+--   * @salted-sha256:<salt>:<hex-digest>@ (computes @SHA256(salt || password)@; splits on the last @:@ so salts may contain colons)
 verifyPasswordHash :: Text -> ByteString -> Bool
 verifyPasswordHash spec provided =
   case T.stripPrefix "plain:" spec of
@@ -128,9 +143,11 @@ verifyPasswordHash spec provided =
         Nothing ->
           case T.stripPrefix "salted-sha256:" spec of
             Just rest ->
-              case T.splitOn ":" rest of
-                [saltTxt, hexDigest] ->
-                  let computed = sha256Hex (TE.encodeUtf8 saltTxt <> provided)
-                   in constTimeEq (TE.encodeUtf8 computed) (TE.encodeUtf8 (T.toLower hexDigest))
+              case T.breakOnEnd ":" rest of
+                (saltWithColon, hexDigest)
+                  | not (T.null saltWithColon) && not (T.null hexDigest) ->
+                      let saltTxt = T.dropEnd 1 saltWithColon
+                          computed = sha256Hex (TE.encodeUtf8 saltTxt <> provided)
+                       in constTimeEq (TE.encodeUtf8 computed) (TE.encodeUtf8 (T.toLower hexDigest))
                 _ -> False
             Nothing -> False

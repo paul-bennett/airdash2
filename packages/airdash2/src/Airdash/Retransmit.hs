@@ -135,7 +135,8 @@ legacyRetriesPolicy timeoutMs retries
             }
 
 -- | Increment @Acct-Delay-Time@ (Attr 41) on an @Accounting-Request@ by @deltaSec@
--- per RFC 2866 §5.41. Leaves non-accounting packets or zero deltas untouched.
+-- per RFC 2866 §5.41, saturating at 'maxBound' (@2^32 - 1@) instead of wrapping.
+-- Leaves non-accounting packets or zero deltas untouched.
 applyAcctDelayTime :: Dictionary -> Word32 -> Packet -> Packet
 applyAcctDelayTime dict deltaSec pkt
   | pktCode pkt /= AccountingRequest || deltaSec == 0 = pkt
@@ -144,15 +145,24 @@ applyAcctDelayTime dict deltaSec pkt
             case getAttrByName dict "Acct-Delay-Time" pkt of
               Right (Just (ValWord32 w)) -> w
               _ -> 0
-          updated = existing + deltaSec
+          updated =
+            if deltaSec > maxBound - existing
+              then maxBound
+              else existing + deltaSec
        in either (const pkt) id (setAttrByName dict "Acct-Delay-Time" (ValWord32 updated) pkt)
+
+-- | Hard upper bound on any single retransmission timeout in milliseconds (1 hour)
+-- so @waitMs * 1000 :: Int@ can never overflow negative even when @MRT == 0@.
+maxSafeTimeoutMs :: Int
+maxSafeTimeoutMs = 3_600_000
 
 -- | Compute the timeout in milliseconds for 1-based attempt @attemptNum@ per RFC 5080 §2.2.1:
 --
 --   * Attempt 1: @RT = IRT + RAND * IRT@
 --   * Attempt @n > 1@: @RT = backoff * RTprev + RAND * RTprev@, capped at @MRT@ (with jitter) when @MRT > 0@.
 --
--- @unitRand@ must lie in @[-1.0, 1.0]@ (clamped defensively).
+-- @unitRand@ must lie in @[-1.0, 1.0]@ (clamped defensively). Always clamped to
+-- @[10, 3_600_000]@ ms to prevent microsecond 'Int' overflow.
 nextRetransmitDelayMs ::
   RetransmitPolicy ->
   Int ->
@@ -163,37 +173,45 @@ nextRetransmitDelayMs rp attemptNum prevDelayMs unitRand =
   let u = max (-1.0) (min 1.0 unitRand)
       jitter = max 0.0 (min 0.5 (rpJitterFraction rp))
       randFactor = jitter * u
-      irt = fromIntegral (max 10 (rpInitialTimeoutMs rp)) :: Double
+      irt = fromIntegral (min maxSafeTimeoutMs (max 10 (rpInitialTimeoutMs rp))) :: Double
       raw =
         if attemptNum <= 1
           then irt + randFactor * irt
           else
-            let prev = fromIntegral (max 10 prevDelayMs) :: Double
-                factor = max 1.0 (rpBackoffFactor rp)
+            let prev = fromIntegral (min maxSafeTimeoutMs (max 10 prevDelayMs)) :: Double
+                factor = min 10.0 (max 1.0 (rpBackoffFactor rp))
              in factor * prev + randFactor * prev
       capped =
         if rpMaxTimeoutMs rp > 0
           then
-            let mrt = fromIntegral (max 10 (rpMaxTimeoutMs rp)) :: Double
+            let mrt = fromIntegral (min maxSafeTimeoutMs (max 10 (rpMaxTimeoutMs rp))) :: Double
              in if raw > mrt then mrt + randFactor * mrt else raw
           else raw
-   in max 10 (round capped)
+      bounded =
+        if isNaN capped || isInfinite capped || capped > fromIntegral maxSafeTimeoutMs
+          then maxSafeTimeoutMs
+          else max 10 (min maxSafeTimeoutMs (round capped))
+   in bounded
 
 -- | Clamp a planned timeout to the remaining @MRD@ budget (if @MRD > 0@).
 -- Returns 'Nothing' if @MRD@ has already been reached or exceeded.
 clampToRemainingDuration :: RetransmitPolicy -> Int -> Int -> Maybe Int
 clampToRemainingDuration rp elapsedMs plannedMs
-  | rpMaxDurationMs rp <= 0 = Just (max 10 plannedMs)
+  | rpMaxDurationMs rp <= 0 = Just (min maxSafeTimeoutMs (max 10 plannedMs))
   | elapsedMs >= rpMaxDurationMs rp = Nothing
-  | otherwise = Just (max 1 (min plannedMs (rpMaxDurationMs rp - elapsedMs)))
+  | otherwise = Just (min maxSafeTimeoutMs (max 1 (min plannedMs (rpMaxDurationMs rp - elapsedMs))))
 
 -- | Decide whether another transmission (1-based @nextAttempt@) is permitted
 -- given @elapsedMs@ since the first send.
+-- When both @MRC <= 0@ and @MRD <= 0@, defaults safely to a single attempt
+-- (@nextAttempt <= 1@) to prevent infinite retry loops.
 shouldContinueRetransmit :: RetransmitPolicy -> Int -> Int -> Bool
-shouldContinueRetransmit rp nextAttempt elapsedMs =
-  let underCount = rpMaxCount rp <= 0 || nextAttempt <= rpMaxCount rp
-      underDur = rpMaxDurationMs rp <= 0 || elapsedMs < rpMaxDurationMs rp
-   in underCount && underDur
+shouldContinueRetransmit rp nextAttempt elapsedMs
+  | rpMaxCount rp <= 0 && rpMaxDurationMs rp <= 0 = nextAttempt <= 1
+  | otherwise =
+      let underCount = rpMaxCount rp <= 0 || nextAttempt <= rpMaxCount rp
+          underDur = rpMaxDurationMs rp <= 0 || elapsedMs < rpMaxDurationMs rp
+       in underCount && underDur
 
 -- | Pure deterministic expansion of the full timeout schedule (in ms) for testing
 -- and diagnostics, given a stream of jitter samples in @[-1.0, 1.0]@.

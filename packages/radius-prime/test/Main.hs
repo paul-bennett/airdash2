@@ -502,6 +502,46 @@ propertyTests =
         parseAttrValueText GB.radiusDictionary "NAS-Port" "(42)" @?= Nothing
         parseAttrValueText GB.radiusDictionary "NAS-Port" "0x10" @?= Nothing
         parseAttrValueText GB.radiusDictionary "NAS-Port" "4294967296" @?= Nothing
+    , testCase "Issue #138: PAP/CHAP require AccessRequest, reject duplicate AVPs & empty CHAP-Challenge, and salted-sha256 supports colons in salt" $ do
+        let sec = SharedSecret "pap-chap-secret-1234"
+            reqAuth = Authenticator (BS.pack [1 .. 16])
+        encPw <- either (assertFailure . show) pure (encryptUserPassword sec reqAuth "hunter2")
+        let validPap = Packet AccessRequest 1 reqAuth [RawAvp 2 encPw]
+            acctPap = Packet AccountingRequest 1 reqAuth [RawAvp 2 encPw]
+            dupPap = Packet AccessRequest 1 reqAuth [RawAvp 2 encPw, RawAvp 2 encPw]
+        -- PAP valid vs non-AccessRequest vs duplicate User-Password
+        extractPapPassword GB.radiusDictionary sec validPap @?= Right (Just "hunter2")
+        verifyPap GB.radiusDictionary sec validPap "hunter2" @?= Right True
+        extractPapPassword GB.radiusDictionary sec acctPap @?= Right Nothing
+        verifyPap GB.radiusDictionary sec acctPap "hunter2" @?= Right False
+        assertBool "Duplicate User-Password must fail extractPapPassword" (either (const True) (const False) (extractPapPassword GB.radiusDictionary sec dupPap))
+        assertBool "Duplicate User-Password must fail verifyPap" (either (const True) (const False) (verifyPap GB.radiusDictionary sec dupPap "hunter2"))
+
+        -- CHAP valid vs non-AccessRequest vs duplicates vs 0-byte CHAP-Challenge
+        let chal = BS.pack [20 .. 35]
+            chapId = 7
+            chapResp = BS.cons chapId (computeChapResponse chapId "s3cr3t" chal)
+            chapRespFallback = BS.cons chapId (computeChapResponse chapId "s3cr3t" (unAuthenticator reqAuth))
+            validChap = Packet AccessRequest 2 reqAuth [RawAvp 3 chapResp, RawAvp 60 chal]
+            fallbackChap = Packet AccessRequest 3 reqAuth [RawAvp 3 chapRespFallback]
+            acctChap = Packet AccountingRequest 2 reqAuth [RawAvp 3 chapResp, RawAvp 60 chal]
+            dupChapPw = Packet AccessRequest 2 reqAuth [RawAvp 3 chapResp, RawAvp 3 chapResp, RawAvp 60 chal]
+            dupChapChal = Packet AccessRequest 2 reqAuth [RawAvp 3 chapResp, RawAvp 60 chal, RawAvp 60 chal]
+            emptyChalResp = BS.cons chapId (computeChapResponse chapId "s3cr3t" BS.empty)
+            emptyChapChal = Packet AccessRequest 2 reqAuth [RawAvp 3 emptyChalResp, RawAvp 60 BS.empty]
+        assertBool "Valid CHAP with explicit challenge passes" (verifyChap GB.radiusDictionary validChap "s3cr3t")
+        assertBool "Valid CHAP with Request Authenticator fallback passes" (verifyChap GB.radiusDictionary fallbackChap "s3cr3t")
+        assertBool "Non-AccessRequest CHAP fails" (not (verifyChap GB.radiusDictionary acctChap "s3cr3t"))
+        assertBool "Duplicate CHAP-Password fails" (not (verifyChap GB.radiusDictionary dupChapPw "s3cr3t"))
+        assertBool "Duplicate CHAP-Challenge fails" (not (verifyChap GB.radiusDictionary dupChapChal "s3cr3t"))
+        assertBool "0-byte CHAP-Challenge fails" (not (verifyChap GB.radiusDictionary emptyChapChal "s3cr3t"))
+
+        -- salted-sha256 with colons inside salt
+        let colonSalt = "tenant:v1:salt"
+            digestHex = sha256Hex ("tenant:v1:salt" <> "my-pass")
+            hashSpec = "salted-sha256:" <> colonSalt <> ":" <> digestHex
+        assertBool "salted-sha256 with colons in salt matches" (verifyPasswordHash hashSpec "my-pass")
+        assertBool "salted-sha256 with colons in salt rejects wrong password" (not (verifyPasswordHash hashSpec "wrong-pass"))
     , testProperty "lossless Packet wire encode/decode round-trip" prop_wireRoundTrip
     , testProperty "encrypt=1 User-Password round-trip" prop_encryptUserPassword
     , testProperty "encrypt=2 Tunnel-Password (tagged & untagged) round-trip" prop_encryptTunnelPassword

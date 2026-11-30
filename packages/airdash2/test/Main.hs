@@ -4661,6 +4661,138 @@ liveIntegrationTests dict =
           Just reg <- pure (getPrometheusRegistry th)
           promTxt <- renderPrometheusMetrics <$> snapshotPrometheusRegistry reg
           assertBool "Prometheus counter must still record metrics in Prometheus-only mode" ("airdash_packets_received" `T.isInfixOf` promTxt)
+    , testCase "Issue #138: strict AttrMutation/packet_codes/validateConfig bounds, Retransmit safety, Accounting reject suppression, and PredAttrEquals multi-AVP & IPv6 matching" $ do
+        let mkBaseYaml extraRoute extraUpstream extraClient extraSec =
+              BS8.unlines $
+                [ "listeners:"
+                , "  - name: udp-auth"
+                , "    host: 127.0.0.1"
+                , "    port: 1812"
+                , "    transport: udp"
+                , "    role: auth"
+                , "clients:"
+                , "  - id: c1"
+                , "    address: 127.0.0.1/32"
+                , "    secret: testing1234567890"
+                ]
+                  <> extraClient
+                  <> [ "upstreams:"
+                     , "  - id: u1"
+                     , "    host: 127.0.0.1"
+                     , "    port: 1812"
+                     , "    transport: udp"
+                     , "    secret: testing1234567890"
+                     ]
+                  <> extraUpstream
+                  <> extraSec
+                  <> [ "routes:"
+                     , "  - name: r1"
+                     ]
+                  <> extraRoute
+
+        -- 1. AttrMutation: reject unknown op & missing value on set/add; allow strip_decoration without attr
+        let badOpYaml = mkBaseYaml ["    transforms: [{ op: sett, attr: Filter-Id, value: x }]", "    action: { type: accept }"] [] [] []
+            missingSetValYaml = mkBaseYaml ["    transforms: [{ op: set, attr: Filter-Id }]", "    action: { type: accept }"] [] [] []
+            missingAddValYaml = mkBaseYaml ["    transforms: [{ op: add, attr: Filter-Id }]", "    action: { type: accept }"] [] [] []
+            stripNoAttrYaml = mkBaseYaml ["    transforms: [{ op: strip_decoration }]", "    action: { type: accept }"] [] [] []
+        assertBool "Unknown attr mutation op rejected" (either (const True) (const False) (parseConfigYaml badOpYaml))
+        assertBool "set without value rejected" (either (const True) (const False) (parseConfigYaml missingSetValYaml))
+        assertBool "add without value rejected" (either (const True) (const False) (parseConfigYaml missingAddValYaml))
+        cfgStrip <- either (assertFailure . T.unpack) pure (parseConfigYaml stripNoAttrYaml)
+        validateConfig cfgStrip @?= Right ()
+
+        -- 2. Numeric packet_codes ["1"] compiles to AccessRequest; "0", "256", and typos rejected
+        let numCodeYaml = mkBaseYaml ["    match: { packet_codes: ['1'] }", "    action: { type: accept }"] [] [] []
+            zeroCodeYaml = mkBaseYaml ["    match: { packet_codes: ['0'] }", "    action: { type: accept }"] [] [] []
+            bigCodeYaml = mkBaseYaml ["    match: { packet_codes: ['256'] }", "    action: { type: accept }"] [] [] []
+            typoCodeYaml = mkBaseYaml ["    match: { packet_codes: ['access-reqest'] }", "    action: { type: accept }"] [] [] []
+        cfgNum <- either (assertFailure . T.unpack) pure (parseConfigYaml numCodeYaml)
+        validateConfig cfgNum @?= Right ()
+        let (decNumMatch, _) = runPolicyPure (defaultPureEnv dict sampleContext sampleTime) (compileConfigPolicy cfgNum) (Packet AccessRequest 1 zeroAuthenticator [])
+        case decNumMatch of
+          DecisionAccept _ -> pure ()
+          other -> assertFailure ("Expected packet_codes: ['1'] to match AccessRequest, got: " <> show other)
+        assertBool "packet_codes '0' rejected" (either (const True) (const False) (parseConfigYaml zeroCodeYaml >>= validateConfig))
+        assertBool "packet_codes '256' rejected" (either (const True) (const False) (parseConfigYaml bigCodeYaml >>= validateConfig))
+        assertBool "typo packet_code rejected" (either (const True) (const False) (parseConfigYaml typoCodeYaml >>= validateConfig))
+
+        -- 3. validateConfig bounds: omitted UDP/TCP secret rejected, RadSec secret optional, TCP secret length checked, RadSec 'radsec' client allowed alongside UDP+RadSec
+        let omitUdpSec = mkBaseYaml ["    action: { type: forward, targets: [u2] }"] ["  - id: u2", "    host: 127.0.0.1", "    port: 1812", "    transport: udp"] [] []
+            omitTcpSec = mkBaseYaml ["    action: { type: forward, targets: [u2] }"] ["  - id: u2", "    host: 127.0.0.1", "    port: 1812", "    transport: tcp"] [] []
+            omitRadSec = mkBaseYaml ["    action: { type: forward, targets: [u2] }"] ["  - id: u2", "    host: 127.0.0.1", "    port: 2083", "    transport: radsec"] [] []
+            shortTcpSec = mkBaseYaml ["    action: { type: forward, targets: [u2] }"] ["  - id: u2", "    host: 127.0.0.1", "    port: 1812", "    transport: tcp", "    secret: short"] [] ["security:", "  min_udp_secret_bytes: 16"]
+        assertBool "Omitted UDP upstream secret rejected" (either (const True) (const False) (parseConfigYaml omitUdpSec >>= validateConfig))
+        assertBool "Omitted TCP upstream secret rejected" (either (const True) (const False) (parseConfigYaml omitTcpSec >>= validateConfig))
+        cfgRadSec <- either (assertFailure . T.unpack) pure (parseConfigYaml omitRadSec)
+        validateConfig cfgRadSec @?= Right ()
+        assertBool "Short TCP upstream secret rejected by min_udp_secret_bytes" (either (const True) (const False) (parseConfigYaml shortTcpSec >>= validateConfig))
+
+        -- Mixed UDP + RadSec listener allows 'radsec' client while still rejecting other short clients
+        let mixedBase =
+              cfgStrip
+                { cfgListeners =
+                    cfgListeners cfgStrip
+                      <> [ListenerConfig "radsec-in" "127.0.0.1" 2083 TransportRadSec RoleAuth (Just (TlsConfig Nothing Nothing (Just "/tmp/ca.pem") True False Nothing))]
+                , cfgClients =
+                    cfgClients cfgStrip
+                      <> [ClientDef (ClientId "radsec-cli") "RadSec" "127.0.0.1/32" (SharedSecret "radsec")]
+                , cfgSecurity = defaultSecurityConfig {secMinUdpSecretBytes = 16}
+                }
+        validateConfig mixedBase @?= Right ()
+        let mixedBadShort =
+              mixedBase {cfgClients = cfgClients mixedBase <> [ClientDef (ClientId "weak-udp") "Weak" "10.0.0.1/32" (SharedSecret "tiny")]}
+        assertBool "Short non-radsec client still rejected in mixed UDP+RadSec config" (either (const True) (const False) (validateConfig mixedBadShort))
+
+        -- Duplicate IDs, bad ports, bad CIDR, bad RpcPrimaryOnly/RpcQuorum/PdcDrainInBackground, negative security/timeouts
+        assertBool "Duplicate client ID rejected" (either (const True) (const False) (validateConfig (cfgStrip {cfgClients = cfgClients cfgStrip <> cfgClients cfgStrip})))
+        assertBool "Duplicate upstream ID rejected" (either (const True) (const False) (validateConfig (cfgStrip {cfgUpstreams = cfgUpstreams cfgStrip <> cfgUpstreams cfgStrip})))
+        assertBool "Out-of-range listener port rejected" (either (const True) (const False) (validateConfig (cfgStrip {cfgListeners = [ListenerConfig "bad" "127.0.0.1" 70000 TransportUDP RoleAuth Nothing]})))
+        assertBool "Zero upstream port rejected" (either (const True) (const False) (validateConfig (cfgStrip {cfgUpstreams = map (\u -> u {udPort = 0}) (cfgUpstreams cfgStrip)})))
+        assertBool "Invalid client CIDR rejected" (either (const True) (const False) (validateConfig (cfgStrip {cfgClients = [ClientDef (ClientId "c1") "NAS" "10.0.0.0/33" (SharedSecret "testing1234567890")]})))
+        assertBool "Negative security timeout rejected" (either (const True) (const False) (validateConfig (cfgStrip {cfgSecurity = defaultSecurityConfig {secRejectDelayMs = -1}})))
+        let badPrimaryYaml = mkBaseYaml ["    action: { type: forward, targets: [u1], response_policy: { type: primary_only, primary: u_other } }"] [] [] []
+            badQuorumYaml = mkBaseYaml ["    action: { type: forward, targets: [u1], response_policy: { type: quorum, count: 2 } }"] [] [] []
+            zeroQuorumYaml = mkBaseYaml ["    action: { type: forward, targets: [u1], response_policy: { type: quorum, count: 0 } }"] [] [] []
+        assertBool "primary_only not in targets rejected" (either (const True) (const False) (parseConfigYaml badPrimaryYaml >>= validateConfig))
+        assertBool "quorum > target count rejected" (either (const True) (const False) (parseConfigYaml badQuorumYaml >>= validateConfig))
+        assertBool "quorum == 0 rejected" (either (const True) (const False) (parseConfigYaml zeroQuorumYaml >>= validateConfig))
+
+        -- 4. Retransmit: max_count=0 & max_duration_ms=0 stops after 1 attempt; max_timeout_ms=0 never overflows; applyAcctDelayTime saturates
+        let unboundedPol = defaultClientRetransmitPolicy {rpMaxCount = 0, rpMaxDurationMs = 0, rpMaxTimeoutMs = 0}
+        assertBool "attempt 1 allowed when max_count=0 & max_duration_ms=0" (shouldContinueRetransmit unboundedPol 1 0)
+        assertBool "attempt 2 stops when max_count=0 & max_duration_ms=0" (not (shouldContinueRetransmit unboundedPol 2 0))
+        let hugeDelay = nextRetransmitDelayMs unboundedPol 60 2_000_000_000 0.5
+        assertBool ("nextRetransmitDelayMs must stay positive & bounded, got: " <> show hugeDelay) (hugeDelay > 0 && hugeDelay <= 3_600_000 && hugeDelay * 1000 > 0)
+        let maxDelayPkt = Packet AccountingRequest 1 zeroAuthenticator [RawAvp 41 (BS.pack [0xff, 0xff, 0xff, 0xf0])]
+            satPkt = applyAcctDelayTime dict 100 maxDelayPkt
+        getAttrByName dict "Acct-Delay-Time" satPkt @?= Right (Just (ValWord32 maxBound))
+
+        -- 5. realizeDecision suppresses Access-Reject on Accounting-Request (returns Nothing)
+        bracket (newUpstreamPoolManager []) closeUpstreamPoolManager $ \pm ->
+          bracket (startTelemetry defaultTelemetryConfig) shutdownTelemetry $ \tel ->
+            bracket (startHealthTracker dict pm tel []) stopHealthTracker $ \ht -> do
+              pinCache <- newChallengePinCache 4 60
+              mr <- newMuxRuntime pm ht pinCache tel
+              let dummySpanCtx = SpanContext (TraceId "0123456789abcdef0123456789abcdef") (SpanId "0123456789abcdef") False
+                  acctReq = Packet AccountingRequest 9 zeroAuthenticator [RawAvp 1 "alice"]
+                  authReq = Packet AccessRequest 10 zeroAuthenticator [RawAvp 1 "alice"]
+                  coaReq = Packet CoARequest 11 zeroAuthenticator [RawAvp 1 "alice"]
+              mAcctRej <- realizeDecision dict Map.empty mr sampleContext dummySpanCtx acctReq (DecisionReject [RawAvp 18 "denied"])
+              mAcctRej @?= Nothing
+              mAuthRej <- realizeDecision dict Map.empty mr sampleContext dummySpanCtx authReq (DecisionReject [RawAvp 18 "denied"])
+              (pktCode <$> mAuthRej) @?= Just AccessReject
+              mCoaRej <- realizeDecision dict Map.empty mr sampleContext dummySpanCtx coaReq (DecisionReject [])
+              (pktCode <$> mCoaRej) @?= Just CoANak
+
+        -- 6. PredAttrEquals checks all AVP occurrences and uses formatAttrValue / IPv6 equivalence
+        ipv6Pkt <-
+          either (assertFailure . show) pure $
+            setAttrByName dict "Framed-IPv6-Address" (ValIPv6 (maybe (error "ipv6") id (parseIPv6 "2001:db8::1"))) $
+              Packet AccessRequest 12 zeroAuthenticator [RawAvp 11 "group-a", RawAvp 11 "group-b"]
+        assertBool "PredAttrEquals matches 2nd Filter-Id AVP" (evalPredicate dict sampleContext ipv6Pkt (PredAttrEquals "Filter-Id" "group-b"))
+        assertBool "PredAttrEquals matches canonical IPv6" (evalPredicate dict sampleContext ipv6Pkt (PredAttrEquals "Framed-IPv6-Address" "2001:db8::1"))
+        assertBool "PredAttrEquals matches expanded IPv6 equivalent" (evalPredicate dict sampleContext ipv6Pkt (PredAttrEquals "Framed-IPv6-Address" "2001:0db8:0000:0000:0000:0000:0000:0001"))
+        assertBool "PredAttrEquals rejects non-matching IPv6" (not (evalPredicate dict sampleContext ipv6Pkt (PredAttrEquals "Framed-IPv6-Address" "2001:db8::2")))
     ]
   where
     sendUdpOnceMaybe _ port wire =

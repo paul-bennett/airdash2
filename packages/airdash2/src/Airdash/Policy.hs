@@ -553,26 +553,34 @@ verifyUserRecord dict secret pkt urec =
         Nothing -> False
 
 buildExternalCheck :: Dictionary -> SharedSecret -> Text -> Packet -> Maybe ExternalAuthCheck
-buildExternalCheck dict secret uname pkt =
-  case extractPapPassword dict secret pkt of
-    Right (Just papPlain) -> Just (CheckPapPassword uname papPlain)
-    _ ->
-      let chapPwCode =
-            case lookupByName "CHAP-Password" dict of
-              Just AttrDef {adOid = StandardAttr w} -> w
-              _ -> 3
-          chapChalCode =
-            case lookupByName "CHAP-Challenge" dict of
-              Just AttrDef {adOid = StandardAttr w} -> w
-              _ -> 60
-          chal =
-            case [avpValue a | a <- pktAvps pkt, avpType a == chapChalCode] of
-              (c : _) -> c
-              [] -> unAuthenticator (pktAuthenticator pkt)
-       in case [avpValue a | a <- pktAvps pkt, avpType a == chapPwCode] of
-            (raw : _) | BS.length raw == 17 ->
-              Just (CheckChapChallenge uname (BS.index raw 0) (BS.drop 1 raw) chal)
-            _ -> Nothing
+buildExternalCheck dict secret uname pkt
+  | pktCode pkt /= AccessRequest = Nothing
+  | otherwise =
+      case extractPapPassword dict secret pkt of
+        Right (Just papPlain) -> Just (CheckPapPassword uname papPlain)
+        Left _ -> Nothing
+        Right Nothing ->
+          let chapPwCode =
+                case lookupByName "CHAP-Password" dict of
+                  Just AttrDef {adOid = StandardAttr w} -> w
+                  _ -> 3
+              chapChalCode =
+                case lookupByName "CHAP-Challenge" dict of
+                  Just AttrDef {adOid = StandardAttr w} -> w
+                  _ -> 60
+              chapPws = [avpValue a | a <- pktAvps pkt, avpType a == chapPwCode]
+              chapChals = [avpValue a | a <- pktAvps pkt, avpType a == chapChalCode]
+              mChal =
+                case chapChals of
+                  [] ->
+                    let ra = unAuthenticator (pktAuthenticator pkt)
+                     in if BS.length ra == 16 then Just ra else Nothing
+                  [c] | not (BS.null c) -> Just c
+                  _ -> Nothing
+           in case (chapPws, mChal) of
+                ([raw], Just chal) | BS.length raw == 17 ->
+                  Just (CheckChapChallenge uname (BS.index raw 0) (BS.drop 1 raw) chal)
+                _ -> Nothing
 
 compileReplyAttrMap :: Dictionary -> SharedSecret -> Authenticator -> Map Text Text -> [RawAvp]
 compileReplyAttrMap dict secret reqAuth m =

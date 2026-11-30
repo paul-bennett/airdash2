@@ -57,13 +57,14 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Word (Word32, Word64)
 import Data.Yaml qualified as Yaml
 import GHC.Generics (Generic)
 import Network.ProtoDict
-import Network.Radius'.Types (IPv4 (..), PacketCode (..), SharedSecret (..), ipv6ToWord64Pair, parseIPv4, parseIPv6)
+import Network.Radius'.Types (IPv4 (..), PacketCode (..), SharedSecret (..), ipv6ToWord64Pair, parseIPv4, parseIPv6, word8ToCode)
 import Airdash.Auth.Backend
 import Airdash.Pipeline
 import Airdash.Policy (Policy, WeightedTarget (..), defaultHashAttrs)
@@ -207,8 +208,19 @@ data AttrMutation = AttrMutation
   deriving stock (Eq, Show, Generic)
 
 instance FromJSON AttrMutation where
-  parseJSON = withObject "AttrMutation" $ \o ->
-    AttrMutation <$> o .: "op" <*> o .: "attr" <*> o .:? "value"
+  parseJSON = withObject "AttrMutation" $ \o -> do
+    op <- o .: "op"
+    case T.toLower op of
+      "strip_decoration" ->
+        AttrMutation op <$> o .:? "attr" .!= "" <*> pure Nothing
+      "delete" ->
+        AttrMutation op <$> o .: "attr" <*> pure Nothing
+      "set" ->
+        AttrMutation op <$> o .: "attr" <*> (Just <$> o .: "value")
+      "add" ->
+        AttrMutation op <$> o .: "attr" <*> (Just <$> o .: "value")
+      other ->
+        fail ("Unknown attr mutation op (expected set, add, delete, or strip_decoration): " <> T.unpack other)
 
 -- | YAML representation of a fan-out 'ResponsePolicy'.
 data ResponsePolicyConfig
@@ -456,25 +468,98 @@ loadConfigFile path = do
     Left ex -> Left ("Failed to read config file " <> T.pack path <> ": " <> T.pack (show ex))
     Right bs -> parseConfigYaml bs
 
--- | Validate referential integrity, shard bounds, and strict security policy
--- constraints (@disable_udp@, @min_udp_secret_bytes@) of a parsed 't:AirdashConfig'.
+-- | Validate referential integrity, duplicate IDs, port/CIDR/quorum/timeout bounds,
+-- explicit non-RadSec upstream secrets, packet codes, attribute mutations, and strict
+-- security policy constraints (@disable_udp@, @min_udp_secret_bytes@) of an 't:AirdashConfig'.
 validateConfig :: AirdashConfig -> Either Text ()
 validateConfig cfg = do
   let knownTargets = map udId (cfgUpstreams cfg)
       knownBackends = map backendConfigId (cfgBackends cfg)
       sec = cfgSecurity cfg
-      hasUdpListener = any (\l -> lcTransport l == TransportUDP) (cfgListeners cfg)
+      hasPlaintextListener = any (\l -> lcTransport l == TransportUDP || lcTransport l == TransportTCP) (cfgListeners cfg)
+      hasRadSecListener = any (\l -> lcTransport l == TransportRadSec) (cfgListeners cfg)
+  checkUnique "listener name" (map lcName (cfgListeners cfg))
+  checkUnique "client id" (map (unClientId . cdId) (cfgClients cfg))
+  checkUnique "upstream id" (map (unTargetId . udId) (cfgUpstreams cfg))
+  checkUnique "backend id" (map (unBackendId . backendConfigId) (cfgBackends cfg))
+  mapM_ validateListener (cfgListeners cfg)
+  mapM_ validateClient (cfgClients cfg)
+  mapM_ validateUpstream (cfgUpstreams cfg)
   mapM_ (validateRoute knownTargets knownBackends) (cfgRoutes cfg)
+  validateSecurityConfig sec
   whenStrictUdpDisabled sec
-  whenShortUdpSecrets sec hasUdpListener
+  whenShortPlaintextSecrets sec hasPlaintextListener hasRadSecListener
   whenRadSecMissingCa
-  if dcShards (cfgDedup cfg) < 1
-    then Left "dedup.shards must be >= 1"
-    else
-      if spShards (cfgStatePin cfg) < 1
-        then Left "state_pinning.shards must be >= 1"
-        else Right ()
+  validateDedup (cfgDedup cfg)
+  validateStatePin (cfgStatePin cfg)
   where
+    checkUnique :: Text -> [Text] -> Either Text ()
+    checkUnique kind = go Set.empty
+      where
+        go _ [] = Right ()
+        go seen (x : xs)
+          | Set.member x seen = Left ("Duplicate " <> kind <> ": '" <> x <> "'")
+          | otherwise = go (Set.insert x seen) xs
+
+    validateListener l
+      | lcPort l < 0 || lcPort l > 65535 =
+          Left ("Listener '" <> lcName l <> "' has out-of-range port: " <> T.pack (show (lcPort l)))
+      | otherwise = Right ()
+
+    validateClient c
+      | not (isValidAddressSpec (cdAddress c)) =
+          Left ("Client '" <> unClientId (cdId c) <> "' has invalid address/CIDR: '" <> cdAddress c <> "'")
+      | otherwise = Right ()
+
+    validateUpstream u
+      | udPort u < 1 || udPort u > 65535 =
+          Left ("Upstream '" <> unTargetId (udId u) <> "' has out-of-range port: " <> T.pack (show (udPort u)))
+      | udTransport u /= TransportRadSec && maybe True (BS.null . unSharedSecret) (udSecret u) =
+          Left
+            ( "Upstream '"
+                <> unTargetId (udId u)
+                <> "' requires an explicit non-empty shared secret for "
+                <> T.pack (show (udTransport u))
+            )
+      | udTimeoutMs u <= 0 =
+          Left ("Upstream '" <> unTargetId (udId u) <> "' timeout_ms must be > 0")
+      | udRetries u < 0 =
+          Left ("Upstream '" <> unTargetId (udId u) <> "' retries must be >= 0")
+      | udMinPoolSize u < 0 =
+          Left ("Upstream '" <> unTargetId (udId u) <> "' min_pool_size must be >= 0")
+      | udMaxPoolSize u < 1 =
+          Left ("Upstream '" <> unTargetId (udId u) <> "' max_pool_size must be >= 1")
+      | udMinPoolSize u > udMaxPoolSize u =
+          Left ("Upstream '" <> unTargetId (udId u) <> "' min_pool_size exceeds max_pool_size")
+      | otherwise = Right ()
+
+    validateDedup dc
+      | dcShards dc < 1 = Left "dedup.shards must be >= 1"
+      | dcTtlSeconds dc < 0 = Left "dedup.ttl_seconds must be >= 0"
+      | dcMaxEntriesPerShard dc < 1 = Left "dedup.max_entries_per_shard must be >= 1"
+      | otherwise = Right ()
+
+    validateStatePin sp
+      | spShards sp < 1 = Left "state_pinning.shards must be >= 1"
+      | spTtlSeconds sp < 0 = Left "state_pinning.ttl_seconds must be >= 0"
+      | spMaxEntriesPerShard sp < 1 = Left "state_pinning.max_entries_per_shard must be >= 1"
+      | otherwise = Right ()
+
+    validateSecurityConfig sc
+      | secCoaReplayWindowSec sc < 0 = Left "security.coa_replay_window_seconds must be >= 0"
+      | secRejectDelayMs sc < 0 = Left "security.reject_delay_ms must be >= 0"
+      | secMaxProxyHops sc < 0 = Left "security.max_proxy_hops must be >= 0"
+      | secMaxInFlightRequests sc < 0 = Left "security.max_inflight_requests must be >= 0"
+      | secMaxTcpConnections sc < 0 = Left "security.max_tcp_connections must be >= 0"
+      | secStreamReadTimeoutMs sc < 0 = Left "security.stream_read_timeout_ms must be >= 0"
+      | secStreamWriteTimeoutMs sc < 0 = Left "security.stream_write_timeout_ms must be >= 0"
+      | secTlsHandshakeTimeoutMs sc < 0 = Left "security.tls_handshake_timeout_ms must be >= 0"
+      | secMaxAvpsPerPacket sc < 0 = Left "security.max_avps_per_packet must be >= 0"
+      | secMaxClientPps sc < 0 = Left "security.max_client_pps must be >= 0"
+      | secClientBurst sc < 0 = Left "security.client_burst must be >= 0"
+      | secMinUdpSecretBytes sc < 0 = Left "security.min_udp_secret_bytes must be >= 0"
+      | otherwise = Right ()
+
     whenRadSecMissingCa =
       case [ lcName l
            | l <- cfgListeners cfg
@@ -499,19 +584,20 @@ validateConfig cfg = do
               Left ("Plaintext UDP upstream '" <> uname <> "' is forbidden when security.disable_udp is enabled")
             [] -> Right ()
 
-    whenShortUdpSecrets sec hasUdpListener
+    whenShortPlaintextSecrets sec hasPlaintextListener hasRadSecListener
       | secMinUdpSecretBytes sec <= 0 = Right ()
       | otherwise = do
           let minLen = secMinUdpSecretBytes sec
-          if hasUdpListener
+          if hasPlaintextListener
             then
               case [ (unClientId (cdId c), BS.length (unSharedSecret (cdSecret c)))
                    | c <- cfgClients cfg
+                   , not (hasRadSecListener && cdSecret c == SharedSecret "radsec")
                    , BS.length (unSharedSecret (cdSecret c)) < minLen
                    ] of
                 ((cid, n) : _) ->
                   Left
-                    ( "UDP client '"
+                    ( "Plaintext UDP/TCP client '"
                         <> cid
                         <> "' shared secret length ("
                         <> T.pack (show n)
@@ -523,12 +609,12 @@ validateConfig cfg = do
             else Right ()
           case [ (unTargetId (udId u), BS.length (unSharedSecret (upstreamSecret u)))
                | u <- cfgUpstreams cfg
-               , udTransport u == TransportUDP
+               , udTransport u == TransportUDP || udTransport u == TransportTCP
                , BS.length (unSharedSecret (upstreamSecret u)) < minLen
                ] of
             ((uid, n) : _) ->
               Left
-                ( "UDP upstream '"
+                ( "Plaintext UDP/TCP upstream '"
                     <> uid
                     <> "' shared secret length ("
                     <> T.pack (show n)
@@ -538,20 +624,64 @@ validateConfig cfg = do
                 )
             [] -> Right ()
 
-    validateRoute knownTargets knownBackends route =
+    validateMutation rName (AttrMutation op aName mVal) =
+      case T.toLower op of
+        "strip_decoration" -> Right ()
+        "delete"
+          | T.null (T.strip aName) -> Left ("Route " <> rName <> " delete mutation requires non-empty attr")
+          | otherwise -> Right ()
+        "set"
+          | T.null (T.strip aName) -> Left ("Route " <> rName <> " set mutation requires non-empty attr")
+          | Nothing <- mVal -> Left ("Route " <> rName <> " set mutation for '" <> aName <> "' requires a value")
+          | otherwise -> Right ()
+        "add"
+          | T.null (T.strip aName) -> Left ("Route " <> rName <> " add mutation requires non-empty attr")
+          | Nothing <- mVal -> Left ("Route " <> rName <> " add mutation for '" <> aName <> "' requires a value")
+          | otherwise -> Right ()
+        other ->
+          Left ("Route " <> rName <> " has unknown attr mutation op: '" <> other <> "'")
+
+    validateRoute knownTargets knownBackends route = do
+      case rmPacketCodes (rcMatch route) of
+        Just codes -> mapM_ (\c -> either (\e -> Left ("Route " <> rcName route <> ": " <> e)) (const (Right ())) (parseCodeNameStrict c)) codes
+        Nothing -> Right ()
+      mapM_ (validateMutation (rcName route)) (rcTransforms route)
       case rcAction route of
-        ActionForward fac ->
+        ActionAccept muts -> mapM_ (validateMutation (rcName route)) muts
+        ActionReject muts -> mapM_ (validateMutation (rcName route)) muts
+        ActionDrop _ -> Right ()
+        ActionAuthenticate bid _ muts -> do
+          mapM_ (validateMutation (rcName route)) muts
+          if bid `elem` knownBackends
+            then Right ()
+            else Left ("Route " <> rcName route <> " references unknown backend: " <> unBackendId bid)
+        ActionForward fac -> do
           if null (facTargets fac)
             then Left ("Route " <> rcName route <> " has empty target list")
             else
               case filter (`notElem` knownTargets) (facTargets fac) of
-                [] -> Right ()
                 (missing : _) ->
                   Left ("Route " <> rcName route <> " references unknown upstream: " <> unTargetId missing)
-        ActionAuthenticate bid _ _ ->
-          if bid `elem` knownBackends
-            then Right ()
-            else Left ("Route " <> rcName route <> " references unknown backend: " <> unBackendId bid)
+                [] -> do
+                  case facResponsePolicy fac of
+                    RpcPrimaryOnly (Just p)
+                      | p `notElem` facTargets fac ->
+                          Left ("Route " <> rcName route <> " primary_only target '" <> unTargetId p <> "' is not in targets")
+                    RpcQuorum k
+                      | k < 1 || k > length (facTargets fac) ->
+                          Left
+                            ( "Route "
+                                <> rcName route
+                                <> " quorum ("
+                                <> T.pack (show k)
+                                <> ") must be between 1 and "
+                                <> T.pack (show (length (facTargets fac)))
+                            )
+                    _ -> Right ()
+                  case facPostDecision fac of
+                    PdcDrainInBackground n | n < 1 ->
+                      Left ("Route " <> rcName route <> " drain_in_background max_concurrent must be >= 1")
+                    _ -> Right ()
         ActionLoadBalance lbac ->
           let weightTargets = map TargetId (Map.keys (lbacWeights lbac))
               allTargets =
@@ -576,7 +706,29 @@ validateConfig cfg = do
                                 <> badTarget
                             )
                         [] -> Right ()
-        _ -> Right ()
+
+isValidAddressSpec :: Text -> Bool
+isValidAddressSpec spec
+  | spec == "*" = True
+  | otherwise =
+      case T.splitOn "/" spec of
+        [single] ->
+          maybe False (const True) (parseIPv4 single)
+            || maybe False (const True) (parseIPv6 single)
+        [netStr, prefixStr] ->
+          case parseStrictNonNegInt prefixStr of
+            Just pLen ->
+              (pLen <= 32 && maybe False (const True) (parseIPv4 netStr))
+                || (pLen <= 128 && maybe False (const True) (parseIPv6 netStr))
+            Nothing -> False
+        _ -> False
+
+parseStrictNonNegInt :: Text -> Maybe Int
+parseStrictNonNegInt t
+  | T.null t || not (T.all (\c -> c >= '0' && c <= '9') t) = Nothing
+  | otherwise =
+      let n = T.foldl' (\acc c -> acc * 10 + fromIntegral (fromEnum c - fromEnum '0')) (0 :: Integer) t
+       in if n <= fromIntegral (maxBound :: Int) then Just (fromIntegral n) else Nothing
 
 -- | Produce non-fatal @draft-ietf-radext-deprecating-radius@ security audit
 -- warnings for an 't:AirdashConfig' (e.g., UDP shared secrets shorter than
@@ -723,26 +875,29 @@ toPredicate rm =
           ]
    in foldr PredAnd PredAny preds
 
-parseCodeName :: Text -> PacketCode
-parseCodeName raw =
-  case T.toLower raw of
-    "access-request" -> AccessRequest
-    "access-accept" -> AccessAccept
-    "access-reject" -> AccessReject
-    "accounting-request" -> AccountingRequest
-    "accounting-response" -> AccountingResponse
-    "access-challenge" -> AccessChallenge
-    "status-server" -> StatusServer
-    "disconnect-request" -> DisconnectRequest
-    "disconnect-ack" -> DisconnectAck
-    "disconnect-nak" -> DisconnectNak
-    "coa-request" -> CoARequest
-    "coa-ack" -> CoAAck
-    "coa-nak" -> CoANak
+parseCodeNameStrict :: Text -> Either Text PacketCode
+parseCodeNameStrict raw =
+  case T.toLower (T.strip raw) of
+    "access-request" -> Right AccessRequest
+    "access-accept" -> Right AccessAccept
+    "access-reject" -> Right AccessReject
+    "accounting-request" -> Right AccountingRequest
+    "accounting-response" -> Right AccountingResponse
+    "access-challenge" -> Right AccessChallenge
+    "status-server" -> Right StatusServer
+    "disconnect-request" -> Right DisconnectRequest
+    "disconnect-ack" -> Right DisconnectAck
+    "disconnect-nak" -> Right DisconnectNak
+    "coa-request" -> Right CoARequest
+    "coa-ack" -> Right CoAAck
+    "coa-nak" -> Right CoANak
     other ->
-      case reads (T.unpack other) of
-        [(n, "")] -> UnknownCode n
-        _ -> UnknownCode 0
+      case parseStrictNonNegInt other of
+        Just n | n >= 1 && n <= 255 -> Right (word8ToCode (fromIntegral n))
+        _ -> Left ("Unknown RADIUS packet_code: '" <> raw <> "'")
+
+parseCodeName :: Text -> PacketCode
+parseCodeName raw = either (const (UnknownCode 0)) id (parseCodeNameStrict raw)
 
 toTransform :: AttrMutation -> AttrTransform
 toTransform (AttrMutation op aName mVal) =
