@@ -151,10 +151,12 @@ pureCoreTests dict =
         (pktCode <$> stepResponsePolicy (AllAccept MergePreferOrder) (FanOutState [t1, t3] [(t1, accept1), (t3, accept3)] [] True))
           @?= Just AccessAccept
 
-        -- Quorum 2 decides as soon as 2 positive responses arrive and merges attributes via MergePreferOrder
+        -- Quorum 2 decides as soon as 2 positive responses arrive and merges attributes via MergePreferOrder (OID precedence) or MergeConcatAll
         stepResponsePolicy (Quorum 2 MergePreferOrder) (FanOutState [t1, t2, t3] [(t1, accept1)] [] False) @?= Nothing
         Just qRes <- pure (stepResponsePolicy (Quorum 2 MergePreferOrder) (FanOutState [t1, t2, t3] [(t1, accept1), (t3, accept3)] [] False))
-        pktAvps qRes @?= [RawAvp 18 "from-t1", RawAvp 18 "from-t3"]
+        pktAvps qRes @?= [RawAvp 18 "from-t1"]
+        Just qConcat <- pure (stepResponsePolicy (Quorum 2 MergeConcatAll) (FanOutState [t1, t2, t3] [(t1, accept1), (t3, accept3)] [] False))
+        pktAvps qConcat @?= [RawAvp 18 "from-t1", RawAvp 18 "from-t3"]
         -- Quorum 2 fails closed when primary accepts but secondary targets reject or time out (#121)!
         (pktCode <$> stepResponsePolicy (Quorum 2 MergePreferOrder) (FanOutState [t1, t2, t3] [(t1, accept1), (t2, reject2)] [(t3, "timeout")] True))
           @?= Just AccessReject
@@ -607,7 +609,7 @@ liveIntegrationTests dict =
                                         ForwardActionConfig
                                           { facTargets = [TargetId "up-udp", TargetId "up-tcp", TargetId "up-radsec"]
                                           , facResponsePolicy = RpcAllAccept
-                                          , facAttrMerge = AmcPreferOrder
+                                          , facAttrMerge = AmcConcatAll
                                           , facPostDecision = PdcDrainInBackground 16
                                           , facStripDecoration = False
                                           , facUseStatePinning = True
@@ -4108,6 +4110,190 @@ liveIntegrationTests dict =
                 waitUntil 1000 (("max_connections" `elem`) <$> readTVarIO rejectedVar)
                 rejs <- readTVarIO rejectedVar
                 assertBool ("Expected 2nd connection rejected after 0->1 reload, got: " <> show rejs) ("max_connections" `elem` rejs)
+    , testCase "Issue #133: token-scoped dedup cancel, ClientId-scoped winning-only ChallengePin, Proxy-State defaults/echo verification, OID mergeReplyAttrs, and executeMux cancellation" $ do
+        -- 1. DedupToken prevents stale worker from deleting/overwriting newer retransmit
+        dc <- newDedupCache 4 1 64
+        let dk = DedupKey "127.0.0.1" 55555 1 42 (BS.replicate 16 0xaa)
+        (r1, mTok1) <- checkAndRegisterWithToken dc dk
+        assertEqual "first registration is DedupNew" DedupNew r1
+        tok1 <- maybe (assertFailure "expected DedupToken for request 1") pure mTok1
+        -- Wait past 1s TTL so retransmit #2 replaces expired slot
+        threadDelay 1_050_000
+        (r2, mTok2) <- checkAndRegisterWithToken dc dk
+        assertEqual "retransmit after TTL is DedupNew" DedupNew r2
+        tok2 <- maybe (assertFailure "expected DedupToken for request 2") pure mTok2
+        assertBool "tokens must be distinct" (tok1 /= tok2)
+        -- Stale worker #1 cancels -> MUST NOT delete #2's in-flight slot
+        cancelDedupWithToken dc dk tok1
+        rMid <- checkAndRegister dc dk
+        assertEqual "retransmit #2 remains in-flight after stale #1 cancel" DedupDuplicateInFlight rMid
+        -- Worker #2 completes -> stale #1 cancel & complete MUST NOT clobber #2's cached reply
+        completeDedupWithToken dc dk tok2 "reply-from-2"
+        cancelDedupWithToken dc dk tok1
+        completeDedupWithToken dc dk tok1 "stale-reply-from-1"
+        rFinal <- checkAndRegister dc dk
+        assertEqual "cached reply must still belong to #2" (DedupCachedReply "reply-from-2") rFinal
+
+        -- 2. ChallengePinCache isolates same State across distinct ClientIds
+        cp <- newChallengePinCache 4 60
+        insertChallengePinForClient cp (ClientId "nas-a") "shared-state" (TargetId "up-a")
+        insertChallengePinForClient cp (ClientId "nas-b") "shared-state" (TargetId "up-b")
+        lookupChallengePinForClient cp (ClientId "nas-a") "shared-state" >>= (@?= Just (TargetId "up-a"))
+        lookupChallengePinForClient cp (ClientId "nas-b") "shared-state" >>= (@?= Just (TargetId "up-b"))
+        lookupChallengePinForClient cp (ClientId "nas-c") "shared-state" >>= (@?= Nothing)
+
+        -- 3. Proxy-State defaults to True on YAML forward/mux/load_balance routes
+        let proxyDefaultYaml =
+              BS8.unlines
+                [ "listeners:"
+                , "  - name: auth"
+                , "    host: 127.0.0.1"
+                , "    port: 0"
+                , "    transport: udp"
+                , "    role: auth"
+                , "clients:"
+                , "  - id: c1"
+                , "    address: 127.0.0.1/32"
+                , "    secret: testing1234567890"
+                , "upstreams:"
+                , "  - id: u1"
+                , "    host: 127.0.0.1"
+                , "    port: 1812"
+                , "    transport: udp"
+                , "    secret: testing1234567890"
+                , "routes:"
+                , "  - name: r-fwd"
+                , "    action: { type: forward, targets: [u1] }"
+                , "  - name: r-lb"
+                , "    action: { type: load_balance, targets: [u1] }"
+                ]
+        cfgDef <- either (assertFailure . T.unpack) pure (parseConfigYaml proxyDefaultYaml)
+        case cfgRoutes cfgDef of
+          [r1c, r2c] -> do
+            case rcAction r1c of
+              ActionForward fac -> assertBool "forward defaults proxy_state=True" (facAddProxyState fac)
+              other -> assertFailure ("Expected ActionForward, got: " <> show other)
+            case rcAction r2c of
+              ActionLoadBalance lbac -> assertBool "load_balance defaults proxy_state=True" (lbacAddProxyState lbac)
+              other -> assertFailure ("Expected ActionLoadBalance, got: " <> show other)
+          other -> assertFailure ("Expected 2 routes, got: " <> show (length other))
+
+        -- 4. stripOurProxyState strictly verifies ourTag echo & preserves NAS Proxy-State
+        let nasPs = RawAvp 33 "nas-hop-1"
+            ourPs = RawAvp 33 "AD2:deadbeef:tag"
+        assertEqual "missing ourTag must return Nothing" Nothing (stripOurProxyState 33 "AD2:deadbeef:tag" [nasPs])
+        assertEqual "echoed ourTag strips only ourTag" (Just [nasPs]) (stripOurProxyState 33 "AD2:deadbeef:tag" [nasPs, ourPs])
+
+        -- 5. mergeReplyAttrs excludes hop-by-hop Proxy-State/Message-Authenticator from secondaries and deduplicates by OID under MergePreferOrder
+        let tA = TargetId "up-a"
+            tB = TargetId "up-b"
+            pA =
+              Packet
+                AccessAccept
+                1
+                zeroAuthenticator
+                [ RawAvp 27 "\x00\x00\x00\x64" -- Session-Timeout = 100
+                , RawAvp 33 "nas-ps-1"
+                , RawAvp 80 (BS.replicate 16 0x01)
+                ]
+            pB =
+              Packet
+                AccessAccept
+                1
+                zeroAuthenticator
+                [ RawAvp 27 "\x00\x00\x00\xc8" -- Session-Timeout = 200 (same OID as pA!)
+                , RawAvp 18 "from-b"
+                , RawAvp 33 "nas-ps-1"
+                , RawAvp 80 (BS.replicate 16 0x02)
+                ]
+            mConcat = mergeReplyAttrs MergeConcatAll [tA, tB] [(tA, pA), (tB, pB)] pA
+            mPrefer = mergeReplyAttrs MergePreferOrder [tA, tB] [(tA, pA), (tB, pB)] pA
+        assertEqual "MergeConcatAll does not duplicate Proxy-State" 1 (length [a | a <- pktAvps mConcat, avpType a == 33])
+        assertEqual "MergeConcatAll does not duplicate Message-Authenticator" 1 (length [a | a <- pktAvps mConcat, avpType a == 80])
+        assertEqual "MergePreferOrder deduplicates Session-Timeout by OID" [RawAvp 27 "\x00\x00\x00\x64"] [a | a <- pktAvps mPrefer, avpType a == 27]
+        assertBool "MergePreferOrder includes unique Reply-Message from secondary" (RawAvp 18 "from-b" `elem` pktAvps mPrefer)
+        assertEqual "MergePreferOrder does not duplicate Proxy-State" 1 (length [a | a <- pktAvps mPrefer, avpType a == 33])
+
+        -- 6. Live executeMux: losing Access-Challenge leg does NOT pollute ChallengePinCache, and missing Proxy-State echo is rejected
+        let upSec = SharedSecret "testing1234567890"
+            cliSec = SharedSecret "clientsec12345678"
+        chHits <- newTVarIO (0 :: Int)
+        accHits <- newTVarIO (0 :: Int)
+        noPsHints <- resolveAddrOne (Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Datagram}) "127.0.0.1" "0"
+        bracket (startMockUdpUpstream dict upSec chHits True 0 "challenge-leg") (\(_, s, a) -> cancel a >> Sock.close s) $ \(chPort, _, _) ->
+          bracket (startMockUdpUpstream dict upSec accHits False 40_000 "accept-leg") (\(_, s, a) -> cancel a >> Sock.close s) $ \(accPort, _, _) ->
+            bracket (Sock.openSocket noPsHints) Sock.close $ \noPsSock -> do
+              Sock.bind noPsSock (addrAddress noPsHints)
+              noPsPort <- fromIntegral <$> Sock.socketPort noPsSock
+              withAsync
+                ( forever $ do
+                    (raw, peer) <- SB.recvFrom noPsSock 4096
+                    case decodePacket raw of
+                      Right req ->
+                        -- Intentionally omit Proxy-State from reply
+                        let badReply = finalizeResponse dict upSec (pktAuthenticator req) True (Packet AccessAccept (pktId req) (pktAuthenticator req) [RawAvp 18 "no-ps"])
+                         in SB.sendAllTo noPsSock (encodePacket badReply) peer `catch` (\(_ :: SomeException) -> pure ())
+                      Left _ -> pure ()
+                )
+                $ \_ -> do
+                  let mkUd tid port ms =
+                        UpstreamDef
+                          { udId = TargetId tid
+                          , udHost = "127.0.0.1"
+                          , udPort = port
+                          , udTransport = TransportUDP
+                          , udSecret = Just upSec
+                          , udTimeoutMs = ms
+                          , udRetries = 0
+                          , udMinPoolSize = 1
+                          , udMaxPoolSize = 2
+                          , udTls = Nothing
+                          , udStatusServerProbe = defaultHealthCheckConfig
+                          , udRetransmit = Nothing
+                          }
+                      udCh = mkUd "up-ch" chPort 1000
+                      udAcc = mkUd "up-acc" accPort 1000
+                      udNoPs = mkUd "up-nops" noPsPort 500
+                      upMap = Map.fromList [(udId u, u) | u <- [udCh, udAcc, udNoPs]]
+                  bracket (newUpstreamPoolManager [udCh, udAcc, udNoPs]) closeUpstreamPoolManager $ \pm -> do
+                    tel <- startTelemetry defaultTelemetryConfig
+                    ht <- startHealthTracker dict pm tel [udCh, udAcc, udNoPs]
+                    pinCache <- newChallengePinCache 4 60
+                    mr <- newMuxRuntime pm ht pinCache tel
+                    let reqAuth = Authenticator (BS.replicate 16 0x33)
+                        reqPkt = finalizeRequest dict cliSec True (Packet AccessRequest 7 reqAuth [RawAvp 1 "alice"])
+                        rctx = RequestContext (ClientDef (ClientId "c-mux") "c-mux" "127.0.0.1/32" cliSec) (PeerAddr "127.0.0.1" 12345) TransportUDP RoleAuth
+                        planWin =
+                          MuxPlan
+                            { mpTargets = [TargetId "up-ch", TargetId "up-acc"]
+                            , mpResponsePolicy = FirstAccept
+                            , mpPostDecision = DrainInBackground 2
+                            , mpRequestPacket = reqPkt
+                            , mpStripDecoration = False
+                            , mpUseStatePinning = True
+                            , mpAddProxyState = True
+                            }
+                    eWin <- executeMux mr dict upMap rctx Nothing planWin
+                    case eWin of
+                      Left err -> assertFailure ("Expected FirstAccept to win with up-acc, got: " <> T.unpack err)
+                      Right p -> assertEqual "FirstAccept winner is AccessAccept" AccessAccept (pktCode p)
+                    -- Wait for drainer to finish and verify drainer count returns to 0
+                    waitUntil 1000 ((== 0) <$> readTVarIO (mrActiveDrainers mr))
+                    drainersLeft <- readTVarIO (mrActiveDrainers mr)
+                    assertEqual "mrActiveDrainers must return to 0" 0 drainersLeft
+                    -- Losing Access-Challenge leg's State ("pin-state-xyz") must NOT be pinned!
+                    mPolluted <- lookupChallengePinForClient pinCache (ClientId "c-mux") "pin-state-xyz"
+                    assertEqual "losing Access-Challenge leg must not pollute ChallengePinCache" Nothing mPolluted
+
+                    -- Upstream that fails to echo Proxy-State is rejected when mpAddProxyState=True
+                    let planNoPs = planWin {mpTargets = [TargetId "up-nops"], mpResponsePolicy = FirstResponse, mpPostDecision = CancelRemaining}
+                    eNoPs <- executeMux mr dict upMap rctx Nothing planNoPs
+                    case eNoPs of
+                      Left err -> assertBool ("Expected Proxy-State mismatch error, got: " <> T.unpack err) ("Proxy-State" `T.isInfixOf` err)
+                      Right p -> assertFailure ("Expected missing Proxy-State echo to be rejected, got: " <> show p)
+
+                    stopHealthTracker ht
+                    shutdownTelemetry tel
     ]
   where
     sendUdpOnceMaybe _ port wire =

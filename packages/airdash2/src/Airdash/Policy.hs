@@ -184,7 +184,7 @@ incCounter name delta attrs = liftInstr (IncCounter name delta attrs)
 addSpanAttr :: Text -> Text -> RadiusM ext ()
 addSpanAttr k v = liftInstr (AddSpanAttr k v)
 
--- | Forward a packet to a single upstream 't:TargetId' with challenge pinning enabled.
+-- | Forward a packet to a single upstream 't:TargetId' with challenge pinning and Proxy-State enabled.
 forwardTo :: TargetId -> Packet -> RadiusM ext (Either Text Packet)
 forwardTo tid pkt =
   multiplexTo
@@ -195,7 +195,7 @@ forwardTo tid pkt =
       , mpRequestPacket = pkt
       , mpStripDecoration = False
       , mpUseStatePinning = True
-      , mpAddProxyState = False
+      , mpAddProxyState = True
       }
 
 -- | Execute a full multi-target 't:MuxPlan' and return the winning upstream response.
@@ -444,7 +444,7 @@ routeConsistentHash hashAttrs healthAware targets pkt = do
             , mpRequestPacket = pkt
             , mpStripDecoration = False
             , mpUseStatePinning = True
-            , mpAddProxyState = False
+            , mpAddProxyState = True
             }
 
 -- | Pure sticky weighted load-balancing 'PolicyExt'.
@@ -480,7 +480,7 @@ routeWeighted hashAttrs healthAware wtargets pkt = do
             , mpRequestPacket = pkt
             , mpStripDecoration = False
             , mpUseStatePinning = True
-            , mpAddProxyState = False
+            , mpAddProxyState = True
             }
 
 -- | Reusable pure end-server authentication policy supporting PAP and CHAP

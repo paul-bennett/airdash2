@@ -352,7 +352,7 @@ instance FromJSON RouteActionConfig where
                   <*> o .:? "post_decision" .!= PdcCancelRemaining
                   <*> o .:? "strip_decoration" .!= False
                   <*> o .:? "state_pinning" .!= True
-                  <*> o .:? "proxy_state" .!= False
+                  <*> o .:? "proxy_state" .!= True
               )
       "mux" ->
         ActionForward
@@ -363,7 +363,7 @@ instance FromJSON RouteActionConfig where
                   <*> o .:? "post_decision" .!= PdcCancelRemaining
                   <*> o .:? "strip_decoration" .!= False
                   <*> o .:? "state_pinning" .!= True
-                  <*> o .:? "proxy_state" .!= False
+                  <*> o .:? "proxy_state" .!= True
               )
       "load_balance" ->
         ActionLoadBalance
@@ -376,7 +376,7 @@ instance FromJSON RouteActionConfig where
                   <*> o .:? "failover" .!= False
                   <*> o .:? "strip_decoration" .!= False
                   <*> o .:? "state_pinning" .!= True
-                  <*> o .:? "proxy_state" .!= False
+                  <*> o .:? "proxy_state" .!= True
               )
       other -> fail ("Unknown route action type: " <> T.unpack other)
 

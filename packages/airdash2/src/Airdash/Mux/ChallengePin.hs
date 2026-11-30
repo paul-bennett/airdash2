@@ -14,7 +14,9 @@ module Airdash.Mux.ChallengePin
   , newChallengePinCache
   , newChallengePinCacheBounded
   , lookupChallengePinCache
+  , lookupChallengePinForClient
   , insertChallengePinCache
+  , insertChallengePinForClient
   , sweepChallengePinCache
   , challengePinEntryCount
   ) where
@@ -33,7 +35,9 @@ import Data.Vector (Vector)
 import Data.Vector qualified as V
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
-import Airdash.Types (TargetId)
+import Airdash.Types (ClientId (..), TargetId)
+
+type PinKey = (ClientId, ByteString)
 
 data PinEntry = PinEntry
   { peTarget :: !TargetId
@@ -42,14 +46,14 @@ data PinEntry = PinEntry
   deriving stock (Eq, Show)
 
 data PinShard = PinShard
-  { psByKey :: !(Map ByteString PinEntry)
-  , psByExpiry :: !(Set (Word64, ByteString))
+  { psByKey :: !(Map PinKey PinEntry)
+  , psByExpiry :: !(Set (Word64, PinKey))
   }
 
 emptyPinShard :: PinShard
 emptyPinShard = PinShard Map.empty Set.empty
 
--- | Opaque sharded STM cache pinning @State@ tokens to their originating upstream 't:TargetId'.
+-- | Opaque sharded STM cache pinning @(ClientId, State)@ tokens to their originating upstream 't:TargetId'.
 data ChallengePinCache = ChallengePinCache
   { cpShardsVec :: !(Vector (TVar PinShard))
   , cpTtlNs :: !Word64
@@ -78,47 +82,58 @@ newChallengePinCacheBounded numShards ttlSec maxPerShard = do
   shards <- V.replicateM n (newTVarIO emptyPinShard)
   pure ChallengePinCache {cpShardsVec = shards, cpTtlNs = ttlNs, cpMaxPerShard = cap, cpHashSalt = salt}
 
-shardFor :: ChallengePinCache -> ByteString -> TVar PinShard
-shardFor cache st =
-  let h = hashWithSalt (cpHashSalt cache) st
-      idx = (h `mod` V.length (cpShardsVec cache) + V.length (cpShardsVec cache)) `mod` V.length (cpShardsVec cache)
+shardFor :: ChallengePinCache -> PinKey -> TVar PinShard
+shardFor cache (ClientId cid, st) =
+  let h = hashWithSalt (hashWithSalt (cpHashSalt cache) cid) st
+      n = V.length (cpShardsVec cache)
+      idx = ((h `mod` n) + n) `mod` n
    in cpShardsVec cache V.! idx
 
--- | Look up the pinned 't:TargetId' for a @State@ token, lazily removing it if expired.
+-- | Look up the pinned 't:TargetId' for a @State@ token in the default (unscoped) client namespace.
 lookupChallengePinCache :: ChallengePinCache -> ByteString -> IO (Maybe TargetId)
-lookupChallengePinCache cache st = do
+lookupChallengePinCache cache = lookupChallengePinForClient cache (ClientId "")
+
+-- | Look up the pinned 't:TargetId' for @(clientId, state)@, lazily removing it if expired.
+lookupChallengePinForClient :: ChallengePinCache -> ClientId -> ByteString -> IO (Maybe TargetId)
+lookupChallengePinForClient cache cid st = do
   now <- getMonotonicTimeNSec
-  let var = shardFor cache st
+  let key = (cid, st)
+      var = shardFor cache key
   atomically $ do
     sh <- readTVar var
-    case Map.lookup st (psByKey sh) of
+    case Map.lookup key (psByKey sh) of
       Just (PinEntry tid e) | e > now -> pure (Just tid)
       Just (PinEntry _ e) -> do
-        writeTVar var PinShard {psByKey = Map.delete st (psByKey sh), psByExpiry = Set.delete (e, st) (psByExpiry sh)}
+        writeTVar var PinShard {psByKey = Map.delete key (psByKey sh), psByExpiry = Set.delete (e, key) (psByExpiry sh)}
         pure Nothing
       Nothing -> pure Nothing
 
--- | Pin a @State@ token to a 't:TargetId', evicting expired or oldest entries when the shard is at capacity.
+-- | Pin a @State@ token to a 't:TargetId' in the default (unscoped) client namespace.
 insertChallengePinCache :: ChallengePinCache -> ByteString -> TargetId -> IO ()
-insertChallengePinCache cache st tid = do
+insertChallengePinCache cache = insertChallengePinForClient cache (ClientId "")
+
+-- | Pin @(clientId, state)@ to a 't:TargetId', evicting expired or oldest entries when the shard is at capacity.
+insertChallengePinForClient :: ChallengePinCache -> ClientId -> ByteString -> TargetId -> IO ()
+insertChallengePinForClient cache cid st tid = do
   now <- getMonotonicTimeNSec
-  let expAt = now + cpTtlNs cache
+  let key = (cid, st)
+      expAt = now + cpTtlNs cache
       cap = cpMaxPerShard cache
-  atomically $ modifyTVar' (shardFor cache st) $ \sh0 ->
+  atomically $ modifyTVar' (shardFor cache key) $ \sh0 ->
     let -- Remove previous entry + expiry index if updating an existing key
         sh1 =
-          case Map.lookup st (psByKey sh0) of
+          case Map.lookup key (psByKey sh0) of
             Nothing -> sh0
             Just old ->
               PinShard
-                { psByKey = Map.delete st (psByKey sh0)
-                , psByExpiry = Set.delete (peExpiryNs old, st) (psByExpiry sh0)
+                { psByKey = Map.delete key (psByKey sh0)
+                , psByExpiry = Set.delete (peExpiryNs old, key) (psByExpiry sh0)
                 }
         -- Drop expired entries at head of expiry queue, then evict oldest if still at cap
         sh2 = evictForInsert now cap sh1
      in PinShard
-          { psByKey = Map.insert st (PinEntry tid expAt) (psByKey sh2)
-          , psByExpiry = Set.insert (expAt, st) (psByExpiry sh2)
+          { psByKey = Map.insert key (PinEntry tid expAt) (psByKey sh2)
+          , psByExpiry = Set.insert (expAt, key) (psByExpiry sh2)
           }
   where
     evictForInsert now cap sh

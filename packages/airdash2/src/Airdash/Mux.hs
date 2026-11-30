@@ -25,14 +25,16 @@ module Airdash.Mux
   , runPolicyIOWith
   , realizeDecision
   , echoInboundProxyState
+  , stripOurProxyState
   ) where
 
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (Async, async, cancel, waitCatch)
+import Control.Concurrent.Async (Async, async, asyncWithUnmask, cancel, waitCatch)
 import Control.Concurrent.STM
-import Control.Exception (SomeException, catch, finally)
+import Control.Exception (SomeException, catch, finally, mask, mask_, onException)
 import Control.Monad (when)
 import Crypto.Random (getRandomBytes)
+import Data.Bits (shiftL, (.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
@@ -43,7 +45,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Time (getCurrentTime)
-import Data.Word (Word8)
+import Data.Word (Word32, Word8)
 import GHC.Clock (getMonotonicTimeNSec)
 import Network.ProtoDict.Compile (lookupByName)
 import Network.ProtoDict.Types (AttrDef (..), AttrOid (..), Dictionary)
@@ -54,7 +56,7 @@ import Network.Radius'.Types
 import Network.Radius'.Wire (encodePacket, maxPacketLength)
 import Text.Printf (printf)
 import Airdash.Auth.Backend (AuthBackendDriver (..), BackendRegistry, lookupBackend)
-import Airdash.Mux.ChallengePin (ChallengePinCache, insertChallengePinCache, lookupChallengePinCache)
+import Airdash.Mux.ChallengePin (ChallengePinCache, insertChallengePinForClient, lookupChallengePinForClient)
 import Airdash.Policy
 import Airdash.Retransmit (applyAcctDelayTime)
 import Airdash.StatusServer (HealthTracker, getTargetHealth)
@@ -135,23 +137,56 @@ pickPrimaryOrFirst mergePol st =
         ((_, p) : _) -> Just (mergeReplyAttrs mergePol (fosTargets st) (fosResponses st) p)
         [] -> Nothing
 
+-- | Hop-by-hop attributes that must never be duplicated from secondary merged packets
+-- (@Proxy-State@ = 33, @Message-Authenticator@ = 80).
+isHopByHopAvp :: RawAvp -> Bool
+isHopByHopAvp (RawAvp t _) = t == 33 || t == 80
+
+-- | Compute an OID-level identity key for an AVP so 'MergePreferOrder' deduplicates
+-- by attribute identity (Standard, VSA vendor+sub-type, Extended, Long-Extended)
+-- rather than exact @(type, value)@ equality.
+avpIdentityKey :: RawAvp -> (Word8, Maybe (Word32, Word8), Maybe Word8)
+avpIdentityKey (RawAvp t v)
+  | t == 26 && BS.length v >= 5 =
+      let vid =
+            (fromIntegral (BS.index v 0) `shiftL` 24)
+              .|. (fromIntegral (BS.index v 1) `shiftL` 16)
+              .|. (fromIntegral (BS.index v 2) `shiftL` 8)
+              .|. fromIntegral (BS.index v 3)
+          subType = BS.index v 4
+       in (26, Just (vid, subType), Nothing)
+  | t >= 241 && t <= 246 && BS.length v >= 1 =
+      (t, Nothing, Just (BS.index v 0))
+  | otherwise =
+      (t, Nothing, Nothing)
+
+dropFirstEq :: Eq a => a -> [a] -> [a]
+dropFirstEq _ [] = []
+dropFirstEq target (x : xs)
+  | x == target = xs
+  | otherwise = x : dropFirstEq target xs
+
 -- | Pure attribute merging across multiple upstream responses.
+-- Excludes hop-by-hop @Proxy-State@ (33) and @Message-Authenticator@ (80) from
+-- secondary packets, and deduplicates by attribute OID identity under 'MergePreferOrder'.
 mergeReplyAttrs :: AttrMergePolicy -> [TargetId] -> [(TargetId, Packet)] -> Packet -> Packet
 mergeReplyAttrs MergeFromPrimary _ _ winner = winner
 mergeReplyAttrs MergePreferOrder targetOrder resps winner =
   let orderedPkts = [p | tid <- targetOrder, Just p <- [lookup tid resps]]
-      allAvps = dedupAvps (pktAvps winner <> concatMap pktAvps orderedPkts)
-   in winner {pktAvps = allAvps}
+      secondaries = dropFirstEq winner orderedPkts
+      initSeen = Set.fromList (map avpIdentityKey (pktAvps winner))
+      merged = pktAvps winner <> go initSeen secondaries
+   in winner {pktAvps = merged}
   where
-    dedupAvps = go Set.empty
-      where
-        go _ [] = []
-        go seen (a : rest)
-          | Set.member a seen = go seen rest
-          | otherwise = a : go (Set.insert a seen) rest
+    go _ [] = []
+    go seen (p : rest) =
+      let keep = [a | a <- pktAvps p, not (isHopByHopAvp a), not (Set.member (avpIdentityKey a) seen)]
+          seen' = foldl' (\s a -> Set.insert (avpIdentityKey a) s) seen keep
+       in keep <> go seen' rest
 mergeReplyAttrs MergeConcatAll targetOrder resps winner =
   let orderedPkts = [p | tid <- targetOrder, Just p <- [lookup tid resps]]
-      extra = concat [pktAvps p | p <- orderedPkts, p /= winner]
+      secondaries = dropFirstEq winner orderedPkts
+      extra = concatMap (filter (not . isHopByHopAvp) . pktAvps) secondaries
    in winner {pktAvps = pktAvps winner <> extra}
 mergeReplyAttrs (MergeCustom fn) targetOrder resps winner =
   let orderedPkts = [p | tid <- targetOrder, Just p <- [lookup tid resps]]
@@ -226,6 +261,7 @@ runPolicyIOWith ::
   IO a
 runPolicyIOWith runExt dict upMap mr backendReg ctx spanCtx attrsVar = go
   where
+    cid = cdId (rcClient ctx)
     go (Pure a) = pure a
     go (Bind instr k) =
       case instr of
@@ -233,8 +269,8 @@ runPolicyIOWith runExt dict upMap mr backendReg ctx spanCtx attrsVar = go
         GetRequestContext -> go (k ctx)
         GetTimestamp -> getCurrentTime >>= go . k
         GetTargetHealth tid -> (getTargetHealth (mrHealth mr) tid `catch` (\(_ :: SomeException) -> pure TargetHealthy)) >>= go . k
-        LookupChallengePin st -> lookupChallengePinCache (mrChallengePin mr) st >>= go . k
-        SaveChallengePin st tid -> insertChallengePinCache (mrChallengePin mr) st tid >> go (k ())
+        LookupChallengePin st -> lookupChallengePinForClient (mrChallengePin mr) cid st >>= go . k
+        SaveChallengePin st tid -> insertChallengePinForClient (mrChallengePin mr) cid st tid >> go (k ())
         LogEvent lvl msg attrs -> emitLog (mrTelemetry mr) (Just spanCtx) lvl msg attrs >> go (k ())
         IncCounter name delta attrs -> recordCounter (mrTelemetry mr) name (fromIntegral delta) attrs >> go (k ())
         AddSpanAttr attrK attrV -> atomically (modifyTVar' attrsVar ((attrK, attrV) :)) >> go (k ())
@@ -374,7 +410,8 @@ executeMux ::
   MuxPlan ->
   IO (Either Text Packet)
 executeMux mr dict upMap ctx mSpanCtx plan = do
-  pinnedTargets <- resolvePinnedTargets mr dict plan
+  let cid = cdId (rcClient ctx)
+  pinnedTargets <- resolvePinnedTargets mr dict cid plan
   healthyTargets <- filterHealthyTargets (mrHealth mr) pinnedTargets
   let activeTargets = if null healthyTargets then pinnedTargets else healthyTargets
       outReq =
@@ -385,31 +422,52 @@ executeMux mr dict upMap ctx mSpanCtx plan = do
     [] -> pure (Left "No upstream targets available")
     _ -> do
       outcomeQ <- newTQueueIO
-      workers <-
-        traverse
-          ( \tid -> do
-              a <- async $ do
-                out <- sendOneTarget mr dict upMap ctx mSpanCtx (mpAddProxyState plan) tid outReq
-                atomically (writeTQueue outcomeQ out)
-              pure (tid, a)
-          )
-          activeTargets
-      let total = length activeTargets
-      res <- streamDecisions outcomeQ activeTargets total [] []
-      handlePostDecision mr (mpPostDecision plan) workers
-      pure res
+      let cancelAll ws = mapM_ (\(_, a) -> cancel a `catch` (\(_ :: SomeException) -> pure ())) ws
+          spawnAll acc [] = pure (reverse acc)
+          spawnAll acc (tid : rest) = do
+            a <-
+              async
+                ( do
+                    out <-
+                      sendOneTarget mr dict upMap ctx mSpanCtx (mpAddProxyState plan) tid outReq
+                        `catch` (\(ex :: SomeException) -> pure (OutcomeErr tid ("Upstream worker error: " <> T.pack (show ex))))
+                    atomically (writeTQueue outcomeQ out)
+                )
+                `onException` cancelAll acc
+            spawnAll ((tid, a) : acc) rest
+      mask $ \restore -> do
+        workers <- spawnAll [] activeTargets
+        res <-
+          restore (streamDecisions cid outcomeQ activeTargets total [] [])
+            `onException` cancelAll workers
+        handlePostDecision mr (mpPostDecision plan) workers
+        pure res
   where
-    streamDecisions outcomeQ targets total resps errs = do
-      let completed = length resps + length errs >= total
+    total = length (mpTargets plan)
+
+    streamDecisions cid outcomeQ targets _ resps errs = do
+      let totalTargets = length targets
+          completed = length resps + length errs >= totalTargets
+          orderedResps = reverse resps
           st =
             FanOutState
               { fosTargets = targets
-              , fosResponses = reverse resps
+              , fosResponses = orderedResps
               , fosErrors = reverse errs
               , fosCompleted = completed
               }
       case stepResponsePolicy (mpResponsePolicy plan) st of
         Just winningPkt -> do
+          -- Pin Challenge State ONLY for the winning Access-Challenge, scoped by ClientId
+          when (pktCode winningPkt == AccessChallenge) $
+            case getAttrByName dict "State" winningPkt of
+              Right (Just (ValOctets stBytes)) ->
+                let mWinTid =
+                      case find (\(_, p) -> pktCode p == AccessChallenge && getAttrByName dict "State" p == Right (Just (ValOctets stBytes))) orderedResps of
+                        Just (tid, _) -> Just tid
+                        Nothing -> fst <$> find (\(_, p) -> pktCode p == AccessChallenge) orderedResps
+                 in maybe (pure ()) (insertChallengePinForClient (mrChallengePin mr) cid stBytes) mWinTid
+              _ -> pure ()
           secCfg <- readTVarIO (mrSecurity mr)
           let clientSec = cdSecret (rcClient ctx)
               clientReqAuth = pktAuthenticator (mpRequestPacket plan)
@@ -443,14 +501,14 @@ executeMux mr dict upMap ctx mSpanCtx plan = do
               arrival <- atomically (readTQueue outcomeQ)
               case arrival of
                 OutcomeOk tid pkt _ ->
-                  streamDecisions outcomeQ targets total ((tid, pkt) : resps) errs
+                  streamDecisions cid outcomeQ targets totalTargets ((tid, pkt) : resps) errs
                 OutcomeErr tid err ->
-                  streamDecisions outcomeQ targets total resps ((tid, err) : errs)
+                  streamDecisions cid outcomeQ targets totalTargets resps ((tid, err) : errs)
 
 handlePostDecision :: MuxRuntime -> PostDecisionMode -> [(TargetId, Async ())] -> IO ()
 handlePostDecision _ CancelRemaining workers =
-  mapM_ (\(_, a) -> cancel a) workers
-handlePostDecision mr (DrainInBackground maxDrainers) workers = do
+  mapM_ (\(_, a) -> cancel a `catch` (\(_ :: SomeException) -> pure ())) workers
+handlePostDecision mr (DrainInBackground maxDrainers) workers = mask_ $ do
   admitted <- atomically $ do
     cur <- readTVar (mrActiveDrainers mr)
     if cur < max 1 maxDrainers
@@ -459,16 +517,23 @@ handlePostDecision mr (DrainInBackground maxDrainers) workers = do
         pure True
       else pure False
   if admitted
-    then do
-      recordUpDownCounter (mrTelemetry mr) "airdash.mux.background_drainers" 1 []
-      _ <- async $ do
-        mapM_ (\(_, a) -> voidWait a) workers
-        atomically $ modifyTVar' (mrActiveDrainers mr) (\c -> max 0 (c - 1))
-        recordUpDownCounter (mrTelemetry mr) "airdash.mux.background_drainers" (-1) []
-      pure ()
+    then
+      ( do
+          recordUpDownCounter (mrTelemetry mr) "airdash.mux.background_drainers" 1 []
+          _ <- asyncWithUnmask $ \restore ->
+            restore (mapM_ (\(_, a) -> voidWait a) workers)
+              `finally` do
+                atomically $ modifyTVar' (mrActiveDrainers mr) (\c -> max 0 (c - 1))
+                recordUpDownCounter (mrTelemetry mr) "airdash.mux.background_drainers" (-1) []
+          pure ()
+      )
+        `onException` do
+          atomically $ modifyTVar' (mrActiveDrainers mr) (\c -> max 0 (c - 1))
+          recordUpDownCounter (mrTelemetry mr) "airdash.mux.background_drainers" (-1) []
+          mapM_ (\(_, a) -> cancel a `catch` (\(_ :: SomeException) -> pure ())) workers
     else do
       recordCounter (mrTelemetry mr) "airdash.mux.drain_saturated" 1 []
-      mapM_ (\(_, a) -> cancel a) workers
+      mapM_ (\(_, a) -> cancel a `catch` (\(_ :: SomeException) -> pure ())) workers
   where
     voidWait a = do
       _ <- waitCatch a
@@ -520,11 +585,6 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
                         atomically (modifyTVar' attrsVar (("radius.retransmits", T.pack (show retxCount)) :))
                       recordCounter tel "airdash.upstream.responses" 1 [("target", tidTxt), ("code", packetCodeMetricLabel (pktCode clientResp))]
                       recordHistogram tel "airdash.upstream.latency_ms" durMs [("target", tidTxt)]
-                      when (pktCode clientResp == AccessChallenge) $
-                        case getAttrByName dict "State" clientResp of
-                          Right (Just (ValOctets stBytes)) ->
-                            insertChallengePinCache (mrChallengePin mr) stBytes tid
-                          _ -> pure ()
                       pure (OutcomeOk tid clientResp durMs)
                 )
                 `finally` recordUpDownCounter tel "airdash.upstream.pending" (-1) [("target", tidTxt)]
@@ -607,33 +667,42 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
                   if not maOk
                     then pure (Left ("blast_radius", "Invalid or missing upstream Message-Authenticator"))
                     else do
-                      let strippedResp =
+                      let eStripped =
                             if addProxyState
-                              then upResp {pktAvps = stripOurProxyState proxyStateCode proxyTag (pktAvps upResp)}
-                              else upResp
-                          respWithClientId = strippedResp {pktId = pktId reqPkt}
-                      eCliResp <- rekeyResponse dict upSec actualUpAuth clientSec clientReqAuth respWithClientId
-                      case eCliResp of
-                        Left err -> pure (Left ("rekey_error", "Re-key response failed: " <> T.pack (show err)))
-                        Right cliResp -> pure (Right (cliResp, retxCount))
+                              then case stripOurProxyState proxyStateCode proxyTag (pktAvps upResp) of
+                                Nothing -> Left ("proxy_state_mismatch", "Upstream did not echo our Proxy-State tag")
+                                Just strippedAvps -> Right (upResp {pktAvps = strippedAvps})
+                              else Right upResp
+                      case eStripped of
+                        Left errPair -> pure (Left errPair)
+                        Right strippedResp -> do
+                          let respWithClientId = strippedResp {pktId = pktId reqPkt}
+                          eCliResp <- rekeyResponse dict upSec actualUpAuth clientSec clientReqAuth respWithClientId
+                          case eCliResp of
+                            Left err -> pure (Left ("rekey_error", "Re-key response failed: " <> T.pack (show err)))
+                            Right cliResp -> pure (Right (cliResp, retxCount))
 
--- | Strip only our own appended Proxy-State tag, preserving any downstream NAS Proxy-State attributes.
-stripOurProxyState :: Word8 -> ByteString -> [RawAvp] -> [RawAvp]
+-- | Verify that an upstream response echoed our appended @Proxy-State@ tag per
+-- RFC 2865 §5.33 and strip only our tag while preserving any downstream NAS
+-- @Proxy-State@ attributes. Returns 'Nothing' if our tag was not echoed.
+stripOurProxyState :: Word8 -> ByteString -> [RawAvp] -> Maybe [RawAvp]
 stripOurProxyState psCode ourTag avps =
-  reverse (dropFirst (reverse avps))
+  case dropFirst (reverse avps) of
+    Nothing -> Nothing
+    Just strippedRev -> Just (reverse strippedRev)
   where
-    dropFirst [] = []
+    dropFirst [] = Nothing
     dropFirst (a@(RawAvp t v) : rest)
-      | t == psCode && v == ourTag = rest
-      | otherwise = a : dropFirst rest
+      | t == psCode && v == ourTag = Just rest
+      | otherwise = (a :) <$> dropFirst rest
 
-resolvePinnedTargets :: MuxRuntime -> Dictionary -> MuxPlan -> IO [TargetId]
-resolvePinnedTargets mr dict plan
+resolvePinnedTargets :: MuxRuntime -> Dictionary -> ClientId -> MuxPlan -> IO [TargetId]
+resolvePinnedTargets mr dict cid plan
   | not (mpUseStatePinning plan) = pure (mpTargets plan)
   | otherwise =
       case getAttrByName dict "State" (mpRequestPacket plan) of
         Right (Just (ValOctets stBytes)) -> do
-          mPin <- lookupChallengePinCache (mrChallengePin mr) stBytes
+          mPin <- lookupChallengePinForClient (mrChallengePin mr) cid stBytes
           case mPin of
             Just pinnedTid | pinnedTid `elem` mpTargets plan -> pure [pinnedTid]
             _ -> pure (mpTargets plan)

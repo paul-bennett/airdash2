@@ -692,7 +692,7 @@ handleRawPacketBody rcfg dedup muxRt reg tel rateLimiter runner transport role p
                                               , dkPacketId = pktId pkt
                                               , dkAuthenticator = unAuthenticator (pktAuthenticator pkt)
                                               }
-                                      dRes <- checkAndRegister dedup dKey
+                                      (dRes, mTok) <- checkAndRegisterWithToken dedup dKey
                                       case dRes of
                                         DedupDuplicateInFlight -> do
                                           recordCounter tel "airdash.dedup.inflight_drop" 1 [("client", cidTxt), ("code", reqCodeTxt)]
@@ -703,33 +703,35 @@ handleRawPacketBody rcfg dedup muxRt reg tel rateLimiter runner transport role p
                                           tEnd <- getMonotonicTimeNSec
                                           let latMs = if tEnd >= tStart then fromIntegral (tEnd - tStart) / 1_000_000.0 else 0.0
                                               cachedCode = either (const (UnknownCode 0)) pktCode (decodePacket cached)
-                                          recordCounter tel "airdash.packets.sent" 1 [("client", cidTxt), ("code", T.pack (show cachedCode))]
+                                          recordCounter tel "airdash.packets.sent" 1 [("client", cidTxt), ("code", packetCodeMetricLabel cachedCode)]
                                           emitAccessLog tel (cfgTelemetry (rcfgRaw rcfg)) dict ctx spanCtx pkt cachedCode latMs (Just "cache_hit")
                                           pure (Just cached)
                                         DedupNew ->
-                                          ( do
-                                              decision <- runner rcfg muxRt reg ctx spanCtx attrsVar pkt
-                                              mReplyPkt <- realizeDecision dict (rcfgUpstreams rcfg) muxRt ctx spanCtx pkt decision
-                                              tEnd <- getMonotonicTimeNSec
-                                              let latMs = if tEnd >= tStart then fromIntegral (tEnd - tStart) / 1_000_000.0 else 0.0
-                                              recordHistogram tel "airdash.request.duration_ms" latMs [("client", cidTxt)]
-                                              case mReplyPkt of
-                                                Nothing -> do
-                                                  cancelDedup dedup dKey
-                                                  when (pktCode pkt == AccountingRequest) $
-                                                    recordCounter tel "airdash.acct.no_records" 1 [("client", cidTxt)]
-                                                  pure Nothing
-                                                Just replyPkt -> do
-                                                  let encoded = encodePacket replyPkt
-                                                  completeDedup dedup dKey encoded
-                                                  recordCounter tel "airdash.packets.sent" 1 [("client", cidTxt), ("code", packetCodeMetricLabel (pktCode replyPkt))]
-                                                  when (pktCode pkt == AccountingRequest && pktCode replyPkt /= AccountingResponse) $
-                                                    recordCounter tel "airdash.acct.no_records" 1 [("client", cidTxt)]
-                                                  recordCoaNakMetric tel dict cidTxt replyPkt
-                                                  emitAccessLog tel (cfgTelemetry (rcfgRaw rcfg)) dict ctx spanCtx pkt (pktCode replyPkt) latMs Nothing
-                                                  pure (Just encoded)
-                                          )
-                                            `onException` cancelDedup dedup dKey
+                                          let cancelOwn = maybe (cancelDedup dedup dKey) (cancelDedupWithToken dedup dKey) mTok
+                                              completeOwn bs = maybe (completeDedup dedup dKey bs) (\tok -> completeDedupWithToken dedup dKey tok bs) mTok
+                                           in ( do
+                                                  decision <- runner rcfg muxRt reg ctx spanCtx attrsVar pkt
+                                                  mReplyPkt <- realizeDecision dict (rcfgUpstreams rcfg) muxRt ctx spanCtx pkt decision
+                                                  tEnd <- getMonotonicTimeNSec
+                                                  let latMs = if tEnd >= tStart then fromIntegral (tEnd - tStart) / 1_000_000.0 else 0.0
+                                                  recordHistogram tel "airdash.request.duration_ms" latMs [("client", cidTxt)]
+                                                  case mReplyPkt of
+                                                    Nothing -> do
+                                                      cancelOwn
+                                                      when (pktCode pkt == AccountingRequest) $
+                                                        recordCounter tel "airdash.acct.no_records" 1 [("client", cidTxt)]
+                                                      pure Nothing
+                                                    Just replyPkt -> do
+                                                      let encoded = encodePacket replyPkt
+                                                      completeOwn encoded
+                                                      recordCounter tel "airdash.packets.sent" 1 [("client", cidTxt), ("code", packetCodeMetricLabel (pktCode replyPkt))]
+                                                      when (pktCode pkt == AccountingRequest && pktCode replyPkt /= AccountingResponse) $
+                                                        recordCounter tel "airdash.acct.no_records" 1 [("client", cidTxt)]
+                                                      recordCoaNakMetric tel dict cidTxt replyPkt
+                                                      emitAccessLog tel (cfgTelemetry (rcfgRaw rcfg)) dict ctx spanCtx pkt (pktCode replyPkt) latMs Nothing
+                                                      pure (Just encoded)
+                                              )
+                                                `onException` cancelOwn
 
 recordCoaNakMetric :: TelemetryHandle -> Dictionary -> Text -> Packet -> IO ()
 recordCoaNakMetric tel dict cidTxt replyPkt

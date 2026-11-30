@@ -11,12 +11,16 @@
 -- without repeating policy execution or upstream forwarding.
 module Airdash.Mux.Dedup
   ( DedupKey (..)
+  , DedupToken (..)
   , DedupLookup (..)
   , DedupCache
   , newDedupCache
   , checkAndRegister
+  , checkAndRegisterWithToken
   , completeDedup
+  , completeDedupWithToken
   , cancelDedup
+  , cancelDedupWithToken
   , sweepDedup
   , dedupEntryCount
   ) where
@@ -51,8 +55,14 @@ data DedupKey = DedupKey
 
 instance Hashable DedupKey
 
+-- | Unique ownership token returned when registering a new in-flight dedup slot,
+-- ensuring late 'cancelDedupWithToken' / 'completeDedupWithToken' calls cannot
+-- delete or overwrite a newer retransmit's entry after TTL expiry.
+newtype DedupToken = DedupToken {unDedupToken :: Word64}
+  deriving stock (Eq, Ord, Show)
+
 data DedupEntry
-  = DedupInFlight !Word64
+  = DedupInFlight !Word64 !Word64
   | DedupCompleted !ByteString !Word64
   deriving stock (Eq, Show)
 
@@ -80,6 +90,7 @@ data DedupCache = DedupCache
   , dcTtlNs :: !Word64
   , dcMaxPerShard :: !Int
   , dcHashSalt :: !Int
+  , dcNextToken :: !(TVar Word64)
   }
 
 -- | Create a new sharded 't:DedupCache' with the given shard count, entry TTL (seconds),
@@ -92,12 +103,14 @@ newDedupCache numShards ttlSec maxPerShard = do
   let salt64 = BS.foldl' (\acc b -> (acc `shiftL` 8) .|. fromIntegral b) (0 :: Word64) saltBytes
       salt = fromIntegral salt64 :: Int
   shards <- V.replicateM n (newTVarIO emptyDedupShard)
+  nextTok <- newTVarIO 1
   pure
     DedupCache
       { dcShardsVec = shards
       , dcTtlNs = ttlNs
       , dcMaxPerShard = max 16 maxPerShard
       , dcHashSalt = salt
+      , dcNextToken = nextTok
       }
 
 shardFor :: DedupCache -> DedupKey -> TVar DedupShard
@@ -109,7 +122,12 @@ shardFor cache key =
 
 -- | Atomically look up a 't:DedupKey' and, if unseen or expired, register an in-flight entry.
 checkAndRegister :: DedupCache -> DedupKey -> IO DedupLookup
-checkAndRegister cache key = do
+checkAndRegister cache key = fst <$> checkAndRegisterWithToken cache key
+
+-- | Atomically look up a 't:DedupKey' and, if unseen or expired, register an in-flight entry
+-- returning both 't:DedupLookup' and a unique ownership 't:DedupToken' when 'DedupNew'.
+checkAndRegisterWithToken :: DedupCache -> DedupKey -> IO (DedupLookup, Maybe DedupToken)
+checkAndRegisterWithToken cache key = do
   now <- getMonotonicTimeNSec
   let expAt = now + dcTtlNs cache
       cap = dcMaxPerShard cache
@@ -117,9 +135,11 @@ checkAndRegister cache key = do
   atomically $ do
     sh0 <- readTVar var
     case Map.lookup key (dsByKey sh0) of
-      Just (DedupInFlight e) | e > now -> pure DedupDuplicateInFlight
-      Just (DedupCompleted reply e) | e > now -> pure (DedupCachedReply reply)
+      Just (DedupInFlight _ e) | e > now -> pure (DedupDuplicateInFlight, Nothing)
+      Just (DedupCompleted reply e) | e > now -> pure (DedupCachedReply reply, Nothing)
       mExpired -> do
+        tok <- readTVar (dcNextToken cache)
+        writeTVar (dcNextToken cache) (tok + 1)
         let sh1 =
               case mExpired of
                 Nothing -> sh0
@@ -132,10 +152,10 @@ checkAndRegister cache key = do
         writeTVar
           var
           DedupShard
-            { dsByKey = Map.insert key (DedupInFlight expAt) (dsByKey sh2)
+            { dsByKey = Map.insert key (DedupInFlight tok expAt) (dsByKey sh2)
             , dsByExpiry = Set.insert (expAt, key) (dsByExpiry sh2)
             }
-        pure DedupNew
+        pure (DedupNew, Just (DedupToken tok))
   where
     evictForInsert now cap sh
       | Map.size (dsByKey sh) < cap =
@@ -155,37 +175,70 @@ completeDedup cache key replyBytes = do
   now <- getMonotonicTimeNSec
   let expAt = now + dcTtlNs cache
       cap = dcMaxPerShard cache
+  atomically $ modifyTVar' (shardFor cache key) (insertCompleted key replyBytes expAt cap)
+
+-- | Like 'completeDedup', but only updates the entry if it still belongs to the given 't:DedupToken'
+-- (or is absent/expired), preventing a stale worker from overwriting a newer retransmit's entry.
+completeDedupWithToken :: DedupCache -> DedupKey -> DedupToken -> ByteString -> IO ()
+completeDedupWithToken cache key (DedupToken tok) replyBytes = do
+  now <- getMonotonicTimeNSec
+  let expAt = now + dcTtlNs cache
+      cap = dcMaxPerShard cache
   atomically $ modifyTVar' (shardFor cache key) $ \sh0 ->
-    let sh1 =
-          case Map.lookup key (dsByKey sh0) of
-            Nothing -> sh0
-            Just old ->
-              DedupShard
-                { dsByKey = Map.delete key (dsByKey sh0)
-                , dsByExpiry = Set.delete (entryExpiry old, key) (dsByExpiry sh0)
-                }
-        sh2 =
-          if Map.size (dsByKey sh1) >= cap
-            then case Set.minView (dsByExpiry sh1) of
-              Nothing -> sh1
-              Just ((_, k), rest) -> DedupShard {dsByKey = Map.delete k (dsByKey sh1), dsByExpiry = rest}
-            else sh1
-     in DedupShard
-          { dsByKey = Map.insert key (DedupCompleted replyBytes expAt) (dsByKey sh2)
-          , dsByExpiry = Set.insert (expAt, key) (dsByExpiry sh2)
-          }
+    case Map.lookup key (dsByKey sh0) of
+      Just (DedupInFlight curTok e)
+        | curTok /= tok && e > now -> sh0
+      Just (DedupCompleted _ e)
+        | e > now -> sh0
+      _ -> insertCompleted key replyBytes expAt cap sh0
+
+insertCompleted :: DedupKey -> ByteString -> Word64 -> Int -> DedupShard -> DedupShard
+insertCompleted key replyBytes expAt cap sh0 =
+  let sh1 =
+        case Map.lookup key (dsByKey sh0) of
+          Nothing -> sh0
+          Just old ->
+            DedupShard
+              { dsByKey = Map.delete key (dsByKey sh0)
+              , dsByExpiry = Set.delete (entryExpiry old, key) (dsByExpiry sh0)
+              }
+      sh2 =
+        if Map.size (dsByKey sh1) >= cap
+          then case Set.minView (dsByExpiry sh1) of
+            Nothing -> sh1
+            Just ((_, k), rest) -> DedupShard {dsByKey = Map.delete k (dsByKey sh1), dsByExpiry = rest}
+          else sh1
+   in DedupShard
+        { dsByKey = Map.insert key (DedupCompleted replyBytes expAt) (dsByKey sh2)
+        , dsByExpiry = Set.insert (expAt, key) (dsByExpiry sh2)
+        }
 
 -- | Remove an in-flight entry on error or drop so subsequent retries are not suppressed.
+-- Never removes a 'DedupCompleted' cached reply.
 cancelDedup :: DedupCache -> DedupKey -> IO ()
 cancelDedup cache key =
   atomically $ modifyTVar' (shardFor cache key) $ \sh ->
     case Map.lookup key (dsByKey sh) of
-      Nothing -> sh
-      Just old ->
+      Just old@(DedupInFlight _ _) ->
         DedupShard
           { dsByKey = Map.delete key (dsByKey sh)
           , dsByExpiry = Set.delete (entryExpiry old, key) (dsByExpiry sh)
           }
+      _ -> sh
+
+-- | Remove an in-flight entry only if it matches the caller's 't:DedupToken', preventing
+-- a slow timed-out request from deleting a newer retransmit's in-flight or completed entry.
+cancelDedupWithToken :: DedupCache -> DedupKey -> DedupToken -> IO ()
+cancelDedupWithToken cache key (DedupToken tok) =
+  atomically $ modifyTVar' (shardFor cache key) $ \sh ->
+    case Map.lookup key (dsByKey sh) of
+      Just old@(DedupInFlight curTok _)
+        | curTok == tok ->
+            DedupShard
+              { dsByKey = Map.delete key (dsByKey sh)
+              , dsByExpiry = Set.delete (entryExpiry old, key) (dsByExpiry sh)
+              }
+      _ -> sh
 
 -- | Evict all expired entries across every shard and return the total number of entries removed.
 sweepDedup :: DedupCache -> IO Int
@@ -208,5 +261,5 @@ dedupEntryCount cache =
   V.foldM (\acc var -> (+ acc) . Map.size . dsByKey <$> readTVarIO var) 0 (dcShardsVec cache)
 
 entryExpiry :: DedupEntry -> Word64
-entryExpiry (DedupInFlight e) = e
+entryExpiry (DedupInFlight _ e) = e
 entryExpiry (DedupCompleted _ e) = e
