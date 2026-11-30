@@ -283,15 +283,24 @@ main = do
         Right res -> do
           let req = cerRequest res
               resp = cerResponse res
-          if coJson opts
-            then BS8.putStrLn (formatResponseJson dict secret (pktAuthenticator req) res)
-            else TIO.putStr (formatResponseText dict secret (pktAuthenticator req) res)
-          let sigOk = cerResponseAuthValid res && cerResponseCodeValid res && cerMessageAuthValid res /= Just False
+              hasEap =
+                case getAttrByName dict "EAP-Message" req of
+                  Right (Just _) -> True
+                  _ -> False
+              needMa = coForceMa opts || pktCode req == StatusServer || hasEap
+              maOk =
+                if needMa
+                  then cerMessageAuthValid res == Just True
+                  else cerMessageAuthValid res /= Just False
+              sigOk = cerResponseAuthValid res && cerResponseCodeValid res && maOk
           if not sigOk
             then do
-              TIO.hPutStrLn stderr "Warning: server response failed cryptographic or response-code verification!"
+              TIO.hPutStrLn stderr "Error: server response failed cryptographic, Message-Authenticator, or response-code verification!"
               pure 3
-            else
+            else do
+              if coJson opts
+                then BS8.putStrLn (formatResponseJson dict secret (pktAuthenticator req) res)
+                else TIO.putStr (formatResponseText dict secret (pktAuthenticator req) res)
               pure $
                 if isPositiveResponse (pktCode resp)
                   then 0

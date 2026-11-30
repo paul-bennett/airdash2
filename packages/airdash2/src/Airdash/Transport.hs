@@ -27,7 +27,8 @@ import Control.Concurrent.STM
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
-import Network.Radius'.Types (Packet, PacketId)
+import Network.Radius'.Crypto (verifyResponseAuth)
+import Network.Radius'.Types (Packet (..), PacketId)
 import Network.TLS qualified as TLS
 import Airdash.Retransmit (RetransmitPolicy)
 import Airdash.Transport.RadSec (buildClientTlsParams, newRadSecClientPoolDynamicWithDropHook)
@@ -159,7 +160,8 @@ syncUpstreamPoolsWithTls mgr newDefs tlsMap = do
   atomically $ writeTVar var (Map.fromList rebuilt)
   mapM_ closePool (removed <> replaced)
 
--- | Send a single-shot request to the named upstream target with a millisecond timeout.
+-- | Send a single-shot request to the named upstream target with a millisecond timeout,
+-- authenticating each candidate reply against the upstream's shared secret before resolving.
 sendToUpstream ::
   UpstreamPoolManager ->
   TargetId ->
@@ -168,13 +170,15 @@ sendToUpstream ::
   IO (Either Text Packet)
 sendToUpstream mgr tid timeoutMs buildPkt = do
   mPool <- Map.lookup tid <$> readTVarIO (upmPools mgr)
+  let verifyFor ud req resp = verifyResponseAuth (upstreamSecret ud) (pktAuthenticator req) resp
   case mPool of
     Nothing -> pure (Left ("Unknown upstream target: " <> unTargetId tid))
-    Just (PoolUDP _ p) -> sendViaUdpPool p timeoutMs buildPkt
-    Just (PoolTCP _ p) -> sendViaStreamPool p timeoutMs buildPkt
-    Just (PoolRadSec _ _ p) -> sendViaStreamPool p timeoutMs buildPkt
+    Just (PoolUDP ud p) -> sendViaUdpPoolVerified p timeoutMs (verifyFor ud) buildPkt
+    Just (PoolTCP ud p) -> sendViaStreamPoolVerified p timeoutMs (verifyFor ud) buildPkt
+    Just (PoolRadSec ud _ p) -> sendViaStreamPoolVerified p timeoutMs (verifyFor ud) buildPkt
 
--- | Send a request to an upstream using an RFC 5080 'RetransmitPolicy'.
+-- | Send a request to an upstream using an RFC 5080 'RetransmitPolicy',
+-- authenticating each candidate reply against the upstream's shared secret before resolving.
 -- On UDP, preserves the exact 'PacketId' and @Authenticator@ across retransmits
 -- on the same socket slot so upstream RFC 5080 dedup caches recognize retries.
 -- Returns @(responsePacket, retransmitCount)@.
@@ -187,11 +191,12 @@ sendToUpstreamWithRetransmit ::
   IO (Either Text (Packet, Int))
 sendToUpstreamWithRetransmit mgr tid policy onAttempt buildPkt = do
   mPool <- Map.lookup tid <$> readTVarIO (upmPools mgr)
+  let verifyFor ud req resp = verifyResponseAuth (upstreamSecret ud) (pktAuthenticator req) resp
   case mPool of
     Nothing -> pure (Left ("Unknown upstream target: " <> unTargetId tid))
-    Just (PoolUDP _ p) -> sendViaUdpPoolWithRetransmit p policy onAttempt buildPkt
-    Just (PoolTCP _ p) -> sendViaStreamPoolWithRetransmit p policy onAttempt buildPkt
-    Just (PoolRadSec _ _ p) -> sendViaStreamPoolWithRetransmit p policy onAttempt buildPkt
+    Just (PoolUDP ud p) -> sendViaUdpPoolWithRetransmitVerified p policy (verifyFor ud) onAttempt buildPkt
+    Just (PoolTCP ud p) -> sendViaStreamPoolWithRetransmitVerified p policy (verifyFor ud) onAttempt buildPkt
+    Just (PoolRadSec ud _ p) -> sendViaStreamPoolWithRetransmitVerified p policy (verifyFor ud) onAttempt buildPkt
 
 -- | Return the current number of active socket/connection slots for the given upstream target.
 upstreamPoolSlotCount :: UpstreamPoolManager -> TargetId -> IO Int

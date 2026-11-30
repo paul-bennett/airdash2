@@ -596,6 +596,7 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
 
     classifyTransportError :: Text -> Text
     classifyTransportError err
+      | "response authenticator" `T.isInfixOf` T.toLower err = "bad_authenticator"
       | "timed out" `T.isInfixOf` err || "reached MRD" `T.isInfixOf` err = "timeout"
       | "pool exhausted" `T.isInfixOf` err = "pool_exhausted"
       | "Re-key" `T.isInfixOf` err = "rekey_error"

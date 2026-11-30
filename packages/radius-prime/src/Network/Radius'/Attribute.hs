@@ -101,6 +101,10 @@ getAttrsDef dict def pkt = do
 decodeAllAttrs :: Dictionary -> Packet -> [DecodedAvp]
 decodeAllAttrs dict pkt = concatMap decodeOne (pktAvps pkt)
   where
+    decodeKnown avp def raw
+      | flagEncrypt (adFlags def) /= EncryptNone = DecodedKnown def (ValOctets raw)
+      | otherwise = either (const (DecodedUnknown avp)) (DecodedKnown def) (decodeAttrValue def raw)
+
     decodeOne avp@(RawAvp 26 body) =
       case extractVsaVendorId body of
         Just vid ->
@@ -108,8 +112,7 @@ decodeAllAttrs dict pkt = concatMap decodeOne (pktAvps pkt)
            in case decodeVsa fmt body of
                 Right (_, subs) ->
                   [ case lookupVsaAttr vid vType dict of
-                      Just def ->
-                        either (const (DecodedUnknown avp)) (DecodedKnown def) (decodeAttrValue def subVal)
+                      Just def -> decodeKnown avp def subVal
                       Nothing -> DecodedUnknown avp
                   | (vType, subVal) <- subs
                   ]
@@ -119,13 +122,11 @@ decodeAllAttrs dict pkt = concatMap decodeOne (pktAvps pkt)
       | isShortExtended ty && BS.length body >= 1 =
           let subTy = BS.index body 0
            in case lookupExtendedAttr ty subTy dict of
-                Just def ->
-                  [either (const (DecodedUnknown avp)) (DecodedKnown def) (decodeAttrValue def (BS.drop 1 body))]
+                Just def -> [decodeKnown avp def (BS.drop 1 body)]
                 Nothing -> [DecodedUnknown avp]
       | otherwise =
           case lookupStandardAttr ty dict of
-            Just def ->
-              [either (const (DecodedUnknown avp)) (DecodedKnown def) (decodeAttrValue def body)]
+            Just def -> [decodeKnown avp def body]
             Nothing -> [DecodedUnknown avp]
 
 -- | Extract raw wire value payloads matching an 't:AttrDef' from a list of 't:RawAvp's.

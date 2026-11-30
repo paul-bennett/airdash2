@@ -25,6 +25,7 @@ module Airdash.Client
     -- * Response Formatting (Text & JSON)
   , formatResponseText
   , formatResponseJson
+  , decodeResponseAvps
 
     -- * Live Request Execution (UDP, TCP, RadSec with RFC 5080 Retransmits)
   , sendClientRequest
@@ -36,6 +37,8 @@ import Data.Bits ((.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
+import Data.Char (isHexDigit)
+import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -281,6 +284,12 @@ buildClientRequest dict secret code pid reqAuth forceMa rawPairs = do
             _ -> TE.encodeUtf8 v
         [] -> fallback
 
+    isPreHashedChapHex :: Text -> Bool
+    isPreHashedChapHex txt =
+      case T.stripPrefix "0x" (T.toLower txt) of
+        Just hex -> T.length hex == 34 && T.all isHexDigit hex
+        Nothing -> False
+
     addOneAttr :: ByteString -> Int -> Packet -> (Text, Text) -> Either Text Packet
     addOneAttr chapChal idx pkt (attrName, valTxt) =
       case lookupByName attrName dict of
@@ -289,7 +298,7 @@ buildClientRequest dict secret code pid reqAuth forceMa rawPairs = do
           case flagEncrypt (adFlags ad) of
             EncryptNone
               | T.toLower (adName ad) == "chap-password"
-                  && not ("0x" `T.isPrefixOf` T.toLower valTxt) ->
+                  && not (isPreHashedChapHex valTxt) ->
                   let resp16 = computeChapResponse pid (TE.encodeUtf8 valTxt) chapChal
                       chapBytes = BS.cons pid resp16
                    in mapLeft (T.pack . show) (addAttrByName dict (adName ad) (ValOctets chapBytes) pkt)
@@ -309,7 +318,7 @@ buildClientRequest dict secret code pid reqAuth forceMa rawPairs = do
                   s0 = (if BS.length ra > 0 then BS.index ra (idx `mod` BS.length ra) else 0x80) .|. 0x80
                   s1 = fromIntegral ((idx * 37 + fromIntegral pid) `mod` 256) :: Word8
                   salt = BS.pack [s0, s1]
-               in mapLeft (T.pack . show) (setEncryptedAttr dict (adOid ad) secret reqAuth salt mTag (TE.encodeUtf8 plainTxt) pkt)
+               in mapLeft (T.pack . show) (addEncryptedAttr dict (adOid ad) secret reqAuth salt mTag (TE.encodeUtf8 plainTxt) pkt)
 
     splitTagPrefix :: Text -> (Maybe Word8, Text)
     splitTagPrefix txt =
@@ -428,14 +437,14 @@ sendUdpClient dict target policy reqPkt0 forceMa onAttempt = do
                 Left (ex :: SomeException) -> pure (Left ("UDP send failed: " <> T.pack (show ex)))
                 Right () -> do
                   deadlineNs <- (+ (fromIntegral waitMs * 1_000_000)) <$> getMonotonicTimeNSec
-                  mResp <- recvMatchingUdp sock (pktId sentPkt) deadlineNs
+                  mResp <- recvMatchingUdp sock (ctSecret target) (pktAuthenticator sentPkt) (pktId sentPkt) deadlineNs
                   case mResp of
                     Right (Just resp) -> pure (Right (sentPkt, resp, attempt - 1))
                     Right Nothing -> loop sock startNs (attempt + 1) plannedMs
                     Left err -> pure (Left err)
 
-recvMatchingUdp :: Socket -> PacketId -> Word64 -> IO (Either Text (Maybe Packet))
-recvMatchingUdp sock expectedId deadlineNs = go
+recvMatchingUdp :: Socket -> SharedSecret -> Authenticator -> PacketId -> Word64 -> IO (Either Text (Maybe Packet))
+recvMatchingUdp sock secret reqAuth expectedId deadlineNs = go
   where
     go = do
       nowNs <- getMonotonicTimeNSec
@@ -449,7 +458,10 @@ recvMatchingUdp sock expectedId deadlineNs = go
             Right Nothing -> pure (Right Nothing)
             Right (Just raw) ->
               case decodePacket raw of
-                Right pkt | pktId pkt == expectedId -> pure (Right (Just pkt))
+                Right pkt
+                  | pktId pkt == expectedId
+                      && verifyResponseAuth secret reqAuth pkt ->
+                      pure (Right (Just pkt))
                 _ -> go
 
 openTcpStream :: ClientTarget -> IO (Either Text ByteStream)
@@ -615,26 +627,46 @@ formatResponseJson dict secret reqAuth res =
             , "attributes" .= [object ["name" .= k, "value" .= v] | (k, v) <- attrs]
             ]
 
+-- | Decode all response AVPs into @(name, formattedValue)@ pairs, decrypting each
+-- encrypted attribute occurrence individually using the request authenticator and shared secret.
 decodeResponseAvps :: Dictionary -> SharedSecret -> Authenticator -> Packet -> [(Text, Text)]
 decodeResponseAvps dict secret reqAuth resp =
-  map renderDecoded (decodeAllAttrs dict resp)
+  go Map.empty Map.empty (decodeAllAttrs dict resp)
   where
+    go _ _ [] = []
+    go cache idxMap (d : rest) =
+      case d of
+        DecodedUnknown (RawAvp t v) ->
+          ("Attr-" <> T.pack (show t), "0x" <> bytesToHex v) : go cache idxMap rest
+        DecodedKnown ad av ->
+          case flagEncrypt (adFlags ad) of
+            EncryptNone ->
+              (adName ad, renderValue (adName ad) av) : go cache idxMap rest
+            _ ->
+              let oid = adOid ad
+                  occIdx = Map.findWithDefault 0 oid idxMap
+                  idxMap' = Map.insert oid (occIdx + 1) idxMap
+                  (vals, cache') =
+                    case Map.lookup oid cache of
+                      Just cached -> (cached, cache)
+                      Nothing ->
+                        let decoded =
+                              case getDecryptedAttrs dict oid secret reqAuth resp of
+                                Right xs -> xs
+                                Left _ -> []
+                         in (decoded, Map.insert oid decoded cache)
+                  rendered =
+                    case drop occIdx vals of
+                      ((Just tag, plain) : _) -> T.pack (show tag) <> ":" <> TE.decodeUtf8Lenient plain
+                      ((Nothing, plain) : _) -> TE.decodeUtf8Lenient plain
+                      [] -> renderValue (adName ad) av
+               in (adName ad, rendered) : go cache' idxMap' rest
+
     renderValue aName av =
       case av of
         ValOctets bs -> "0x" <> bytesToHex bs
         ValTagged t (ValOctets bs) -> T.pack (show t) <> ":0x" <> bytesToHex bs
         _ -> formatAttrValue dict aName av
-
-    renderDecoded (DecodedKnown ad av) =
-      case flagEncrypt (adFlags ad) of
-        EncryptNone -> (adName ad, renderValue (adName ad) av)
-        _ ->
-          case getDecryptedAttr dict (adOid ad) secret reqAuth resp of
-            Right (Just (Just tag, plain)) -> (adName ad, T.pack (show tag) <> ":" <> TE.decodeUtf8Lenient plain)
-            Right (Just (Nothing, plain)) -> (adName ad, TE.decodeUtf8Lenient plain)
-            _ -> (adName ad, renderValue (adName ad) av)
-    renderDecoded (DecodedUnknown (RawAvp t v)) =
-      ("Attr-" <> T.pack (show t), "0x" <> bytesToHex v)
 
 bytesToHex :: ByteString -> Text
 bytesToHex = T.pack . concatMap hexByte . BS.unpack

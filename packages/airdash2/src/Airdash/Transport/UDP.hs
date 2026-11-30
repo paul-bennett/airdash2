@@ -21,7 +21,9 @@ module Airdash.Transport.UDP
   , newUdpClientPoolWithDropHook
   , closeUdpClientPool
   , sendViaUdpPool
+  , sendViaUdpPoolVerified
   , sendViaUdpPoolWithRetransmit
+  , sendViaUdpPoolWithRetransmitVerified
   , udpPoolSlotCount
   ) where
 
@@ -38,7 +40,7 @@ import Data.IntMap.Strict (IntMap)
 import Data.IntMap.Strict qualified as IntMap
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Word (Word64)
+import Data.Word (Word64, Word8)
 import GHC.Clock (getMonotonicTimeNSec)
 import Network.Radius'.Types (Packet (..), PacketCode (..), PacketId)
 import Network.Radius'.Wire (decodePacket, encodePacket)
@@ -48,7 +50,7 @@ import Network.Socket.ByteString qualified as SB
 import Numeric (showHex)
 import System.Timeout (timeout)
 import Airdash.Retransmit
-import Airdash.Transport.Stream (IdMask256, allocIdFromMask, freeIdInMask, fullIdMask)
+import Airdash.Transport.Stream (IdMask256, allocIdFromMaskFrom, freeIdInMask, fullIdMask)
 import Airdash.Types (PeerAddr (..))
 
 -- | Default 4 MiB kernel UDP socket buffer target (silently falls back to OS max).
@@ -138,9 +140,16 @@ sockAddrToPeer other = PeerAddr (T.pack (show other)) 0
 
 -- Auto-scaling multi-socket UDP upstream pool
 
+data UdpPendingWaiter = UdpPendingWaiter
+  { upwValidate :: !(Packet -> Bool)
+  , upwSawInvalid :: !(TVar Bool)
+  , upwRespVar :: !(TMVar (Either Text Packet))
+  }
+
 data UdpSlot = UdpSlot
   { usFreeIds :: !(TVar IdMask256)
-  , usPending :: !(TVar (IntMap (TMVar (Either Text Packet))))
+  , usNextId :: !(TVar Word8)
+  , usPending :: !(TVar (IntMap UdpPendingWaiter))
   , usAlive :: !(TVar Bool)
   , usSock :: !Socket
   , usClose :: IO ()
@@ -166,7 +175,8 @@ newUdpClientPool host port maxSlots =
   newUdpClientPoolWithDropHook host port maxSlots (\_ -> pure ())
 
 -- | Create a new 't:UdpClientPool' invoking @onDrop reason@ whenever an unsolicited/late
--- reply arrives for an unknown 'PacketId' (@"unmatched_id"@) or fails decoding (@"malformed"@).
+-- reply arrives for an unknown 'PacketId' (@"unmatched_id"@), fails authentication
+-- (@"invalid_authenticator"@), or fails decoding (@"malformed"@).
 newUdpClientPoolWithDropHook :: String -> Int -> Int -> (Text -> IO ()) -> IO UdpClientPool
 newUdpClientPoolWithDropHook host port maxSlots onDrop = do
   slotsVar <- newTVarIO []
@@ -207,7 +217,7 @@ closeUdpSlot slot = do
     m <- readTVar (usPending slot)
     writeTVar (usPending slot) IntMap.empty
     pure (IntMap.elems m)
-  mapM_ (\mv -> atomically (voidTryPut mv (Left "UDP slot closed"))) ws
+  mapM_ (\w -> atomically (voidTryPut (upwRespVar w) (Left "UDP slot closed"))) ws
   usClose slot
   selfTid <- myThreadId
   unless (asyncThreadId (usReader slot) == selfTid) $
@@ -224,10 +234,34 @@ sendViaUdpPool ::
   Int ->
   (PacketId -> IO Packet) ->
   IO (Either Text Packet)
-sendViaUdpPool pool timeoutMs buildPkt =
-  fmap fst <$> sendViaUdpPoolWithRetransmit pool (singleShotPolicy timeoutMs) (\_ _ -> pure ()) (\pid _ -> buildPkt pid)
+sendViaUdpPool pool timeoutMs =
+  sendViaUdpPoolVerified pool timeoutMs (\_ _ -> True)
+
+-- | Send a single-shot UDP RADIUS request verifying each candidate reply with
+-- @validateResp reqPkt respPkt@ before resolving the wait (preventing spoofed
+-- or stale late replies on a reused 'PacketId' from poisoning the request).
+sendViaUdpPoolVerified ::
+  UdpClientPool ->
+  Int ->
+  (Packet -> Packet -> Bool) ->
+  (PacketId -> IO Packet) ->
+  IO (Either Text Packet)
+sendViaUdpPoolVerified pool timeoutMs validateResp buildPkt =
+  fmap fst <$> sendViaUdpPoolWithRetransmitVerified pool (singleShotPolicy timeoutMs) validateResp (\_ _ -> pure ()) (\pid _ -> buildPkt pid)
 
 -- | Send a request over a pooled UDP socket following an RFC 5080 't:RetransmitPolicy'.
+sendViaUdpPoolWithRetransmit ::
+  UdpClientPool ->
+  RetransmitPolicy ->
+  (Int -> Int -> IO ()) ->
+  (PacketId -> Int -> IO Packet) ->
+  IO (Either Text (Packet, Int))
+sendViaUdpPoolWithRetransmit pool policy =
+  sendViaUdpPoolWithRetransmitVerified pool policy (\_ _ -> True)
+
+-- | Send a request over a pooled UDP socket following an RFC 5080 't:RetransmitPolicy',
+-- authenticating each candidate reply with @validateResp reqPkt respPkt@ inside
+-- the reader before resolving the in-flight wait.
 --
 --   * For @Access-Request@, @Status-Server@, @CoA-Request@, and @Disconnect-Request@
 --     (or when @rpUpdateAcctDelayTime@ is @False@), holds a single @(slot, PacketId, respVar)@
@@ -237,18 +271,20 @@ sendViaUdpPool pool timeoutMs buildPkt =
 --     rebuilds on retries with elapsed seconds and a fresh 'PacketId' + recomputed RFC 2866 authenticator.
 --
 -- Returns @(responsePacket, retransmitCount)@ where @retransmitCount == 0@ on first-try success.
-sendViaUdpPoolWithRetransmit ::
+sendViaUdpPoolWithRetransmitVerified ::
   UdpClientPool ->
   RetransmitPolicy ->
+  (Packet -> Packet -> Bool) ->
   (Int -> Int -> IO ()) ->
   (PacketId -> Int -> IO Packet) ->
   IO (Either Text (Packet, Int))
-sendViaUdpPoolWithRetransmit pool policy onAttempt buildPkt = do
+sendViaUdpPoolWithRetransmitVerified pool policy validateResp onAttempt buildPkt = do
   eLease <- acquireSlotAndId pool
   case eLease of
     Left err -> pure (Left err)
-    Right (slot, pid, respVar) -> do
+    Right (slot, pid, sawBadVar, respVar) -> do
       pkt0 <- buildPkt pid 0
+      installValidator slot pid (validateResp pkt0) sawBadVar respVar
       startNs <- getMonotonicTimeNSec
       if rpUpdateAcctDelayTime policy && pktCode pkt0 == AccountingRequest
         then do
@@ -269,29 +305,48 @@ sendViaUdpPoolWithRetransmit pool policy onAttempt buildPkt = do
                     Right () -> do
                       mResp <- timeout (waitMs * 1000) (atomically (takeTMVar respVar))
                       case mResp of
-                        Just (Right resp) -> pure (Right (Just resp, plannedMs))
+                        Just (Right resp) -> pure (Right (Just resp, plannedMs, False))
                         Just (Left err) -> pure (Left err)
-                        Nothing -> pure (Right (Nothing, plannedMs))
+                        Nothing -> do
+                          hadBad <- readTVarIO sawBadVar
+                          pure (Right (Nothing, plannedMs, hadBad))
           case res1 of
             Left err -> pure (Left err)
-            Right (Just resp, _) -> pure (Right (resp, 0))
-            Right (Nothing, prevDelay) -> loopFreshAcct startNs 2 prevDelay
+            Right (Just resp, _, _) -> pure (Right (resp, 0))
+            Right (Nothing, prevDelay, hadBad) -> loopFreshAcct startNs 2 prevDelay hadBad
         else
           bracket (pure ()) (\_ -> releaseSlotId slot pid) $ \_ ->
-            loopSameId slot respVar (encodePacket pkt0) startNs 1 0
+            loopSameId slot sawBadVar respVar (encodePacket pkt0) startNs 1 0
   where
-    loopSameId slot respVar wire startNs attempt prevDelay = do
+    installValidator slot pid checkFn sawBadVar respVar =
+      atomically $
+        modifyTVar'
+          (usPending slot)
+          (IntMap.insert (fromIntegral pid) (UdpPendingWaiter checkFn sawBadVar respVar))
+
+    loopSameId slot sawBadVar respVar wire startNs attempt prevDelay = do
       nowNs <- getMonotonicTimeNSec
       let elapsedMs :: Int
           elapsedMs = if nowNs >= startNs then fromIntegral ((nowNs - startNs) `div` 1_000_000) else 0
       if not (shouldContinueRetransmit policy attempt elapsedMs)
-        then pure (Left ("UDP upstream timed out after " <> T.pack (show (attempt - 1)) <> " attempt(s)"))
+        then do
+          hadBad <- readTVarIO sawBadVar
+          pure $
+            Left $
+              if hadBad
+                then "Invalid upstream response authenticator"
+                else "UDP upstream timed out after " <> T.pack (show (attempt - 1)) <> " attempt(s)"
         else do
           u <- sampleUnitJitter
           let plannedMs = nextRetransmitDelayMs policy attempt prevDelay u
           case clampToRemainingDuration policy elapsedMs plannedMs of
-            Nothing ->
-              pure (Left ("UDP upstream reached MRD after " <> T.pack (show (attempt - 1)) <> " attempt(s)"))
+            Nothing -> do
+              hadBad <- readTVarIO sawBadVar
+              pure $
+                Left $
+                  if hadBad
+                    then "Invalid upstream response authenticator"
+                    else "UDP upstream reached MRD after " <> T.pack (show (attempt - 1)) <> " attempt(s)"
             Just waitMs -> do
               onAttempt attempt waitMs
               eSend <- try (SB.sendAll (usSock slot) wire)
@@ -304,30 +359,40 @@ sendViaUdpPoolWithRetransmit pool policy onAttempt buildPkt = do
                   case mResp of
                     Just (Right resp) -> pure (Right (resp, attempt - 1))
                     Just (Left err) -> pure (Left err)
-                    Nothing -> loopSameId slot respVar wire startNs (attempt + 1) plannedMs
+                    Nothing -> loopSameId slot sawBadVar respVar wire startNs (attempt + 1) plannedMs
 
-    loopFreshAcct startNs attempt prevDelay = do
+    loopFreshAcct startNs attempt prevDelay anyBadAuth = do
       nowNs <- getMonotonicTimeNSec
       let elapsedMs :: Int
           elapsedMs = if nowNs >= startNs then fromIntegral ((nowNs - startNs) `div` 1_000_000) else 0
           elapsedSec = max 1 (elapsedMs `div` 1000)
       if not (shouldContinueRetransmit policy attempt elapsedMs)
-        then pure (Left ("UDP upstream timed out after " <> T.pack (show (attempt - 1)) <> " attempt(s)"))
+        then
+          pure $
+            Left $
+              if anyBadAuth
+                then "Invalid upstream response authenticator"
+                else "UDP upstream timed out after " <> T.pack (show (attempt - 1)) <> " attempt(s)"
         else do
           u <- sampleUnitJitter
           let plannedMs = nextRetransmitDelayMs policy attempt prevDelay u
           case clampToRemainingDuration policy elapsedMs plannedMs of
             Nothing ->
-              pure (Left ("UDP upstream reached MRD after " <> T.pack (show (attempt - 1)) <> " attempt(s)"))
+              pure $
+                Left $
+                  if anyBadAuth
+                    then "Invalid upstream response authenticator"
+                    else "UDP upstream reached MRD after " <> T.pack (show (attempt - 1)) <> " attempt(s)"
             Just waitMs -> do
               onAttempt attempt waitMs
               eLease' <- acquireSlotAndId pool
               case eLease' of
                 Left err -> pure (Left err)
-                Right (slot', pid', respVar') -> do
+                Right (slot', pid', sawBadVar', respVar') -> do
                   mOut <-
                     bracket (pure ()) (\_ -> releaseSlotId slot' pid') $ \_ -> do
                       pkt <- buildPkt pid' elapsedSec
+                      installValidator slot' pid' (validateResp pkt) sawBadVar' respVar'
                       eSend <- try (SB.sendAll (usSock slot') (encodePacket pkt))
                       case eSend of
                         Left (ex :: SomeException) -> do
@@ -336,23 +401,25 @@ sendViaUdpPoolWithRetransmit pool policy onAttempt buildPkt = do
                         Right () -> do
                           mResp <- timeout (waitMs * 1000) (atomically (takeTMVar respVar'))
                           case mResp of
-                            Just (Right resp) -> pure (Right (Just resp))
+                            Just (Right resp) -> pure (Right (Just resp, False))
                             Just (Left err) -> pure (Left err)
-                            Nothing -> pure (Right Nothing)
+                            Nothing -> do
+                              hadBad <- readTVarIO sawBadVar'
+                              pure (Right (Nothing, hadBad))
                   case mOut of
                     Left err -> pure (Left err)
-                    Right (Just resp) -> pure (Right (resp, attempt - 1))
-                    Right Nothing -> loopFreshAcct startNs (attempt + 1) plannedMs
+                    Right (Just resp, _) -> pure (Right (resp, attempt - 1))
+                    Right (Nothing, hadBad) -> loopFreshAcct startNs (attempt + 1) plannedMs (anyBadAuth || hadBad)
 
 data UdpAcquireStep
-  = UdpAcquired !(UdpSlot, PacketId, TMVar (Either Text Packet)) ![UdpSlot]
+  = UdpAcquired !(UdpSlot, PacketId, TVar Bool, TMVar (Either Text Packet)) ![UdpSlot]
   | UdpPoolClosed ![UdpSlot]
   | UdpPoolExhausted ![UdpSlot]
   | UdpShouldOpen !Word64 ![UdpSlot]
 
 acquireSlotAndId ::
   UdpClientPool ->
-  IO (Either Text (UdpSlot, PacketId, TMVar (Either Text Packet)))
+  IO (Either Text (UdpSlot, PacketId, TVar Bool, TMVar (Either Text Packet)))
 acquireSlotAndId pool = mask $ \restore -> do
   step <- atomically $ do
     closed <- readTVar (ucpClosed pool)
@@ -419,6 +486,7 @@ openUdpSlot host port onDrop = do
           tuneUdpSocket sock
           Sock.connect sock (addrAddress ai)
           freeVar <- newTVarIO fullIdMask
+          nextIdVar <- newTVarIO (0 :: Word8)
           pendVar <- newTVarIO IntMap.empty
           aliveVar <- newTVarIO True
           closedRef <- newIORef False
@@ -429,6 +497,7 @@ openUdpSlot host port onDrop = do
           pure
             UdpSlot
               { usFreeIds = freeVar
+              , usNextId = nextIdVar
               , usPending = pendVar
               , usAlive = aliveVar
               , usSock = sock
@@ -441,7 +510,7 @@ openUdpSlot host port onDrop = do
 
 udpReaderLoop ::
   Socket ->
-  TVar (IntMap (TMVar (Either Text Packet))) ->
+  TVar (IntMap UdpPendingWaiter) ->
   TVar Bool ->
   IO () ->
   (Text -> IO ()) ->
@@ -454,7 +523,7 @@ udpReaderLoop sock pendVar aliveVar closeOnce onDrop =
         m <- readTVar pendVar
         writeTVar pendVar IntMap.empty
         pure (IntMap.elems m)
-      mapM_ (\mv -> atomically (voidTryPut mv (Left "UDP socket closed"))) ws
+      mapM_ (\w -> atomically (voidTryPut (upwRespVar w) (Left "UDP socket closed"))) ws
       closeOnce
   where
     go = do
@@ -464,9 +533,14 @@ udpReaderLoop sock pendVar aliveVar closeOnce onDrop =
         else do
           case decodePacket raw of
             Right pkt -> do
-              mMv <- atomically $ IntMap.lookup (fromIntegral (pktId pkt)) <$> readTVar pendVar
-              case mMv of
-                Just mv -> atomically (voidTryPut mv (Right pkt))
+              mWaiter <- atomically $ IntMap.lookup (fromIntegral (pktId pkt)) <$> readTVar pendVar
+              case mWaiter of
+                Just w
+                  | upwValidate w pkt ->
+                      atomically (voidTryPut (upwRespVar w) (Right pkt))
+                  | otherwise -> do
+                      atomically (writeTVar (upwSawInvalid w) True)
+                      onDrop "invalid_authenticator" `catch` (\(_ :: SomeException) -> pure ())
                 Nothing -> onDrop "unmatched_id" `catch` (\(_ :: SomeException) -> pure ())
             Left _ ->
               onDrop "malformed" `catch` (\(_ :: SomeException) -> pure ())
@@ -479,7 +553,7 @@ partitionMAlive (s : ss) = do
   (alive, dead) <- partitionMAlive ss
   pure (if ok then (s : alive, dead) else (alive, s : dead))
 
-tryAllocExisting :: [UdpSlot] -> STM (Maybe (UdpSlot, PacketId, TMVar (Either Text Packet)))
+tryAllocExisting :: [UdpSlot] -> STM (Maybe (UdpSlot, PacketId, TVar Bool, TMVar (Either Text Packet)))
 tryAllocExisting [] = pure Nothing
 tryAllocExisting (s : ss) = do
   ok <- readTVar (usAlive s)
@@ -487,16 +561,19 @@ tryAllocExisting (s : ss) = do
     then tryAllocExisting ss
     else tryAllocOne s >>= maybe (tryAllocExisting ss) (pure . Just)
 
-tryAllocOne :: UdpSlot -> STM (Maybe (UdpSlot, PacketId, TMVar (Either Text Packet)))
+tryAllocOne :: UdpSlot -> STM (Maybe (UdpSlot, PacketId, TVar Bool, TMVar (Either Text Packet)))
 tryAllocOne slot = do
   maskVal <- readTVar (usFreeIds slot)
-  case allocIdFromMask maskVal of
+  cursor <- readTVar (usNextId slot)
+  case allocIdFromMaskFrom cursor maskVal of
     Nothing -> pure Nothing
     Just (pid, mask') -> do
       mv <- newEmptyTMVar
+      sawBad <- newTVar False
       writeTVar (usFreeIds slot) mask'
-      modifyTVar' (usPending slot) (IntMap.insert (fromIntegral pid) mv)
-      pure (Just (slot, pid, mv))
+      writeTVar (usNextId slot) (pid + 1)
+      modifyTVar' (usPending slot) (IntMap.insert (fromIntegral pid) (UdpPendingWaiter (const False) sawBad mv))
+      pure (Just (slot, pid, sawBad, mv))
 
 releaseSlotId :: UdpSlot -> PacketId -> IO ()
 releaseSlotId slot pid =

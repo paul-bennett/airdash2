@@ -35,6 +35,7 @@ module Airdash.Transport.Stream
   , IdMask256 (..)
   , fullIdMask
   , allocIdFromMask
+  , allocIdFromMaskFrom
   , freeIdInMask
   , StreamClientPool
   , newStreamClientPool
@@ -42,7 +43,9 @@ module Airdash.Transport.Stream
   , closeStreamClientPool
   , retireStreamPoolSlots
   , sendViaStreamPool
+  , sendViaStreamPoolVerified
   , sendViaStreamPoolWithRetransmit
+  , sendViaStreamPoolWithRetransmitVerified
   , streamPoolSlotCount
   ) where
 
@@ -51,7 +54,7 @@ import Control.Concurrent.Async (Async, async, asyncWithUnmask, asyncThreadId, c
 import Control.Concurrent.STM
 import Control.Exception (SomeException, bracket, catch, finally, mask, mask_, onException, try)
 import Control.Monad (unless)
-import Data.Bits (clearBit, countTrailingZeros, setBit)
+import Data.Bits (clearBit, countTrailingZeros, setBit, shiftL, (.&.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.IORef
@@ -410,20 +413,77 @@ fullIdMask = IdMask256 maxBound maxBound maxBound maxBound
 
 -- | Allocate the lowest free 'PacketId' from an 't:IdMask256' in @O(1)@ via 'countTrailingZeros'.
 allocIdFromMask :: IdMask256 -> Maybe (Word8, IdMask256)
-allocIdFromMask (IdMask256 w0 w1 w2 w3)
-  | w0 /= 0 =
-      let i = countTrailingZeros w0
-       in Just (fromIntegral i, IdMask256 (clearBit w0 i) w1 w2 w3)
-  | w1 /= 0 =
-      let i = countTrailingZeros w1
-       in Just (fromIntegral (64 + i), IdMask256 w0 (clearBit w1 i) w2 w3)
-  | w2 /= 0 =
-      let i = countTrailingZeros w2
-       in Just (fromIntegral (128 + i), IdMask256 w0 w1 (clearBit w2 i) w3)
-  | w3 /= 0 =
-      let i = countTrailingZeros w3
-       in Just (fromIntegral (192 + i), IdMask256 w0 w1 w2 (clearBit w3 i))
-  | otherwise = Nothing
+allocIdFromMask = allocIdFromMaskFrom 0
+
+-- | Allocate the next free 'PacketId' from an 't:IdMask256' starting at @startPid@
+-- (wrapping modulo 256) in @O(1)@ via masked 'countTrailingZeros', maximizing reuse delay.
+allocIdFromMaskFrom :: Word8 -> IdMask256 -> Maybe (Word8, IdMask256)
+allocIdFromMaskFrom startPid (IdMask256 w0 w1 w2 w3)
+  | w0 == 0 && w1 == 0 && w2 == 0 && w3 == 0 = Nothing
+  | otherwise =
+      let s = fromIntegral startPid :: Int
+          limb = s `div` 64
+          bitOff = s `mod` 64
+          hiMask :: Word64
+          hiMask = maxBound `shiftL` bitOff
+          pickFrom :: Int -> Word64 -> Maybe (Word8, IdMask256)
+          pickFrom 0 w
+            | w /= 0 =
+                let i = countTrailingZeros w
+                 in Just (fromIntegral i, IdMask256 (clearBit w0 i) w1 w2 w3)
+            | otherwise = Nothing
+          pickFrom 1 w
+            | w /= 0 =
+                let i = countTrailingZeros w
+                 in Just (fromIntegral (64 + i), IdMask256 w0 (clearBit w1 i) w2 w3)
+            | otherwise = Nothing
+          pickFrom 2 w
+            | w /= 0 =
+                let i = countTrailingZeros w
+                 in Just (fromIntegral (128 + i), IdMask256 w0 w1 (clearBit w2 i) w3)
+            | otherwise = Nothing
+          pickFrom _ w
+            | w /= 0 =
+                let i = countTrailingZeros w
+                 in Just (fromIntegral (192 + i), IdMask256 w0 w1 w2 (clearBit w3 i))
+            | otherwise = Nothing
+       in case limb of
+            0 ->
+              firstJust
+                [ pickFrom 0 (w0 .&. hiMask)
+                , pickFrom 1 w1
+                , pickFrom 2 w2
+                , pickFrom 3 w3
+                , pickFrom 0 w0
+                ]
+            1 ->
+              firstJust
+                [ pickFrom 1 (w1 .&. hiMask)
+                , pickFrom 2 w2
+                , pickFrom 3 w3
+                , pickFrom 0 w0
+                , pickFrom 1 w1
+                ]
+            2 ->
+              firstJust
+                [ pickFrom 2 (w2 .&. hiMask)
+                , pickFrom 3 w3
+                , pickFrom 0 w0
+                , pickFrom 1 w1
+                , pickFrom 2 w2
+                ]
+            _ ->
+              firstJust
+                [ pickFrom 3 (w3 .&. hiMask)
+                , pickFrom 0 w0
+                , pickFrom 1 w1
+                , pickFrom 2 w2
+                , pickFrom 3 w3
+                ]
+  where
+    firstJust [] = Nothing
+    firstJust (Just x : _) = Just x
+    firstJust (Nothing : xs) = firstJust xs
 
 -- | Return a previously allocated 'PacketId' to an 't:IdMask256'.
 freeIdInMask :: Word8 -> IdMask256 -> IdMask256
@@ -437,9 +497,16 @@ freeIdInMask pid (IdMask256 w0 w1 w2 w3)
 
 -- Auto-scaling multiplexed stream client pool (>256 concurrent in-flight IDs)
 
+data StreamPendingWaiter = StreamPendingWaiter
+  { spwValidate :: !(Packet -> Bool)
+  , spwSawInvalid :: !(TVar Bool)
+  , spwRespVar :: !(TMVar (Either Text Packet))
+  }
+
 data StreamSlot = StreamSlot
   { ssFreeIds :: !(TVar IdMask256)
-  , ssPending :: !(TVar (IntMap (TMVar (Either Text Packet))))
+  , ssNextId :: !(TVar Word8)
+  , ssPending :: !(TVar (IntMap StreamPendingWaiter))
   , ssAlive :: !(TVar Bool)
   , ssWriteQ :: !(TBQueue ByteString)
   , ssClose :: IO ()
@@ -464,7 +531,8 @@ newStreamClientPool maxSlots openAct =
   newStreamClientPoolWithDropHook maxSlots (\_ -> pure ()) openAct
 
 -- | Create a new 't:StreamClientPool' invoking @onDrop reason@ whenever an unsolicited/late
--- reply arrives for an unknown 'PacketId' (@"unmatched_id"@) or fails wire decoding (@"malformed"@).
+-- reply arrives for an unknown 'PacketId' (@"unmatched_id"@), fails authentication
+-- (@"invalid_authenticator"@), or fails wire decoding (@"malformed"@).
 newStreamClientPoolWithDropHook :: Int -> (Text -> IO ()) -> IO (Either Text ByteStream) -> IO StreamClientPool
 newStreamClientPoolWithDropHook maxSlots onDrop openAct = do
   slotsVar <- newTVarIO []
@@ -540,7 +608,7 @@ failAllPending slot reason = do
     m <- readTVar (ssPending slot)
     writeTVar (ssPending slot) IntMap.empty
     pure (IntMap.elems m)
-  mapM_ (\mv -> atomically (voidTryPut mv (Left reason))) waiters
+  mapM_ (\w -> atomically (voidTryPut (spwRespVar w) (Left reason))) waiters
 
 voidTryPut :: TMVar a -> a -> STM ()
 voidTryPut mv x = do
@@ -553,14 +621,29 @@ sendViaStreamPool ::
   Int ->
   (PacketId -> IO Packet) ->
   IO (Either Text Packet)
-sendViaStreamPool pool timeoutMs buildPkt = do
+sendViaStreamPool pool timeoutMs =
+  sendViaStreamPoolVerified pool timeoutMs (\_ _ -> True)
+
+-- | Send a single RADIUS request over a 't:StreamClientPool' with a millisecond response timeout,
+-- authenticating each candidate reply via @validateResp reqPkt respPkt@ before resolving the wait.
+sendViaStreamPoolVerified ::
+  StreamClientPool ->
+  Int ->
+  (Packet -> Packet -> Bool) ->
+  (PacketId -> IO Packet) ->
+  IO (Either Text Packet)
+sendViaStreamPoolVerified pool timeoutMs validateResp buildPkt = do
   let boundedMs = max 50 timeoutMs
   eLease <- acquireSlotAndIdWithTimeout pool boundedMs 1
   case eLease of
     Left err -> pure (Left err)
-    Right (slot, pid, respVar) ->
+    Right (slot, pid, sawBadVar, respVar) ->
       bracket (pure ()) (\_ -> releaseSlotId slot pid) $ \_ -> do
         pkt <- buildPkt pid
+        atomically $
+          modifyTVar'
+            (ssPending slot)
+            (IntMap.insert (fromIntegral pid) (StreamPendingWaiter (validateResp pkt) sawBadVar respVar))
         let wire = encodePacket pkt
         mQueued <-
           timeout (boundedMs * 1000) $
@@ -581,7 +664,13 @@ sendViaStreamPool pool timeoutMs buildPkt = do
           Just True -> do
             mResp <- timeout (boundedMs * 1000) (atomically (takeTMVar respVar))
             case mResp of
-              Nothing -> pure (Left "Stream upstream timed out")
+              Nothing -> do
+                hadBad <- readTVarIO sawBadVar
+                pure $
+                  Left $
+                    if hadBad
+                      then "Invalid upstream response authenticator"
+                      else "Stream upstream timed out"
               Just res -> pure res
 
 -- | Send a request over a pooled TCP / RadSec stream following 't:RetransmitPolicy'.
@@ -593,7 +682,19 @@ sendViaStreamPoolWithRetransmit ::
   (Int -> Int -> IO ()) ->
   (PacketId -> Int -> IO Packet) ->
   IO (Either Text (Packet, Int))
-sendViaStreamPoolWithRetransmit pool policy onAttempt buildPkt = do
+sendViaStreamPoolWithRetransmit pool policy =
+  sendViaStreamPoolWithRetransmitVerified pool policy (\_ _ -> True)
+
+-- | Send a request over a pooled TCP / RadSec stream following 't:RetransmitPolicy',
+-- authenticating each candidate reply via @validateResp reqPkt respPkt@ before resolving.
+sendViaStreamPoolWithRetransmitVerified ::
+  StreamClientPool ->
+  RetransmitPolicy ->
+  (Packet -> Packet -> Bool) ->
+  (Int -> Int -> IO ()) ->
+  (PacketId -> Int -> IO Packet) ->
+  IO (Either Text (Packet, Int))
+sendViaStreamPoolWithRetransmitVerified pool policy validateResp onAttempt buildPkt = do
   startNs <- getMonotonicTimeNSec
   loop startNs 1 0 Nothing
   where
@@ -611,13 +712,13 @@ sendViaStreamPoolWithRetransmit pool policy onAttempt buildPkt = do
             Nothing -> pure (Left (maybe "Stream upstream reached MRD" id mLastErr))
             Just waitMs -> do
               onAttempt attempt waitMs
-              eRes <- sendViaStreamPool pool waitMs (\pid -> buildPkt pid elapsedSec)
+              eRes <- sendViaStreamPoolVerified pool waitMs validateResp (\pid -> buildPkt pid elapsedSec)
               case eRes of
                 Right pkt -> pure (Right (pkt, attempt - 1))
                 Left err -> loop startNs (attempt + 1) plannedMs (Just err)
 
 data StreamAcquireStep
-  = StreamAcquired !(StreamSlot, PacketId, TMVar (Either Text Packet)) ![StreamSlot]
+  = StreamAcquired !(StreamSlot, PacketId, TVar Bool, TMVar (Either Text Packet)) ![StreamSlot]
   | StreamPoolClosed ![StreamSlot]
   | StreamPoolExhausted ![StreamSlot]
   | StreamShouldDial !Word64 ![StreamSlot]
@@ -626,7 +727,7 @@ acquireSlotAndIdWithTimeout ::
   StreamClientPool ->
   Int ->
   Int ->
-  IO (Either Text (StreamSlot, PacketId, TMVar (Either Text Packet)))
+  IO (Either Text (StreamSlot, PacketId, TVar Bool, TMVar (Either Text Packet)))
 acquireSlotAndIdWithTimeout pool dialTimeoutMs retriesLeft = mask $ \restore -> do
   step <- atomically $ do
     closed <- readTVar (scpClosed pool)
@@ -709,6 +810,7 @@ defaultUpstreamSlotWriteTimeoutMs = 10000
 buildStreamSlot :: ByteStream -> (Text -> IO ()) -> IO StreamSlot
 buildStreamSlot bs onDrop = do
   freeVar <- newTVarIO fullIdMask
+  nextIdVar <- newTVarIO (0 :: Word8)
   pendVar <- newTVarIO IntMap.empty
   aliveVar <- newTVarIO True
   writeQ <- newTBQueueIO 1024
@@ -721,6 +823,7 @@ buildStreamSlot bs onDrop = do
   pure
     StreamSlot
       { ssFreeIds = freeVar
+      , ssNextId = nextIdVar
       , ssPending = pendVar
       , ssAlive = aliveVar
       , ssWriteQ = writeQ
@@ -733,7 +836,7 @@ buildStreamSlot bs onDrop = do
         m <- readTVar pend
         writeTVar pend IntMap.empty
         pure (IntMap.elems m)
-      mapM_ (\mv -> atomically (voidTryPut mv (Left reason))) ws
+      mapM_ (\w -> atomically (voidTryPut (spwRespVar w) (Left reason))) ws
 
     writerLoop s q pend alive closeOnce =
       (go `catch` (\(_ :: SomeException) -> pure ()))
@@ -772,9 +875,14 @@ buildStreamSlot bs onDrop = do
             Right raw -> do
               case decodePacket raw of
                 Right pkt -> do
-                  mMv <- atomically $ IntMap.lookup (fromIntegral (pktId pkt)) <$> readTVar pend
-                  case mMv of
-                    Just mv -> atomically (voidTryPut mv (Right pkt))
+                  mWaiter <- atomically $ IntMap.lookup (fromIntegral (pktId pkt)) <$> readTVar pend
+                  case mWaiter of
+                    Just w
+                      | spwValidate w pkt ->
+                          atomically (voidTryPut (spwRespVar w) (Right pkt))
+                      | otherwise -> do
+                          atomically (writeTVar (spwSawInvalid w) True)
+                          onDrop "invalid_authenticator" `catch` (\(_ :: SomeException) -> pure ())
                     Nothing -> onDrop "unmatched_id" `catch` (\(_ :: SomeException) -> pure ())
                 Left _ ->
                   onDrop "malformed" `catch` (\(_ :: SomeException) -> pure ())
@@ -787,7 +895,7 @@ partitionMAlive (s : ss) = do
   (alive, dead) <- partitionMAlive ss
   pure (if ok then (s : alive, dead) else (alive, s : dead))
 
-tryAllocExisting :: [StreamSlot] -> STM (Maybe (StreamSlot, PacketId, TMVar (Either Text Packet)))
+tryAllocExisting :: [StreamSlot] -> STM (Maybe (StreamSlot, PacketId, TVar Bool, TMVar (Either Text Packet)))
 tryAllocExisting [] = pure Nothing
 tryAllocExisting (s : ss) = do
   ok <- readTVar (ssAlive s)
@@ -797,16 +905,19 @@ tryAllocExisting (s : ss) = do
       mLease <- tryAllocOne s
       maybe (tryAllocExisting ss) (pure . Just) mLease
 
-tryAllocOne :: StreamSlot -> STM (Maybe (StreamSlot, PacketId, TMVar (Either Text Packet)))
+tryAllocOne :: StreamSlot -> STM (Maybe (StreamSlot, PacketId, TVar Bool, TMVar (Either Text Packet)))
 tryAllocOne slot = do
   maskVal <- readTVar (ssFreeIds slot)
-  case allocIdFromMask maskVal of
+  cursor <- readTVar (ssNextId slot)
+  case allocIdFromMaskFrom cursor maskVal of
     Nothing -> pure Nothing
     Just (pid, mask') -> do
       mv <- newEmptyTMVar
+      sawBad <- newTVar False
       writeTVar (ssFreeIds slot) mask'
-      modifyTVar' (ssPending slot) (IntMap.insert (fromIntegral pid) mv)
-      pure (Just (slot, pid, mv))
+      writeTVar (ssNextId slot) (pid + 1)
+      modifyTVar' (ssPending slot) (IntMap.insert (fromIntegral pid) (StreamPendingWaiter (const False) sawBad mv))
+      pure (Just (slot, pid, sawBad, mv))
 
 releaseSlotId :: StreamSlot -> PacketId -> IO ()
 releaseSlotId slot pid =

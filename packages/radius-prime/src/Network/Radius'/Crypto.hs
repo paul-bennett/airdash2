@@ -50,6 +50,7 @@ module Network.Radius'.Crypto
   , encryptRawAttr
   , decryptRawAttr
   , getDecryptedAttr
+  , getDecryptedAttrs
   , setEncryptedAttr
   , addEncryptedAttr
 
@@ -501,6 +502,21 @@ getDecryptedAttr dict oid secret reqAuth pkt =
       case raws of
         [] -> Right Nothing
         (r : _) -> Just <$> either (Left . CodecCryptoError) Right (decryptRawAttr def secret reqAuth r)
+
+-- | Extract and decrypt all occurrences of an encrypted attribute identified by 'AttrOid'.
+getDecryptedAttrs ::
+  Dictionary ->
+  AttrOid ->
+  SharedSecret ->
+  Authenticator ->
+  Packet ->
+  Either CodecError [(Maybe Word8, ByteString)]
+getDecryptedAttrs dict oid secret reqAuth pkt =
+  case lookupByOid oid dict of
+    Nothing -> Left (CodecOidNotFoundInDict oid)
+    Just def -> do
+      raws <- extractRawValues dict def (pktAvps pkt)
+      traverse (\r -> either (Left . CodecCryptoError) Right (decryptRawAttr def secret reqAuth r)) raws
 
 -- | Encrypt a plaintext payload according to its dictionary 'AttrOid' and replace it in the packet.
 setEncryptedAttr ::

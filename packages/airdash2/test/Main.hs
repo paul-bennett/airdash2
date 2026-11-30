@@ -2600,7 +2600,7 @@ liveIntegrationTests dict =
                       { cfgDictionaries = []
                       , cfgListeners = [ListenerConfig "auth-udp" "127.0.0.1" 0 TransportUDP RoleAuth Nothing]
                       , cfgClients = [ClientDef (ClientId "up-metrics-nas") "Upstream Metrics NAS" "127.0.0.1" cliSec]
-                      , cfgUpstreams = [mkUp "up-ok" okPort 1000, mkUp "up-badauth" badPort 1000, mkUp "up-late" latePort 100]
+                      , cfgUpstreams = [mkUp "up-ok" okPort 1000, mkUp "up-badauth" badPort 150, mkUp "up-late" latePort 100]
                       , cfgBackends = []
                       , cfgRoutes = []
                       , cfgDedup = defaultDedupConfig
@@ -4417,6 +4417,117 @@ liveIntegrationTests dict =
                 threadDelay 200_000
                 hRevived <- getTargetHealth (serverHealthTracker srv) (TargetId "up-rot")
                 assertEqual "rotated upstream secret must stay TargetHealthy under StatusServer probes" TargetHealthy hRevived
+    , testCase "Issue #135: round-robin ID allocation, spoofed UDP reply immunity, per-occurrence decryption, and strict CHAP 0x parsing" $ do
+        -- 1. Round-robin ID allocation cursor does not immediately reuse freed ID 0 and wraps 255 -> 0
+        let m0 = fullIdMask
+        (id1, m1) <- maybe (assertFailure "alloc 1 failed") pure (allocIdFromMaskFrom 0 m0)
+        assertEqual "first alloc from 0 is 0" 0 id1
+        let mFreed = freeIdInMask id1 m1
+        (id2, _) <- maybe (assertFailure "alloc 2 failed") pure (allocIdFromMaskFrom (id1 + 1) mFreed)
+        assertEqual "next alloc advances cursor to 1 even though 0 is free" 1 id2
+        (idWrap, _) <- maybe (assertFailure "wrap alloc failed") pure (allocIdFromMaskFrom 255 m0)
+        assertEqual "alloc starting at 255 returns 255" 255 idWrap
+        let mNo255 = snd (maybe (error "impossible") id (allocIdFromMaskFrom 255 m0))
+        (idWrapped0, _) <- maybe (assertFailure "wrapped alloc failed") pure (allocIdFromMaskFrom 255 mNo255)
+        assertEqual "alloc wraps around from 255 to 0" 0 idWrapped0
+
+        -- 2. Strict CHAP-Password 0x handling: cleartext starting with 0x is CHAP-hashed, 17-byte hex is preserved
+        let sec = SharedSecret "issue135-secret"
+            reqAuth = Authenticator (BS.replicate 16 0x55)
+        pktCleartext0x <-
+          either (assertFailure . T.unpack) pure $
+            buildClientRequest dict sec AccessRequest 17 reqAuth False [("User-Name", "bob"), ("CHAP-Password", "0xMyPass!")]
+        case getAttrByName dict "CHAP-Password" pktCleartext0x of
+          Right (Just (ValOctets bs)) -> do
+            assertEqual "0xMyPass! must be CHAP-hashed to 17 bytes" 17 (BS.length bs)
+            assertEqual "CHAP ident byte matches PacketId" 17 (BS.index bs 0)
+            let expectedResp = computeChapResponse 17 "0xMyPass!" (unAuthenticator reqAuth)
+            assertEqual "CHAP digest matches cleartext 0xMyPass!" expectedResp (BS.drop 1 bs)
+          other -> assertFailure ("Unexpected CHAP-Password for 0xMyPass!: " <> show other)
+
+        let preHashedHex = "0x1100112233445566778899aabbccddeeff"
+        pktPreHashed <-
+          either (assertFailure . T.unpack) pure $
+            buildClientRequest dict sec AccessRequest 17 reqAuth False [("User-Name", "bob"), ("CHAP-Password", preHashedHex)]
+        case getAttrByName dict "CHAP-Password" pktPreHashed of
+          Right (Just (ValOctets bs)) -> do
+            assertEqual "17-byte hex CHAP-Password length" 17 (BS.length bs)
+            assertEqual "17-byte hex CHAP-Password first byte preserved" 0x11 (BS.index bs 0)
+            assertEqual "17-byte hex CHAP-Password last byte preserved" 0xff (BS.index bs 16)
+          other -> assertFailure ("Unexpected CHAP-Password for pre-hashed hex: " <> show other)
+
+        -- 3. Multi-occurrence encrypted attributes: buildClientRequest & decodeResponseAvps decrypt each occurrence distinctly
+        pktMultiEnc <-
+          either (assertFailure . T.unpack) pure $
+            buildClientRequest
+              dict
+              sec
+              AccessAccept
+              42
+              reqAuth
+              False
+              [("Tunnel-Password", "1:alpha-secret"), ("Tunnel-Password", "2:beta-secret")]
+        let decodedPairs = decodeResponseAvps dict sec reqAuth pktMultiEnc
+            tpVals = [v | (k, v) <- decodedPairs, k == "Tunnel-Password"]
+        assertEqual "decodeResponseAvps must decrypt each Tunnel-Password occurrence distinctly" ["1:alpha-secret", "2:beta-secret"] tpVals
+
+        -- 4. Spoofed-then-genuine UDP reply immunity in both UpstreamPoolManager (UDP pool) and Airdash.Client
+        let startSpoofThenGenuineUdp = do
+              let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Datagram}
+              ai <- resolveAddrOne hints "127.0.0.1" "0"
+              sock <- Sock.openSocket ai
+              Sock.bind sock (addrAddress ai)
+              port <- fromIntegral <$> Sock.socketPort sock
+              worker <- async $ forever $ do
+                (raw, peer) <- SB.recvFrom sock 4096
+                case decodePacket raw of
+                  Right req -> do
+                    -- First send a spoofed reply with matching PacketId but WRONG Response Authenticator
+                    let spoof = mockReplyFor dict (SharedSecret "attacker-wrong-secret") False "spoofed" req
+                        genuine = mockReplyFor dict sec False "genuine-ok" req
+                    SB.sendAllTo sock (encodePacket spoof) peer `catch` (\(_ :: SomeException) -> pure ())
+                    threadDelay 25_000
+                    SB.sendAllTo sock (encodePacket genuine) peer `catch` (\(_ :: SomeException) -> pure ())
+                  Left _ -> pure ()
+              pure (port, sock, worker)
+        bracket startSpoofThenGenuineUdp (\(_, s, w) -> cancel w >> Sock.close s) $ \(udpPort, _, _) -> do
+          -- 4a. Airdash.Client ignores spoofed datagram and returns genuine reply
+          let target = ClientTarget "127.0.0.1" udpPort sec TransportUDP Nothing
+              pol = singleShotPolicy 1000
+          eCli <- sendClientRequest dict target pol (Just 73) True AccessRequest [("User-Name", "alice")] (\_ _ -> pure ())
+          case eCli of
+            Left err -> assertFailure ("sendClientRequest failed on spoof-then-genuine UDP: " <> T.unpack err)
+            Right res -> do
+              assertEqual "client accepted genuine reply" AccessAccept (pktCode (cerResponse res))
+              assertBool "client response auth valid" (cerResponseAuthValid res)
+              assertEqual "client received genuine Reply-Message" (Right (Just (ValText "genuine-ok"))) (getAttrByName dict "Reply-Message" (cerResponse res))
+
+          -- 4b. UpstreamPoolManager (UDP pool) ignores spoofed datagram and returns genuine reply
+          let ud =
+                UpstreamDef
+                  { udId = TargetId "up-spoof"
+                  , udHost = "127.0.0.1"
+                  , udPort = udpPort
+                  , udTransport = TransportUDP
+                  , udSecret = Just sec
+                  , udTimeoutMs = 1000
+                  , udRetries = 0
+                  , udRetransmit = Nothing
+                  , udMinPoolSize = 1
+                  , udMaxPoolSize = 2
+                  , udTls = Nothing
+                  , udStatusServerProbe = defaultHealthCheckConfig
+                  }
+          bracket (newUpstreamPoolManager [ud]) closeUpstreamPoolManager $ \mgr -> do
+            eUp <-
+              sendToUpstream mgr (TargetId "up-spoof") 1000 $ \pid ->
+                either (fail . T.unpack) pure $
+                  buildClientRequest dict sec AccessRequest pid reqAuth True [("User-Name", "alice")]
+            case eUp of
+              Left err -> assertFailure ("sendToUpstream failed on spoof-then-genuine UDP: " <> T.unpack err)
+              Right resp -> do
+                assertEqual "UDP pool accepted genuine reply" AccessAccept (pktCode resp)
+                assertEqual "UDP pool received genuine Reply-Message" (Right (Just (ValText "genuine-ok"))) (getAttrByName dict "Reply-Message" resp)
     ]
   where
     sendUdpOnceMaybe _ port wire =
