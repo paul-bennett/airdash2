@@ -30,7 +30,7 @@ module Airdash.Telemetry.OTLPGrpc
   , postOtlpGrpcWithTls
   ) where
 
-import Control.Exception (SomeException, bracket, bracketOnError, catch, try)
+import Control.Exception (SomeException, bracket, catch, onException, try)
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -44,13 +44,13 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Word (Word32, Word64, Word8)
-import Network.Socket (AddrInfo (..), SocketType (..))
 import Network.Socket qualified as Sock
 import Network.TLS qualified as TLS
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
 import Airdash.Telemetry.Prometheus (defaultPrometheusBuckets)
 import Airdash.Telemetry.Types
+import Airdash.Transport.Dial (dialTcpHappyEyeballs)
 import Airdash.Transport.RadSec (buildClientTlsParams)
 import Airdash.Transport.Stream (ByteStream (..), mkBufferedByteStream, socketToByteStream)
 import Airdash.Types (LogLevel (..), TlsConfig)
@@ -659,17 +659,13 @@ hpackHuffmanTable =
 
 openGrpcStream :: Maybe TlsConfig -> Bool -> String -> Int -> IO (Either Text ByteStream)
 openGrpcStream mTls useTls host port = do
-  let hints = Sock.defaultHints {addrSocketType = Stream}
-  eAddrs <- try (Sock.getAddrInfo (Just hints) (Just host) (Just (show port)))
-  case eAddrs of
-    Left (ex :: SomeException) -> pure (Left ("OTLP/gRPC resolve failed: " <> T.pack (show ex)))
-    Right [] -> pure (Left ("OTLP/gRPC no address for " <> T.pack host))
-    Right (ai : _) -> do
+  eDial <- dialTcpHappyEyeballs 3000 host port
+  case eDial of
+    Left err -> pure (Left ("OTLP/gRPC " <> err))
+    Right (sock, _) -> do
+      let closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
       eBs <- try $
-        bracketOnError (Sock.openSocket ai) (\s -> Sock.close s `catch` (\(_ :: SomeException) -> pure ())) $ \sock -> do
-          Sock.setSocketOption sock Sock.NoDelay 1
-          Sock.connect sock (addrAddress ai)
-          if not useTls
+        ( if not useTls
             then socketToByteStream sock (T.pack host <> ":" <> T.pack (show port))
             else do
               eParams <- buildClientTlsParams host port mTls
@@ -690,6 +686,8 @@ openGrpcStream mTls useTls host port = do
                     Sock.close sock `catch` (\(_ :: SomeException) -> pure ())
                 )
                 (T.pack host <> ":" <> T.pack (show port))
+        )
+          `onException` closeQuietly sock
       case eBs of
         Left (ex :: SomeException) -> pure (Left ("OTLP/gRPC connect failed: " <> T.pack (show ex)))
         Right bs -> pure (Right bs)

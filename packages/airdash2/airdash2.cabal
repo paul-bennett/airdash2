@@ -33,6 +33,7 @@ library
         Airdash.Telemetry.OTLPGrpc
         Airdash.Telemetry.Prometheus
         Airdash.Transport
+        Airdash.Transport.Dial
         Airdash.Transport.UDP
         Airdash.Transport.Stream
         Airdash.Transport.TCP

@@ -31,7 +31,7 @@ module Airdash.Client
   , sendClientRequest
   ) where
 
-import Control.Exception (SomeException, bracket, bracketOnError, catch, try)
+import Control.Exception (SomeException, bracket, catch, onException, try)
 import Data.Aeson (encode, object, (.=))
 import Data.Bits ((.|.))
 import Data.ByteString (ByteString)
@@ -47,13 +47,14 @@ import Data.Word (Word64, Word8)
 import GHC.Clock (getMonotonicTimeNSec)
 import Network.ProtoDict
 import Network.Radius'
-import Network.Socket (AddrInfo (..), Socket, SocketType (..))
+import Network.Socket (Socket)
 import Network.Socket qualified as Sock
 import Network.Socket.ByteString qualified as SB
 import System.Timeout (timeout)
 import Text.Printf (printf)
 import Text.Read (readMaybe)
 import Airdash.Retransmit
+import Airdash.Transport.Dial (dialTcpHappyEyeballs, dialUdpHappyEyeballs)
 import Airdash.Transport.RadSec (buildClientTlsParams, connectRadSecWithTimeout)
 import Airdash.Transport.Stream (ByteStream (..), recvFramedRadius, sendFramedRadius, socketToByteStream)
 import Airdash.Types (TlsConfig (..), TransportKind (..))
@@ -394,19 +395,13 @@ sendUdpClient ::
   (Int -> Int -> IO ()) ->
   IO (Either Text (Packet, Packet, Int))
 sendUdpClient dict target policy reqPkt0 forceMa onAttempt = do
-  let hints = Sock.defaultHints {addrSocketType = Datagram}
-  eAddrs <- try (Sock.getAddrInfo (Just hints) (Just (ctHost target)) (Just (show (ctPort target))))
-  case eAddrs of
-    Left (ex :: SomeException) -> pure (Left ("Failed to resolve " <> T.pack (ctHost target) <> ": " <> T.pack (show ex)))
-    Right [] -> pure (Left ("No address resolved for " <> T.pack (ctHost target)))
-    Right (ai : _) ->
-      bracket (Sock.openSocket ai) (\s -> Sock.close s `catch` (\(_ :: SomeException) -> pure ())) $ \sock -> do
-        eConn <- try (Sock.connect sock (addrAddress ai))
-        case eConn of
-          Left (ex :: SomeException) -> pure (Left ("UDP connect failed: " <> T.pack (show ex)))
-          Right () -> do
-            startNs <- getMonotonicTimeNSec
-            loop sock startNs 1 0
+  eDial <- dialUdpHappyEyeballs (ctHost target) (ctPort target) 0
+  case eDial of
+    Left err -> pure (Left err)
+    Right (sock, _) ->
+      bracket (pure sock) (\s -> Sock.close s `catch` (\(_ :: SomeException) -> pure ())) $ \s -> do
+        startNs <- getMonotonicTimeNSec
+        loop s startNs 1 0
   where
     updateAcct = rpUpdateAcctDelayTime policy && pktCode reqPkt0 == AccountingRequest
     needMa = forceMa || hasMessageAuthenticator dict reqPkt0
@@ -471,26 +466,15 @@ openTcpStream = openTcpStreamWithTimeout 10000
 
 openTcpStreamWithTimeout :: Int -> ClientTarget -> IO (Either Text ByteStream)
 openTcpStreamWithTimeout connectTimeoutMs target = do
-  let hints = Sock.defaultHints {addrSocketType = Stream}
-      closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
-  eRes <- try $ do
-    addrs <- Sock.getAddrInfo (Just hints) (Just (ctHost target)) (Just (show (ctPort target)))
-    case addrs of
-      [] -> ioError (userError ("No address resolved for " <> ctHost target))
-      (ai : _) ->
-        bracketOnError (Sock.openSocket ai) closeQuietly $ \sock -> do
-          Sock.setSocketOption sock Sock.NoDelay 1 `catch` (\(_ :: SomeException) -> pure ())
-          if connectTimeoutMs <= 0
-            then Sock.connect sock (addrAddress ai)
-            else do
-              mConn <- timeout (connectTimeoutMs * 1000) (Sock.connect sock (addrAddress ai))
-              case mConn of
-                Just () -> pure ()
-                Nothing -> ioError (userError "TCP connect timed out")
-          socketToByteStream sock (T.pack (ctHost target))
-  pure $ case eRes of
-    Left (ex :: SomeException) -> Left ("TCP connect failed: " <> T.pack (show ex))
-    Right bs -> Right bs
+  eDial <- dialTcpHappyEyeballs connectTimeoutMs (ctHost target) (ctPort target)
+  case eDial of
+    Left err -> pure (Left err)
+    Right (sock, _) -> do
+      let closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
+      eBs <- try (socketToByteStream sock (T.pack (ctHost target)) `onException` closeQuietly sock)
+      pure $ case eBs of
+        Left (ex :: SomeException) -> Left ("TCP stream setup failed: " <> T.pack (show ex))
+        Right bs -> Right bs
 
 openRadSecStream :: ClientTarget -> IO (Either Text ByteStream)
 openRadSecStream = openRadSecStreamWithTimeout 10000
@@ -501,26 +485,17 @@ openRadSecStreamWithTimeout connectTimeoutMs target = do
   case eParams of
     Left err -> pure (Left err)
     Right tlsParams -> do
-      let hints = Sock.defaultHints {addrSocketType = Stream}
-          closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
-      eRes <- try $ do
-        addrs <- Sock.getAddrInfo (Just hints) (Just (ctHost target)) (Just (show (ctPort target)))
-        case addrs of
-          [] -> ioError (userError ("No address resolved for " <> ctHost target))
-          (ai : _) ->
-            bracketOnError (Sock.openSocket ai) closeQuietly $ \sock -> do
-              Sock.setSocketOption sock Sock.NoDelay 1 `catch` (\(_ :: SomeException) -> pure ())
-              if connectTimeoutMs <= 0
-                then Sock.connect sock (addrAddress ai)
-                else do
-                  mConn <- timeout (connectTimeoutMs * 1000) (Sock.connect sock (addrAddress ai))
-                  case mConn of
-                    Just () -> pure ()
-                    Nothing -> ioError (userError "RadSec TCP connect timed out")
-              connectRadSecWithTimeout connectTimeoutMs tlsParams sock (T.pack (ctHost target))
-      pure $ case eRes of
-        Left (ex :: SomeException) -> Left ("RadSec connect failed: " <> T.pack (show ex))
-        Right bs -> Right bs
+      eDial <- dialTcpHappyEyeballs connectTimeoutMs (ctHost target) (ctPort target)
+      case eDial of
+        Left err -> pure (Left err)
+        Right (sock, _) -> do
+          let closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
+          eRes <- try $
+            connectRadSecWithTimeout connectTimeoutMs tlsParams sock (T.pack (ctHost target))
+              `onException` closeQuietly sock
+          pure $ case eRes of
+            Left (ex :: SomeException) -> Left ("RadSec connect failed: " <> T.pack (show ex))
+            Right bs -> Right bs
 
 sendStreamClient ::
   ClientTarget ->

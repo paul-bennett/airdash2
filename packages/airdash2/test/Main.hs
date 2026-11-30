@@ -56,6 +56,7 @@ import Airdash.Telemetry.OTLPGrpc
 import Airdash.Telemetry.Prometheus
 import Airdash.Telemetry.Types
 import Airdash.Transport
+import Airdash.Transport.Dial
 import Airdash.Transport.RadSec
 import Airdash.Transport.Stream
 import Airdash.Transport.TCP (startTcpListenerWithLimits)
@@ -4934,6 +4935,95 @@ liveIntegrationTests dict =
           (promV4Port, promV4Sock, promV4W) <- startPrometheusServerWithOptions 16 2000 Nothing "0.0.0.0" promPort reg
           flip finally (Sock.close promV4Sock >> cancel promV4W) $
             promV4Port @?= promPort
+    , testCase "Issue #116: RFC 8305 Happy Eyeballs address interleaving, fast TCP fallback across ::1 and 127.0.0.1, and UDP address rotation" $ do
+        -- 1. Pure RFC 8305 §4 address-family interleaving
+        let mkAi :: Sock.Family -> Int -> AddrInfo
+            mkAi fam p =
+              Sock.defaultHints
+                { addrFamily = fam
+                , addrSocketType = Stream
+                , addrAddress =
+                    case fam of
+                      Sock.AF_INET6 -> Sock.SockAddrInet6 (fromIntegral p) 0 (0, 0, 0, 1) 0
+                      _ -> Sock.SockAddrInet (fromIntegral p) (Sock.tupleToHostAddress (127, 0, 0, 1))
+                }
+            v4a = mkAi Sock.AF_INET 1812
+            v4b = mkAi Sock.AF_INET 1813
+            v6a = mkAi Sock.AF_INET6 2812
+            v6b = mkAi Sock.AF_INET6 2813
+            v6c = mkAi Sock.AF_INET6 2814
+        map addrFamily (interleaveAddrInfos [v6a, v6b]) @?= [Sock.AF_INET6, Sock.AF_INET6]
+        map addrFamily (interleaveAddrInfos [v4a, v4b]) @?= [Sock.AF_INET, Sock.AF_INET]
+        map addrAddress (interleaveAddrInfos [v4a, v4b, v6a, v6b])
+          @?= map addrAddress [v6a, v4a, v6b, v4b]
+        map addrAddress (interleaveAddrInfos [v4a, v6a, v6b, v6c])
+          @?= map addrAddress [v6a, v4a, v6b, v6c]
+        map addrAddress (interleaveAddrInfosWithPreference False [v4a, v6a, v6b])
+          @?= map addrAddress [v4a, v6a, v6b]
+
+        -- 2. Live TCP Happy Eyeballs: refused ::1 falls back fast to live 127.0.0.1 listener
+        let sec = SharedSecret "happy-eyeballs-116"
+        (v4Port, v4Sock, v4Worker) <- startTcpListenerWithLimits "127.0.0.1" 0 (pure defaultStreamListenerLimits) $ \_ raw ->
+          case decodePacket raw of
+            Right req -> pure (Just (encodePacket (mockReplyFor dict sec False "he-v4-ok" req)))
+            Left _ -> pure Nothing
+        flip finally (Sock.close v4Sock >> cancel v4Worker) $ do
+          -- Obtain a closed IPv6 port (bind ephemeral port then close it immediately)
+          deadV6Port <- do
+            aiTmp <- resolveAddrOne (Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Stream}) "::1" "0"
+            bracket (Sock.openSocket aiTmp) Sock.close $ \s -> do
+              Sock.bind s (addrAddress aiTmp)
+              fromIntegral <$> Sock.socketPort s
+          deadV6Ai <- resolveAddrOne (Sock.defaultHints {addrSocketType = Stream}) "::1" (show (deadV6Port :: Int))
+          liveV4Ai <- resolveAddrOne (Sock.defaultHints {addrSocketType = Stream}) "127.0.0.1" (show v4Port)
+          eDial <- dialTcpAddrsHappyEyeballs 2000 250 [deadV6Ai, liveV4Ai]
+          (connSock, winAi) <- either (assertFailure . T.unpack) pure eDial
+          flip finally (Sock.close connSock `catch` (\(_ :: SomeException) -> pure ())) $ do
+            addrFamily winAi @?= Sock.AF_INET
+            bs <- socketToByteStream connSock "he-v4"
+            let req = finalizeRequest dict sec True (Packet AccessRequest 1 (Authenticator (BS.replicate 16 0x16)) [RawAvp 1 "he"])
+            sendFramedRadius bs (encodePacket req)
+            eRaw <- recvFramedRadius bs
+            raw <- either (assertFailure . T.unpack) pure eRaw
+            resp <- either (assertFailure . show) pure (decodePacket raw)
+            pktCode resp @?= AccessAccept
+
+        -- 3. Live TCP Happy Eyeballs: refused 127.0.0.1 falls back fast to live ::1 listener
+        (v6Port, v6Sock, v6Worker) <- startTcpListenerWithLimits "::1" 0 (pure defaultStreamListenerLimits) $ \_ raw ->
+          case decodePacket raw of
+            Right req -> pure (Just (encodePacket (mockReplyFor dict sec False "he-v6-ok" req)))
+            Left _ -> pure Nothing
+        flip finally (Sock.close v6Sock >> cancel v6Worker) $ do
+          deadV4Port <- do
+            aiTmp <- resolveAddrOne (Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Stream}) "127.0.0.1" "0"
+            bracket (Sock.openSocket aiTmp) Sock.close $ \s -> do
+              Sock.bind s (addrAddress aiTmp)
+              fromIntegral <$> Sock.socketPort s
+          deadV4Ai <- resolveAddrOne (Sock.defaultHints {addrSocketType = Stream}) "127.0.0.1" (show (deadV4Port :: Int))
+          liveV6Ai <- resolveAddrOne (Sock.defaultHints {addrSocketType = Stream}) "::1" (show v6Port)
+          eDial <- dialTcpAddrsHappyEyeballs 2000 250 [deadV4Ai, liveV6Ai]
+          (connSock, winAi) <- either (assertFailure . T.unpack) pure eDial
+          flip finally (Sock.close connSock `catch` (\(_ :: SomeException) -> pure ())) $ do
+            addrFamily winAi @?= Sock.AF_INET6
+            bs <- socketToByteStream connSock "he-v6"
+            let req = finalizeRequest dict sec True (Packet AccessRequest 2 (Authenticator (BS.replicate 16 0x17)) [RawAvp 1 "he6"])
+            sendFramedRadius bs (encodePacket req)
+            eRaw <- recvFramedRadius bs
+            raw <- either (assertFailure . T.unpack) pure eRaw
+            resp <- either (assertFailure . show) pure (decodePacket raw)
+            pktCode resp @?= AccessAccept
+
+        -- 4. UDP multi-address rotation across [::1, 127.0.0.1]
+        udpV6Ai <- resolveAddrOne (Sock.defaultHints {addrSocketType = Datagram}) "::1" "1812"
+        udpV4Ai <- resolveAddrOne (Sock.defaultHints {addrSocketType = Datagram}) "127.0.0.1" "1812"
+        eU0 <- dialUdpAddrsFallback 0 [udpV6Ai, udpV4Ai]
+        (s0, a0) <- either (assertFailure . T.unpack) pure eU0
+        Sock.close s0
+        addrFamily a0 @?= Sock.AF_INET6
+        eU1 <- dialUdpAddrsFallback 1 [udpV6Ai, udpV4Ai]
+        (s1, a1) <- either (assertFailure . T.unpack) pure eU1
+        Sock.close s1
+        addrFamily a1 @?= Sock.AF_INET
     ]
   where
     sendUdpOnceMaybe _ port wire =

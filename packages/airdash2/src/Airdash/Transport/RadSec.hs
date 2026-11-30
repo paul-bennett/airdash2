@@ -55,6 +55,7 @@ import Network.TLS qualified as TLS
 import Network.TLS.Extra.Cipher qualified as TLSCipher
 import System.Environment (lookupEnv)
 import System.Timeout (timeout)
+import Airdash.Transport.Dial (dialTcpHappyEyeballs)
 import Airdash.Transport.Stream
 import Airdash.Transport.UDP (sockAddrToPeer)
 import Airdash.Types (PeerAddr (..), TlsConfig (..))
@@ -340,36 +341,31 @@ buildTlsManagerSettings mTls =
     openTlsHttpConn _mHostAddr host port = do
       eParams <- buildClientTlsParams host port mTls
       tlsParams <- either (ioError . userError . T.unpack) pure eParams
-      let hints = Sock.defaultHints {addrSocketType = Stream}
-      addrs <- Sock.getAddrInfo (Just hints) (Just host) (Just (show port))
-      case addrs of
-        [] -> ioError (userError ("Cannot resolve HTTPS host: " <> host))
-        (ai : _) ->
-          bracketOnError (Sock.openSocket ai) (\s -> Sock.close s `catch` (\(_ :: SomeException) -> pure ())) $ \sock -> do
-            Sock.setSocketOption sock Sock.NoDelay 1
-            mConn <- timeout (10000 * 1000) (Sock.connect sock (addrAddress ai))
-            case mConn of
-              Just () -> pure ()
-              Nothing -> ioError (userError "HTTPS TCP connect timed out")
-            ctx <- TLS.contextNew sock tlsParams
-            mHs <- timeout (10000 * 1000) (TLS.handshake ctx)
-            case mHs of
-              Just () -> pure ()
-              Nothing -> do
-                TLS.contextClose ctx `catch` (\(_ :: SomeException) -> pure ())
-                ioError (userError "HTTPS TLS handshake timed out")
-            let closeConn =
-                  ( do
-                      _ <- timeout 150_000 (TLS.bye ctx `catch` (\(_ :: SomeException) -> pure ()))
-                      pure ()
-                  )
-                    `finally` ( (TLS.contextClose ctx `catch` (\(_ :: SomeException) -> pure ()))
-                                  `finally` (Sock.close sock `catch` (\(_ :: SomeException) -> pure ()))
-                              )
-            makeConnection
-              (TLS.recvData ctx)
-              (\bs -> TLS.sendData ctx (BL.fromStrict bs))
-              closeConn
+      eDial <- dialTcpHappyEyeballs 10000 host port
+      (sock, _) <- either (ioError . userError . T.unpack) pure eDial
+      let closeSock = Sock.close sock `catch` (\(_ :: SomeException) -> pure ())
+      ( do
+          ctx <- TLS.contextNew sock tlsParams
+          mHs <- timeout (10000 * 1000) (TLS.handshake ctx)
+          case mHs of
+            Just () -> pure ()
+            Nothing -> do
+              TLS.contextClose ctx `catch` (\(_ :: SomeException) -> pure ())
+              ioError (userError "HTTPS TLS handshake timed out")
+          let closeConn =
+                ( do
+                    _ <- timeout 150_000 (TLS.bye ctx `catch` (\(_ :: SomeException) -> pure ()))
+                    pure ()
+                )
+                  `finally` ( (TLS.contextClose ctx `catch` (\(_ :: SomeException) -> pure ()))
+                                `finally` closeSock
+                            )
+          makeConnection
+            (TLS.recvData ctx)
+            (\bs -> TLS.sendData ctx (BL.fromStrict bs))
+            closeConn
+        )
+        `onException` closeSock
 
 -- | Create an 'Network.HTTP.Client.Manager' supporting both @http://@ and verified
 -- @https://@ (with optional custom CA and mTLS client certificates from 't:TlsConfig').
@@ -584,21 +580,14 @@ newRadSecClientPoolDynamicWithDropHook host port maxSlots tlsParamsVar onDrop =
     case eParams of
       Left err -> pure (Left err)
       Right tlsParams -> do
-        let hints = Sock.defaultHints {addrSocketType = Stream}
-            closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
-        eAddrs <- try (Sock.getAddrInfo (Just hints) (Just host) (Just (show port)))
-        case eAddrs of
-          Left (ex :: SomeException) -> pure (Left ("RadSec resolve failed: " <> T.pack (show ex)))
-          Right [] -> pure (Left ("No address resolved for " <> T.pack host))
-          Right (ai : _) -> do
+        eDial <- dialTcpHappyEyeballs 10000 host port
+        case eDial of
+          Left err -> pure (Left ("RadSec " <> err))
+          Right (sock, _) -> do
+            let closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
             eBs <- try $
-              bracketOnError (Sock.openSocket ai) closeQuietly $ \sock -> do
-                Sock.setSocketOption sock Sock.NoDelay 1
-                mConn <- timeout (10000 * 1000) (Sock.connect sock (addrAddress ai))
-                case mConn of
-                  Just () -> pure ()
-                  Nothing -> ioError (userError "RadSec TCP connect timed out")
-                connectRadSecWithTimeout 10000 tlsParams sock (T.pack host <> ":" <> T.pack (show port))
+              connectRadSecWithTimeout 10000 tlsParams sock (T.pack host <> ":" <> T.pack (show port))
+                `onException` closeQuietly sock
             case eBs of
               Left (ex :: SomeException) -> pure (Left ("RadSec connect failed: " <> T.pack (show ex)))
               Right bs -> pure (Right bs)

@@ -27,7 +27,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Network.Socket (AddrInfo (..), Socket, SocketType (..))
 import Network.Socket qualified as Sock
-import System.Timeout (timeout)
+import Airdash.Transport.Dial (dialTcpHappyEyeballs)
 import Airdash.Transport.Stream
 import Airdash.Transport.UDP (sockAddrToPeer)
 import Airdash.Types (PeerAddr (..))
@@ -125,29 +125,19 @@ startTcpListenerWithLimits host port getLimits onPacket = do
 openTcpByteStream :: String -> Int -> IO (Either Text ByteStream)
 openTcpByteStream = openTcpByteStreamWithTimeout defaultTcpConnectTimeoutMs
 
--- | Open a connected TCP 't:ByteStream' with @TCP_NODELAY@ and an explicit connect timeout in milliseconds (@0@ = disabled).
+-- | Open a connected TCP 't:ByteStream' with @TCP_NODELAY@ and an explicit connect
+-- timeout in milliseconds (@0@ = disabled) using RFC 8305 Happy Eyeballs dialing.
 openTcpByteStreamWithTimeout :: Int -> String -> Int -> IO (Either Text ByteStream)
 openTcpByteStreamWithTimeout connectTimeoutMs host port = do
-  let hints = Sock.defaultHints {addrSocketType = Stream}
-      closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
-  eAddrs <- try (Sock.getAddrInfo (Just hints) (Just host) (Just (show port)))
-  case eAddrs of
-    Left (ex :: SomeException) -> pure (Left ("TCP resolve failed: " <> T.pack (show ex)))
-    Right [] -> pure (Left ("No address resolved for " <> T.pack host))
-    Right (ai : _) -> do
-      eConn <- try $
-        bracketOnError (Sock.openSocket ai) closeQuietly $ \sock -> do
-          Sock.setSocketOption sock Sock.NoDelay 1
-          if connectTimeoutMs <= 0
-            then Sock.connect sock (addrAddress ai)
-            else do
-              mDone <- timeout (connectTimeoutMs * 1000) (Sock.connect sock (addrAddress ai))
-              case mDone of
-                Just () -> pure ()
-                Nothing -> ioError (userError "TCP connect timed out")
-          socketToByteStream sock (T.pack host <> ":" <> T.pack (show port))
-      case eConn of
-        Left (ex :: SomeException) -> pure (Left ("TCP connect failed: " <> T.pack (show ex)))
+  eSock <- dialTcpHappyEyeballs connectTimeoutMs host port
+  case eSock of
+    Left err -> pure (Left err)
+    Right (sock, _) -> do
+      eBs <- try (socketToByteStream sock (T.pack host <> ":" <> T.pack (show port)))
+      case eBs of
+        Left (ex :: SomeException) -> do
+          Sock.close sock `catch` (\(_ :: SomeException) -> pure ())
+          pure (Left ("TCP stream setup failed: " <> T.pack (show ex)))
         Right bs -> pure (Right bs)
 
 -- | Create an auto-scaling RFC 6613 TCP upstream pool.

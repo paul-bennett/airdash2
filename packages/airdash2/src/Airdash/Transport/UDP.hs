@@ -51,6 +51,7 @@ import Network.Socket.ByteString qualified as SB
 import Numeric (showHex)
 import System.Timeout (timeout)
 import Airdash.Retransmit
+import Airdash.Transport.Dial (dialUdpHappyEyeballs)
 import Airdash.Transport.Stream (IdMask256, allocIdFromMaskFrom, applyIpv6OnlyOption, freeIdInMask, fullIdMask)
 import Airdash.Types (PeerAddr (..))
 
@@ -179,6 +180,7 @@ data UdpClientPool = UdpClientPool
   , ucpSlots :: !(TVar [UdpSlot])
   , ucpPendingDials :: !(TVar Int)
   , ucpGeneration :: !(TVar Word64)
+  , ucpAddrRot :: !(TVar Int)
   , ucpClosed :: !(TVar Bool)
   , ucpOnDrop :: !(Text -> IO ())
   }
@@ -196,6 +198,7 @@ newUdpClientPoolWithDropHook host port maxSlots onDrop = do
   slotsVar <- newTVarIO []
   pendingVar <- newTVarIO 0
   genVar <- newTVarIO 0
+  rotVar <- newTVarIO 0
   closedVar <- newTVarIO False
   pure
     UdpClientPool
@@ -205,6 +208,7 @@ newUdpClientPoolWithDropHook host port maxSlots onDrop = do
       , ucpSlots = slotsVar
       , ucpPendingDials = pendingVar
       , ucpGeneration = genVar
+      , ucpAddrRot = rotVar
       , ucpClosed = closedVar
       , ucpOnDrop = onDrop
       }
@@ -474,8 +478,12 @@ acquireSlotAndId pool = mask $ \restore -> do
       pure (Left ("UDP pool exhausted (max=" <> T.pack (show (ucpMaxSlots pool)) <> ")"))
     UdpShouldOpen gen dead -> do
       mapM_ closeUdpSlot dead
+      rotOff <- atomically $ do
+        r <- readTVar (ucpAddrRot pool)
+        writeTVar (ucpAddrRot pool) (r + 1)
+        pure r
       ( do
-          eSlot <- restore (openUdpSlot (ucpHost pool) (ucpPort pool) (ucpOnDrop pool))
+          eSlot <- restore (openUdpSlot (ucpHost pool) (ucpPort pool) rotOff (ucpOnDrop pool))
           case eSlot of
             Left err -> pure (Left err)
             Right slot -> do
@@ -495,37 +503,36 @@ acquireSlotAndId pool = mask $ \restore -> do
         )
         `finally` atomically (modifyTVar' (ucpPendingDials pool) (\n -> max 0 (n - 1)))
 
-openUdpSlot :: String -> Int -> (Text -> IO ()) -> IO (Either Text UdpSlot)
-openUdpSlot host port onDrop = do
-  let hints = Sock.defaultHints {addrSocketType = Datagram}
-  eAddrs <- try (Sock.getAddrInfo (Just hints) (Just host) (Just (show port)))
-  case eAddrs of
-    Left (ex :: SomeException) -> pure (Left ("UDP resolve failed: " <> T.pack (show ex)))
-    Right [] -> pure (Left ("No address resolved for " <> T.pack host))
-    Right (ai : _) -> do
+openUdpSlot :: String -> Int -> Int -> (Text -> IO ()) -> IO (Either Text UdpSlot)
+openUdpSlot host port rotOff onDrop = do
+  eDial <- dialUdpHappyEyeballs host port rotOff
+  case eDial of
+    Left err -> pure (Left err)
+    Right (sock, _) -> do
       eSlot <- try $
-        bracketOnError (Sock.openSocket ai) closeUdpSocketQuietly $ \sock -> do
-          tuneUdpSocket sock
-          Sock.connect sock (addrAddress ai)
-          freeVar <- newTVarIO fullIdMask
-          nextIdVar <- newTVarIO (0 :: Word8)
-          pendVar <- newTVarIO IntMap.empty
-          aliveVar <- newTVarIO True
-          closedRef <- newIORef False
-          let closeOnce = do
-                already <- atomicModifyIORef' closedRef (\c -> (True, c))
-                unless already (closeUdpSocketQuietly sock)
-          reader <- async (udpReaderLoop sock pendVar aliveVar closeOnce onDrop)
-          pure
-            UdpSlot
-              { usFreeIds = freeVar
-              , usNextId = nextIdVar
-              , usPending = pendVar
-              , usAlive = aliveVar
-              , usSock = sock
-              , usClose = closeOnce
-              , usReader = reader
-              }
+        ( do
+            tuneUdpSocket sock
+            freeVar <- newTVarIO fullIdMask
+            nextIdVar <- newTVarIO (0 :: Word8)
+            pendVar <- newTVarIO IntMap.empty
+            aliveVar <- newTVarIO True
+            closedRef <- newIORef False
+            let closeOnce = do
+                  already <- atomicModifyIORef' closedRef (\c -> (True, c))
+                  unless already (closeUdpSocketQuietly sock)
+            reader <- async (udpReaderLoop sock pendVar aliveVar closeOnce onDrop)
+            pure
+              UdpSlot
+                { usFreeIds = freeVar
+                , usNextId = nextIdVar
+                , usPending = pendVar
+                , usAlive = aliveVar
+                , usSock = sock
+                , usClose = closeOnce
+                , usReader = reader
+                }
+          )
+          `onException` closeUdpSocketQuietly sock
       case eSlot of
         Left (ex :: SomeException) -> pure (Left ("UDP open failed: " <> T.pack (show ex)))
         Right s -> pure (Right s)
