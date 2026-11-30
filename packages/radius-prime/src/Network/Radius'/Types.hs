@@ -286,7 +286,8 @@ formatIPv4 w =
   let (a, b, c, d) = ipv4ToOctets w
    in T.intercalate "." (map (T.pack . show) [a, b, c, d])
 
--- | Parse a dotted-decimal IPv4 address string into an 't:IPv4'.
+-- | Parse a strict dotted-decimal IPv4 address string into an 't:IPv4'.
+-- Rejects leading/trailing whitespace inside octets, signs, hex/octal prefixes, and parentheses.
 parseIPv4 :: Text -> Maybe IPv4
 parseIPv4 t =
   case T.splitOn "." (T.strip t) of
@@ -294,54 +295,73 @@ parseIPv4 t =
       ipv4FromOctets <$> pOct a <*> pOct b <*> pOct c <*> pOct d
     _ -> Nothing
   where
-    pOct s =
-      case reads (T.unpack s) of
-        [(n :: Int, "")] | n >= 0 && n <= 255 -> Just (fromIntegral n)
-        _ -> Nothing
+    pOct s
+      | T.null s || T.length s > 3 = Nothing
+      | T.length s > 1 && T.head s == '0' = Nothing
+      | not (T.all isAsciiDigit s) = Nothing
+      | otherwise =
+          let n = T.foldl' (\acc c -> acc * 10 + (fromEnum c - fromEnum '0')) (0 :: Int) s
+           in if n <= 255 then Just (fromIntegral n) else Nothing
+
+    isAsciiDigit c = c >= '0' && c <= '9'
 
 -- | Parse an RFC 4291 IPv6 address (supporting @::@ compression, leading zeros,
--- optional @%zone@ suffix, and IPv4-mapped tails such as @::ffff:192.0.2.1@)
--- into a canonical 16-byte 't:IPv6'.
+-- optional @[...]@ brackets and @%zone@ suffix such as @[::1%eth0]@, and trailing
+-- IPv4-mapped tails such as @::ffff:192.0.2.1@) into a canonical 16-byte 't:IPv6'.
 parseIPv6 :: Text -> Maybe IPv6
-parseIPv6 raw =
-  let stripped = T.takeWhile (/= '%') (T.strip raw)
-      -- Strip optional brackets like [::1]
-      unbracketed =
-        if "[" `T.isPrefixOf` stripped && "]" `T.isSuffixOf` stripped
-          then T.drop 1 (T.dropEnd 1 stripped)
-          else stripped
-   in case T.splitOn "::" unbracketed of
-        [full] -> do
-          groups <- parseGroups full
-          if length groups == 8 then Just (groupsToIPv6 groups) else Nothing
-        [lhs, rhs] -> do
-          lg <- if T.null lhs then Just [] else parseGroups lhs
-          rg <- if T.null rhs then Just [] else parseGroups rhs
-          let missing = 8 - (length lg + length rg)
-          if missing >= 1
-            then Just (groupsToIPv6 (lg <> replicate missing 0 <> rg))
-            else Nothing
-        _ -> Nothing
+parseIPv6 raw = do
+  let trimmed = T.strip raw
+  unbracketed <-
+    if "[" `T.isPrefixOf` trimmed || "]" `T.isSuffixOf` trimmed
+      then
+        if "[" `T.isPrefixOf` trimmed && "]" `T.isSuffixOf` trimmed
+          then Just (T.drop 1 (T.dropEnd 1 trimmed))
+          else Nothing
+      else Just trimmed
+  addrPart <-
+    case T.breakOn "%" unbracketed of
+      (a, rest)
+        | T.null rest -> Just a
+        | T.length rest >= 2 -> Just a -- non-empty zone identifier after '%'
+        | otherwise -> Nothing
+  case T.splitOn "::" addrPart of
+    [full] -> do
+      groups <- parseGroups True full
+      if length groups == 8 then Just (groupsToIPv6 groups) else Nothing
+    [lhs, rhs] -> do
+      lg <- if T.null lhs then Just [] else parseGroups False lhs
+      rg <- if T.null rhs then Just [] else parseGroups True rhs
+      let missing = 8 - (length lg + length rg)
+      if missing >= 1
+        then Just (groupsToIPv6 (lg <> replicate missing 0 <> rg))
+        else Nothing
+    _ -> Nothing
   where
-    parseGroups :: Text -> Maybe [Word16]
-    parseGroups txt =
+    parseGroups :: Bool -> Text -> Maybe [Word16]
+    parseGroups allowIpv4Tail txt =
       let parts = T.splitOn ":" txt
        in case reverse parts of
-            (lastPart : revInit) | "." `T.isInfixOf` lastPart -> do
-              IPv4 w4 <- parseIPv4 lastPart
-              initGroups <- traverse parseHextet (reverse revInit)
-              let hi = fromIntegral (w4 `shiftR` 16) :: Word16
-                  lo = fromIntegral (w4 .&. 0xffff) :: Word16
-              Just (initGroups <> [hi, lo])
+            (lastPart : revInit)
+              | allowIpv4Tail && "." `T.isInfixOf` lastPart -> do
+                  IPv4 w4 <- parseIPv4 lastPart
+                  initGroups <- traverse parseHextet (reverse revInit)
+                  let hi = fromIntegral (w4 `shiftR` 16) :: Word16
+                      lo = fromIntegral (w4 .&. 0xffff) :: Word16
+                  Just (initGroups <> [hi, lo])
             _ -> traverse parseHextet parts
 
     parseHextet :: Text -> Maybe Word16
     parseHextet g
-      | T.null g || T.length g > 4 = Nothing
+      | T.null g || T.length g > 4 || not (T.all isAsciiHex g) = Nothing
       | otherwise =
           case readHex (T.unpack g) of
             [(n :: Int, "")] | n >= 0 && n <= 0xffff -> Just (fromIntegral n)
             _ -> Nothing
+
+    isAsciiHex c =
+      (c >= '0' && c <= '9')
+        || (c >= 'a' && c <= 'f')
+        || (c >= 'A' && c <= 'F')
 
     groupsToIPv6 :: [Word16] -> IPv6
     groupsToIPv6 gs =

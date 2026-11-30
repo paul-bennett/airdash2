@@ -65,7 +65,7 @@ import Data.Text qualified as T
 import Data.Word (Word64, Word8)
 import GHC.Clock (getMonotonicTimeNSec)
 import Network.Radius'.Types (Packet (..), PacketId)
-import Network.Radius'.Wire (decodePacket, encodePacket, maxPacketLength, minPacketLength, peekPacketLength)
+import Network.Radius'.Wire (decodePacket, encodePacketStrict, maxPacketLength, minPacketLength, peekPacketLength)
 import Network.Socket (Socket)
 import Network.Socket qualified as Sock
 import Network.Socket.ByteString qualified as SB
@@ -644,34 +644,36 @@ sendViaStreamPoolVerified pool timeoutMs validateResp buildPkt = do
           modifyTVar'
             (ssPending slot)
             (IntMap.insert (fromIntegral pid) (StreamPendingWaiter (validateResp pkt) sawBadVar respVar))
-        let wire = encodePacket pkt
-        mQueued <-
-          timeout (boundedMs * 1000) $
-            atomically $ do
-              ok <- readTVar (ssAlive slot)
-              if not ok
-                then pure False
-                else do
-                  writeTBQueue (ssWriteQ slot) wire
-                  pure True
-        case mQueued of
-          Nothing -> do
-            markSlotDead pool slot "Stream write queue timed out"
-            pure (Left "Stream send timed out (write queue full)")
-          Just False -> do
-            markSlotDead pool slot "stream slot disconnected"
-            pure (Left "Stream send failed: stream slot disconnected")
-          Just True -> do
-            mResp <- timeout (boundedMs * 1000) (atomically (takeTMVar respVar))
-            case mResp of
+        case encodePacketStrict pkt of
+          Left err -> pure (Left ("Stream encode error: " <> T.pack (show err)))
+          Right wire -> do
+            mQueued <-
+              timeout (boundedMs * 1000) $
+                atomically $ do
+                  ok <- readTVar (ssAlive slot)
+                  if not ok
+                    then pure False
+                    else do
+                      writeTBQueue (ssWriteQ slot) wire
+                      pure True
+            case mQueued of
               Nothing -> do
-                hadBad <- readTVarIO sawBadVar
-                pure $
-                  Left $
-                    if hadBad
-                      then "Invalid upstream response authenticator"
-                      else "Stream upstream timed out"
-              Just res -> pure res
+                markSlotDead pool slot "Stream write queue timed out"
+                pure (Left "Stream send timed out (write queue full)")
+              Just False -> do
+                markSlotDead pool slot "stream slot disconnected"
+                pure (Left "Stream send failed: stream slot disconnected")
+              Just True -> do
+                mResp <- timeout (boundedMs * 1000) (atomically (takeTMVar respVar))
+                case mResp of
+                  Nothing -> do
+                    hadBad <- readTVarIO sawBadVar
+                    pure $
+                      Left $
+                        if hadBad
+                          then "Invalid upstream response authenticator"
+                          else "Stream upstream timed out"
+                  Just res -> pure res
 
 -- | Send a request over a pooled TCP / RadSec stream following 't:RetransmitPolicy'.
 -- On reliable stream transports (RFC 6613 / RFC 6614), TCP handles segment loss;

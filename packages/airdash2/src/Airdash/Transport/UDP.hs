@@ -43,7 +43,7 @@ import Data.Text qualified as T
 import Data.Word (Word64, Word8)
 import GHC.Clock (getMonotonicTimeNSec)
 import Network.Radius'.Types (Packet (..), PacketCode (..), PacketId)
-import Network.Radius'.Wire (decodePacket, encodePacket)
+import Network.Radius'.Wire (decodePacket, encodePacketStrict)
 import Network.Socket (AddrInfo (..), SockAddr (..), Socket, SocketType (..))
 import Network.Socket qualified as Sock
 import Network.Socket.ByteString qualified as SB
@@ -297,26 +297,31 @@ sendViaUdpPoolWithRetransmitVerified pool policy validateResp onAttempt buildPkt
                 Nothing -> pure (Left ("UDP upstream reached MRD" :: Text))
                 Just waitMs -> do
                   onAttempt 1 waitMs
-                  eSend <- try (SB.sendAll (usSock slot) (encodePacket pkt0))
-                  case eSend of
-                    Left (ex :: SomeException) -> do
-                      markUdpSlotDead pool slot
-                      pure (Left ("UDP send error: " <> T.pack (show ex)))
-                    Right () -> do
-                      mResp <- timeout (waitMs * 1000) (atomically (takeTMVar respVar))
-                      case mResp of
-                        Just (Right resp) -> pure (Right (Just resp, plannedMs, False))
-                        Just (Left err) -> pure (Left err)
-                        Nothing -> do
-                          hadBad <- readTVarIO sawBadVar
-                          pure (Right (Nothing, plannedMs, hadBad))
+                  case encodePacketStrict pkt0 of
+                    Left err -> pure (Left ("UDP encode error: " <> T.pack (show err)))
+                    Right wire0 -> do
+                      eSend <- try (SB.sendAll (usSock slot) wire0)
+                      case eSend of
+                        Left (ex :: SomeException) -> do
+                          markUdpSlotDead pool slot
+                          pure (Left ("UDP send error: " <> T.pack (show ex)))
+                        Right () -> do
+                          mResp <- timeout (waitMs * 1000) (atomically (takeTMVar respVar))
+                          case mResp of
+                            Just (Right resp) -> pure (Right (Just resp, plannedMs, False))
+                            Just (Left err) -> pure (Left err)
+                            Nothing -> do
+                              hadBad <- readTVarIO sawBadVar
+                              pure (Right (Nothing, plannedMs, hadBad))
           case res1 of
             Left err -> pure (Left err)
             Right (Just resp, _, _) -> pure (Right (resp, 0))
             Right (Nothing, prevDelay, hadBad) -> loopFreshAcct startNs 2 prevDelay hadBad
         else
           bracket (pure ()) (\_ -> releaseSlotId slot pid) $ \_ ->
-            loopSameId slot sawBadVar respVar (encodePacket pkt0) startNs 1 0
+            case encodePacketStrict pkt0 of
+              Left err -> pure (Left ("UDP encode error: " <> T.pack (show err)))
+              Right wire0 -> loopSameId slot sawBadVar respVar wire0 startNs 1 0
   where
     installValidator slot pid checkFn sawBadVar respVar =
       atomically $
@@ -393,19 +398,22 @@ sendViaUdpPoolWithRetransmitVerified pool policy validateResp onAttempt buildPkt
                     bracket (pure ()) (\_ -> releaseSlotId slot' pid') $ \_ -> do
                       pkt <- buildPkt pid' elapsedSec
                       installValidator slot' pid' (validateResp pkt) sawBadVar' respVar'
-                      eSend <- try (SB.sendAll (usSock slot') (encodePacket pkt))
-                      case eSend of
-                        Left (ex :: SomeException) -> do
-                          markUdpSlotDead pool slot'
-                          pure (Left ("UDP send error: " <> T.pack (show ex)))
-                        Right () -> do
-                          mResp <- timeout (waitMs * 1000) (atomically (takeTMVar respVar'))
-                          case mResp of
-                            Just (Right resp) -> pure (Right (Just resp, False))
-                            Just (Left err) -> pure (Left err)
-                            Nothing -> do
-                              hadBad <- readTVarIO sawBadVar'
-                              pure (Right (Nothing, hadBad))
+                      case encodePacketStrict pkt of
+                        Left err -> pure (Left ("UDP encode error: " <> T.pack (show err)))
+                        Right wire -> do
+                          eSend <- try (SB.sendAll (usSock slot') wire)
+                          case eSend of
+                            Left (ex :: SomeException) -> do
+                              markUdpSlotDead pool slot'
+                              pure (Left ("UDP send error: " <> T.pack (show ex)))
+                            Right () -> do
+                              mResp <- timeout (waitMs * 1000) (atomically (takeTMVar respVar'))
+                              case mResp of
+                                Just (Right resp) -> pure (Right (Just resp, False))
+                                Just (Left err) -> pure (Left err)
+                                Nothing -> do
+                                  hadBad <- readTVarIO sawBadVar'
+                                  pure (Right (Nothing, hadBad))
                   case mOut of
                     Left err -> pure (Left err)
                     Right (Just resp, _) -> pure (Right (resp, attempt - 1))

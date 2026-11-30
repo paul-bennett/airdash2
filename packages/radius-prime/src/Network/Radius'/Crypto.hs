@@ -64,17 +64,17 @@ module Network.Radius'.Crypto
 import Crypto.Hash (Digest, MD5 (..), hashWith)
 import Crypto.MAC.HMAC (HMAC, hmac, hmacGetDigest)
 import Crypto.Random (getRandomBytes)
-import Data.Bits (shiftL, shiftR, xor, (.&.), (.|.))
+import Data.Bits (shiftL, shiftR, testBit, xor, (.&.), (.|.))
 import Data.ByteArray (constEq, convert)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Set qualified as Set
 import Data.Text qualified as T
-import Data.Word (Word16, Word8)
+import Data.Word (Word16, Word32, Word8)
 import Network.ProtoDict.Compile
 import Network.ProtoDict.Types
 import Network.Radius'.Attribute (deleteAttrDef, encodeRawDefAvps, extractRawValues)
-import Network.Radius'.Extended (isShortExtended)
+import Network.Radius'.Extended
 import Network.Radius'.Types
 import Network.Radius'.Wire
 
@@ -111,19 +111,23 @@ computeResponseAuth (SharedSecret secret) reqAuth pkt =
 -- | Verify a request packet's Request Authenticator (validating the MD5 hash for
 -- Accounting, CoA, and Disconnect requests, and 16-byte length for Access/Status).
 verifyRequestAuth :: SharedSecret -> Packet -> Bool
-verifyRequestAuth secret pkt
+verifyRequestAuth (SharedSecret secret) pkt
   | usesZeroAuthRequestHash (pktCode pkt) =
       let provided = unAuthenticator (pktAuthenticator pkt)
-          expected = unAuthenticator (computeAccountingRequestAuth secret pkt)
-       in BS.length provided == 16 && constTimeEq provided expected
+       in BS.length provided == 16
+            && case encodePacketStrict pkt {pktAuthenticator = zeroAuthenticator} of
+              Left _ -> False
+              Right wire -> constTimeEq provided (md5 (wire <> secret))
   | otherwise = BS.length (unAuthenticator (pktAuthenticator pkt)) == 16
 
 -- | Verify a response packet's Response Authenticator against the originating request authenticator in constant time.
 verifyResponseAuth :: SharedSecret -> Authenticator -> Packet -> Bool
-verifyResponseAuth secret reqAuth pkt =
+verifyResponseAuth (SharedSecret secret) reqAuth pkt =
   let provided = unAuthenticator (pktAuthenticator pkt)
-      expected = unAuthenticator (computeResponseAuth secret reqAuth pkt)
-   in BS.length provided == 16 && constTimeEq provided expected
+   in BS.length provided == 16
+        && case encodePacketStrict pkt {pktAuthenticator = reqAuth} of
+          Left _ -> False
+          Right wire -> constTimeEq provided (md5 (wire <> secret))
 
 -- | Populate the Request Authenticator on Accounting, CoA, and Disconnect requests; no-op for Access requests.
 signRequest :: SharedSecret -> Packet -> Packet
@@ -211,11 +215,15 @@ signMessageAuthenticator dict secret authForHmac pkt =
 
 -- | Verify a packet's single 16-octet @Message-Authenticator@ in constant time.
 verifyMessageAuthenticator :: Dictionary -> SharedSecret -> Authenticator -> Packet -> Bool
-verifyMessageAuthenticator dict secret authForHmac pkt =
+verifyMessageAuthenticator dict (SharedSecret secret) authForHmac pkt =
   let maCode = resolveMsgAuthCode dict
+      zero16 = unAuthenticator zeroAuthenticator
    in case [avpValue a | a <- pktAvps pkt, avpType a == maCode] of
         [provided] | BS.length provided == 16 ->
-          constTimeEq provided (computeMessageAuthenticator dict secret authForHmac pkt)
+          let zeroedAvps = map (\a -> if avpType a == maCode then RawAvp maCode zero16 else a) (pktAvps pkt)
+           in case encodePacketStrict pkt {pktAuthenticator = authForHmac, pktAvps = zeroedAvps} of
+                Left _ -> False
+                Right wire -> constTimeEq provided (hmacMd5 secret wire)
         _ -> False
 
 -- | RFC 3579 §3.2 & RFC 5997 §3.2 enforcement:
@@ -324,9 +332,11 @@ splitBlocks16 bs
        in blk : splitBlocks16 rest
 
 -- | Encrypt a plaintext password using RFC 2865 §5.2 @User-Password@ hiding (@encrypt=1@).
+-- Rejects plaintexts longer than the RFC 2865 128-octet maximum.
 encryptUserPassword :: SharedSecret -> Authenticator -> ByteString -> Either CryptoError ByteString
 encryptUserPassword (SharedSecret secret) (Authenticator reqAuth) plain
   | BS.length reqAuth /= 16 = Left (CryptoInvalidAuthenticatorLength (BS.length reqAuth))
+  | BS.length plain > 128 = Left (CryptoInvalidCiphertext EncryptUserPassword "Plaintext exceeds RFC 2865 128-byte limit")
   | otherwise =
       let padded = padTo16 plain
           go _ [] = []
@@ -362,6 +372,8 @@ decryptUserPassword secret reqAuth cipher =
   fst . BS.spanEnd (== 0) <$> decryptUserPasswordRaw secret reqAuth cipher
 
 -- | Encrypt a plaintext secret using RFC 2868 §3.5 / RFC 2548 salted @Tunnel-Password@ hiding (@encrypt=2@).
+-- Rejects plaintexts longer than 239 octets (which would overflow the 253-octet AVP value limit)
+-- and RFC 2868 tags outside @0..31@.
 encryptTunnelPassword ::
   SharedSecret ->
   Authenticator ->
@@ -372,7 +384,8 @@ encryptTunnelPassword ::
 encryptTunnelPassword (SharedSecret secret) (Authenticator reqAuth) saltRaw mTag plain
   | BS.length reqAuth /= 16 = Left (CryptoInvalidAuthenticatorLength (BS.length reqAuth))
   | BS.length saltRaw /= 2 = Left (CryptoInvalidSalt "Salt must be exactly 2 bytes")
-  | BS.length plain > 255 = Left (CryptoInvalidCiphertext EncryptTunnelPassword "Plaintext exceeds 255 bytes")
+  | Just t <- mTag, t > 0x1f = Left (CryptoInvalidCiphertext EncryptTunnelPassword "RFC 2868 tag must be in 0..31")
+  | BS.length plain > 239 = Left (CryptoInvalidCiphertext EncryptTunnelPassword "Plaintext exceeds 239-byte AVP limit")
   | otherwise =
       let salt = BS.pack [BS.index saltRaw 0 .|. 0x80, BS.index saltRaw 1]
           lenPrefixed = BS.cons (fromIntegral (BS.length plain)) plain
@@ -403,7 +416,9 @@ decryptTunnelPassword hasTag (SharedSecret secret) (Authenticator reqAuth) raw
         if hasTag
           then case BS.uncons raw of
             Nothing -> Left (CryptoInvalidCiphertext EncryptTunnelPassword "Empty tagged ciphertext")
-            Just (t, rest) -> Right (Just t, rest)
+            Just (t, rest)
+              | t > 0x1f -> Left (CryptoInvalidCiphertext EncryptTunnelPassword "RFC 2868 tag must be in 0..31")
+              | otherwise -> Right (Just t, rest)
           else Right (Nothing, raw)
       if BS.length body < 18 || (BS.length body - 2) `mod` 16 /= 0
         then Left (CryptoInvalidCiphertext EncryptTunnelPassword "Invalid salt+ciphertext length")
@@ -425,29 +440,25 @@ decryptTunnelPassword hasTag (SharedSecret secret) (Authenticator reqAuth) raw
                     then Left (CryptoInvalidCiphertext EncryptTunnelPassword "Declared plaintext length exceeds block")
                     else Right (mTag, BS.take pLen rest)
 
--- | Encrypt a plaintext value using Ascend @Send-Secret@ encryption (@encrypt=3@).
+-- | Encrypt a plaintext value using Ascend @Send-Secret@ encryption (@encrypt=3@),
+-- chaining @b_1 = MD5(reqAuth || secret)@ and @b_{i+1} = MD5(reqAuth || secret || b_i)@.
 encryptAscendSecret :: SharedSecret -> Authenticator -> ByteString -> Either CryptoError ByteString
 encryptAscendSecret (SharedSecret secret) (Authenticator reqAuth) plain
   | BS.length reqAuth /= 16 = Left (CryptoInvalidAuthenticatorLength (BS.length reqAuth))
-  | otherwise = Right (BS.concat (go reqAuth (splitBlocks16 plain)))
+  | otherwise = Right (BS.concat (go Nothing (splitBlocks16 plain)))
   where
     go _ [] = []
-    go prev (p : ps) =
-      let b = md5 (prev <> secret)
+    go mPrevDigest (p : ps) =
+      let b =
+            case mPrevDigest of
+              Nothing -> md5 (reqAuth <> secret)
+              Just prevDigest -> md5 (reqAuth <> secret <> prevDigest)
           c = xorBS p (BS.take (BS.length p) b)
-       in c : go c ps
+       in c : go (Just b) ps
 
 -- | Decrypt an Ascend @Send-Secret@ ciphertext (@encrypt=3@).
 decryptAscendSecret :: SharedSecret -> Authenticator -> ByteString -> Either CryptoError ByteString
-decryptAscendSecret (SharedSecret secret) (Authenticator reqAuth) cipher
-  | BS.length reqAuth /= 16 = Left (CryptoInvalidAuthenticatorLength (BS.length reqAuth))
-  | otherwise = Right (BS.concat (go reqAuth (splitBlocks16 cipher)))
-  where
-    go _ [] = []
-    go prev (c : cs) =
-      let b = md5 (prev <> secret)
-          p = xorBS c (BS.take (BS.length c) b)
-       in p : go c cs
+decryptAscendSecret = encryptAscendSecret
 
 -- | Encrypt a raw attribute payload using the 'EncryptMethod' specified in its 't:AttrDef'.
 encryptRawAttr ::
@@ -562,6 +573,8 @@ addEncryptedAttr dict oid secret reqAuth salt2 mTag plain pkt =
 -- | Pure dictionary-driven cross-secret request re-keying.
 -- Uses 'dictEncryptedOids' for an O(1) fast-path skip whenever the packet carries no
 -- encrypted attributes (such as all Accounting-Request packets).
+-- Rejects Accounting/CoA/Disconnect requests carrying encrypted attributes because
+-- their Request Authenticator is an MD5 packet hash rather than a random nonce.
 rekeyRequestPure ::
   Dictionary ->
   SharedSecret ->
@@ -572,16 +585,23 @@ rekeyRequestPure ::
   Packet ->
   Either CryptoError Packet
 rekeyRequestPure dict oldSec oldReqAuth newSec newReqAuth saltSeed pkt = do
-  avps' <- rekeyAvpsFast dict oldSec oldReqAuth newSec newReqAuth saltSeed (pktAvps pkt)
-  let base =
-        pkt
-          { pktAuthenticator =
-              if usesZeroAuthRequestHash (pktCode pkt)
-                then zeroAuthenticator
-                else newReqAuth
-          , pktAvps = avps'
-          }
-  Right (finalizeRequest dict newSec (hasMessageAuthenticator dict pkt) base)
+  (rekeyedCount, avps') <- rekeyAvpsFast dict oldSec oldReqAuth newSec newReqAuth saltSeed (pktAvps pkt)
+  if usesZeroAuthRequestHash (pktCode pkt) && rekeyedCount > 0
+    then
+      Left
+        ( CryptoCodecError
+            "Cannot re-key encrypted attributes in Accounting/CoA/Disconnect requests (Request Authenticator is a packet hash)"
+        )
+    else do
+      let base =
+            pkt
+              { pktAuthenticator =
+                  if usesZeroAuthRequestHash (pktCode pkt)
+                    then zeroAuthenticator
+                    else newReqAuth
+              , pktAvps = avps'
+              }
+      Right (finalizeRequest dict newSec (hasMessageAuthenticator dict pkt) base)
 
 -- | Pure dictionary-driven cross-secret response re-keying.
 rekeyResponsePure ::
@@ -594,7 +614,7 @@ rekeyResponsePure ::
   Packet ->
   Either CryptoError Packet
 rekeyResponsePure dict oldSec oldReqAuth newSec newReqAuth saltSeed pkt = do
-  avps' <- rekeyAvpsFast dict oldSec oldReqAuth newSec newReqAuth saltSeed (pktAvps pkt)
+  (_, avps') <- rekeyAvpsFast dict oldSec oldReqAuth newSec newReqAuth saltSeed (pktAvps pkt)
   let base = pkt {pktAvps = avps'}
   Right (finalizeResponse dict newSec newReqAuth (hasMessageAuthenticator dict pkt) base)
 
@@ -632,18 +652,34 @@ rekeyAvpsFast ::
   Authenticator ->
   ByteString ->
   [RawAvp] ->
-  Either CryptoError [RawAvp]
+  Either CryptoError (Int, [RawAvp])
 rekeyAvpsFast dict oldSec oldReqAuth newSec newReqAuth saltSeed avps
   | BS.length (unAuthenticator oldReqAuth) /= 16 =
       Left (CryptoInvalidAuthenticatorLength (BS.length (unAuthenticator oldReqAuth)))
   | BS.length (unAuthenticator newReqAuth) /= 16 =
       Left (CryptoInvalidAuthenticatorLength (BS.length (unAuthenticator newReqAuth)))
-  | Set.null (dictEncryptedOids dict) = Right avps
-  | not (any mayBeEncrypted avps) = Right avps
+  | Set.null (dictEncryptedOids dict) = Right (0, avps)
+  | not (any mayBeEncrypted avps) = Right (0, avps)
   | otherwise = go (0 :: Int) avps
   where
+    encAncestors :: Set.Set AttrOid
+    encAncestors = Set.fromList (concatMap ancestorOids (Set.toList (dictEncryptedOids dict)))
+
+    ancestorOids :: AttrOid -> [AttrOid]
+    ancestorOids oid =
+      case oid of
+        TlvChild parent _ -> parent : ancestorOids parent
+        _ -> []
+
+    hasEncryptedDescendant :: AttrOid -> Bool
+    hasEncryptedDescendant oid = Set.member oid encAncestors
+
     mayBeEncrypted (RawAvp ty _) =
-      ty == 26 || isShortExtended ty || isEncryptedOid (StandardAttr ty) dict
+      ty == 26
+        || isShortExtended ty
+        || isLongExtended ty
+        || isEncryptedOid (StandardAttr ty) dict
+        || hasEncryptedDescendant (StandardAttr ty)
 
     -- Derive a single random 15-bit starting salt per packet and increment
     -- monotonically across every re-keyed attribute and packed VSA sub-attribute
@@ -660,57 +696,180 @@ rekeyAvpsFast dict oldSec oldReqAuth newSec newReqAuth saltSeed avps
           s = ((baseSalt15 + fromIntegral idx) .&. 0x7fff) .|. 0x8000
        in BS.pack [fromIntegral (s `shiftR` 8), fromIntegral (s .&. 0xff)]
 
-    go _ [] = Right []
+    mapCodecErr :: Either CodecError a -> Either CryptoError a
+    mapCodecErr = either (Left . CryptoCodecError . T.pack . show) Right
+
+    rekeyPayload :: AttrOid -> Int -> ByteString -> Either CryptoError (Int, ByteString)
+    rekeyPayload oid idx rawVal =
+      case lookupByOid oid dict of
+        Just def | flagEncrypt (adFlags def) /= EncryptNone -> do
+          (mTag, plain) <- decryptRawAttr def oldSec oldReqAuth rawVal
+          enc <- encryptRawAttr def newSec newReqAuth (deriveSalt idx) mTag plain
+          Right (idx + 1, enc)
+        Just _ | hasEncryptedDescendant oid ->
+          rekeyTlvBody oid idx rawVal
+        _ -> Right (idx, rawVal)
+
+    rekeyTlvBody :: AttrOid -> Int -> ByteString -> Either CryptoError (Int, ByteString)
+    rekeyTlvBody parentOid idx body = do
+      entries <- mapCodecErr (decodeTlvEntries body)
+      (nextIdx, entries') <- goEntries idx entries
+      outBody <- mapCodecErr (encodeTlvEntries entries')
+      Right (nextIdx, outBody)
+      where
+        goEntries i [] = Right (i, [])
+        goEntries i (TlvEntry ty val : more) = do
+          let childOid = TlvChild parentOid ty
+          (i', val') <- rekeyPayload childOid i val
+          (iFinal, more') <- goEntries i' more
+          Right (iFinal, TlvEntry ty val' : more')
+
+    go idx [] = Right (idx, [])
     go idx (avp@(RawAvp ty val) : rest)
       | ty == 26 = do
-          (nextIdx, out) <- rekeyVsa idx avp
-          restOut <- go nextIdx rest
-          Right (out <> restOut)
-      | isShortExtended ty && BS.length val >= 1 = do
-          let sub = BS.index val 0
-              oid = ExtendedAttr ty sub
-          (nextIdx, avp') <-
-            case lookupByOid oid dict of
-              Just def | flagEncrypt (adFlags def) /= EncryptNone -> do
-                (mTag, plain) <- decryptRawAttr def oldSec oldReqAuth (BS.drop 1 val)
-                enc <- encryptRawAttr def newSec newReqAuth (deriveSalt idx) mTag plain
-                Right (idx + 1, RawAvp ty (BS.cons sub enc))
-              _ -> Right (idx, avp)
-          (avp' :) <$> go nextIdx rest
+          (nextIdx, out, remaining) <- rekeyVsa idx avp rest
+          (finalIdx, restOut) <- go nextIdx remaining
+          Right (finalIdx, out <> restOut)
+      | isShortExtended ty =
+          if BS.length val < 1
+            then Left (CryptoCodecError "Truncated RFC 6929 Short-Extended attribute")
+            else do
+              let sub = BS.index val 0
+                  payload = BS.drop 1 val
+              (nextIdx, outAvps) <-
+                if sub == 26
+                  then rekeyEvsShort ty idx payload avp
+                  else do
+                    let oid = ExtendedAttr ty sub
+                    (i', payload') <- rekeyPayload oid idx payload
+                    if i' == idx
+                      then Right (idx, [avp])
+                      else do
+                        encAvps <- mapCodecErr (encodeExtendedAvp ty sub payload')
+                        Right (i', encAvps)
+              (finalIdx, restOut) <- go nextIdx rest
+              Right (finalIdx, outAvps <> restOut)
+      | isLongExtended ty =
+          if BS.length val < 2
+            then Left (CryptoCodecError "Truncated RFC 6929 Long-Extended attribute")
+            else do
+              let sub = BS.index val 0
+              (grp, remaining) <- collectLongGroup ty sub avp rest
+              let payload = BS.concat [BS.drop 2 (avpValue x) | x <- grp]
+              (nextIdx, outAvps) <-
+                if sub == 26
+                  then rekeyEvsLong ty idx payload grp
+                  else do
+                    let oid = ExtendedAttr ty sub
+                    (i', payload') <- rekeyPayload oid idx payload
+                    if i' == idx
+                      then Right (idx, grp)
+                      else do
+                        encAvps <- mapCodecErr (encodeExtendedAvp ty sub payload')
+                        Right (i', encAvps)
+              (finalIdx, restOut) <- go nextIdx remaining
+              Right (finalIdx, outAvps <> restOut)
       | otherwise = do
           let oid = StandardAttr ty
-          (nextIdx, avp') <-
-            case lookupByOid oid dict of
-              Just def | flagEncrypt (adFlags def) /= EncryptNone -> do
-                (mTag, plain) <- decryptRawAttr def oldSec oldReqAuth val
-                enc <- encryptRawAttr def newSec newReqAuth (deriveSalt idx) mTag plain
-                Right (idx + 1, RawAvp ty enc)
-              _ -> Right (idx, avp)
-          (avp' :) <$> go nextIdx rest
+          (nextIdx, val') <- rekeyPayload oid idx val
+          let avp' = if nextIdx == idx then avp else RawAvp ty val'
+          (finalIdx, restOut) <- go nextIdx rest
+          Right (finalIdx, avp' : restOut)
 
-    rekeyVsa idx avp@(RawAvp _ val) =
+    rekeyEvsShort ty idx payload origAvp
+      | BS.length payload < 5 = Left (CryptoCodecError "Truncated RFC 6929 EVS attribute")
+      | otherwise = do
+          let vid = getWord32BE payload 0
+              vType = BS.index payload 4
+              vVal = BS.drop 5 payload
+              oid = EvsAttr ty vid vType
+          (i', vVal') <- rekeyPayload oid idx vVal
+          if i' == idx
+            then Right (idx, [origAvp])
+            else do
+              encAvps <- mapCodecErr (encodeEvsAvp ty vid vType vVal')
+              Right (i', encAvps)
+
+    rekeyEvsLong ty idx payload origGrp
+      | BS.length payload < 5 = Left (CryptoCodecError "Truncated RFC 6929 Long-Extended EVS attribute")
+      | otherwise = do
+          let vid = getWord32BE payload 0
+              vType = BS.index payload 4
+              vVal = BS.drop 5 payload
+              oid = EvsAttr ty vid vType
+          (i', vVal') <- rekeyPayload oid idx vVal
+          if i' == idx
+            then Right (idx, origGrp)
+            else do
+              encAvps <- mapCodecErr (encodeEvsAvp ty vid vType vVal')
+              Right (i', encAvps)
+
+    collectLongGroup ty sub firstAvp rest =
+      if not (testBit (BS.index (avpValue firstAvp) 1) 7)
+        then Right ([firstAvp], rest)
+        else goFrag [firstAvp] rest
+      where
+        goFrag _ [] = Left (CryptoCodecError "Unterminated RFC 6929 Long-Extended fragment sequence")
+        goFrag acc (a@(RawAvp t v) : rs)
+          | t == ty && BS.length v >= 2 && BS.index v 0 == sub =
+              if testBit (BS.index v 1) 7
+                then goFrag (a : acc) rs
+                else Right (reverse (a : acc), rs)
+          | otherwise = Left (CryptoCodecError "Interrupted RFC 6929 Long-Extended fragment sequence")
+
+    rekeyVsa idx avp@(RawAvp _ val) rest =
       case extractVsaVendorId val of
-        Nothing -> Right (idx, [avp])
+        Nothing -> Left (CryptoCodecError "Malformed VSA shorter than 4-byte vendor ID")
         Just vid ->
           let fmt = maybe defaultVendorFormat vdFormat (lookupVendorById vid dict)
-           in case decodeVsa fmt val of
-                Left _ -> Right (idx, [avp])
-                Right (_, subs) ->
-                  if not (any (\(vt, _) -> isEncryptedOid (VsaAttr vid vt) dict) subs)
-                    then Right (idx, [avp])
-                    else rekeySubs fmt vid idx subs
+           in if vfHasContinuation fmt
+                then do
+                  (_, frags0) <- mapCodecErr (decodeVsaFragments fmt val)
+                  (allFrags, grpAvps, remaining) <- gatherWimaxFrags vid fmt frags0 [avp] rest
+                  subs <- reassembleFrags allFrags
+                  if not (any (\(vt, _) -> isEncryptedOid (VsaAttr vid vt) dict || hasEncryptedDescendant (VsaAttr vid vt)) subs)
+                    then Right (idx, grpAvps, remaining)
+                    else do
+                      (nextIdx, out) <- rekeySubs fmt vid idx subs
+                      Right (nextIdx, out, remaining)
+                else do
+                  (_, subs) <- mapCodecErr (decodeVsa fmt val)
+                  if not (any (\(vt, _) -> isEncryptedOid (VsaAttr vid vt) dict || hasEncryptedDescendant (VsaAttr vid vt)) subs)
+                    then Right (idx, [avp], rest)
+                    else do
+                      (nextIdx, out) <- rekeySubs fmt vid idx subs
+                      Right (nextIdx, out, rest)
 
+    gatherWimaxFrags vid fmt frags accAvps remAvps =
+      case reverse frags of
+        ((_, True, _) : _) ->
+          case remAvps of
+            (nextAvp@(RawAvp 26 nextBody) : more)
+              | extractVsaVendorId nextBody == Just vid -> do
+                  (_, nextFrags) <- mapCodecErr (decodeVsaFragments fmt nextBody)
+                  gatherWimaxFrags vid fmt (frags <> nextFrags) (accAvps <> [nextAvp]) more
+            _ -> Left (CryptoCodecError "Unterminated WiMAX VSA continuation fragment")
+        _ -> Right (frags, accAvps, remAvps)
+
+    reassembleFrags [] = Right []
+    reassembleFrags ((vt, False, v) : more) = ((vt, v) :) <$> reassembleFrags more
+    reassembleFrags ((vt, True, v) : more) = collectF vt [v] more
+      where
+        collectF _ _ [] = Left (CryptoCodecError "Unterminated WiMAX VSA continuation fragment")
+        collectF expected acc ((vt', cont, val') : rs)
+          | vt' /= expected = Left (CryptoCodecError "Interrupted WiMAX VSA continuation fragment")
+          | cont = collectF expected (val' : acc) rs
+          | otherwise = ((expected, BS.concat (reverse (val' : acc))) :) <$> reassembleFrags rs
+
+    rekeySubs :: VendorFormat -> Word32 -> Int -> [(Word32, ByteString)] -> Either CryptoError (Int, [RawAvp])
     rekeySubs _ _ idx [] = Right (idx, [])
     rekeySubs fmt vid idx ((vType, subVal) : more) = do
-      (idx', avp') <-
-        case lookupVsaAttr vid vType dict of
-          Just def | flagEncrypt (adFlags def) /= EncryptNone -> do
-            (mTag, plain) <- decryptRawAttr def oldSec oldReqAuth subVal
-            enc <- encryptRawAttr def newSec newReqAuth (deriveSalt idx) mTag plain
-            encoded <- either (Left . CryptoCodecError . T.pack . show) Right (encodeVsa fmt vid vType enc)
-            Right (idx + 1, encoded)
-          _ -> do
-            encoded <- either (Left . CryptoCodecError . T.pack . show) Right (encodeVsa fmt vid vType subVal)
-            Right (idx, encoded)
+      let oid = VsaAttr vid vType
+          effFmt =
+            case lookupVsaAttr vid vType dict of
+              Just def -> maybe fmt id (adVendorFormat def)
+              Nothing -> fmt
+      (idx', subVal') <- rekeyPayload oid idx subVal
+      encoded <- mapCodecErr (encodeVsaFragments effFmt vid vType subVal')
       (finalIdx, restAvps) <- rekeySubs fmt vid idx' more
-      Right (finalIdx, avp' : restAvps)
+      Right (finalIdx, encoded <> restAvps)

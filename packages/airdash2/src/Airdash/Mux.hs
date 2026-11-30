@@ -53,7 +53,7 @@ import Network.Radius'.Attribute (getAttrByName, setAttrByName)
 import Network.Radius'.Crypto
 import Network.Radius'.NAI (formatNai, parseNai, stripDecoration)
 import Network.Radius'.Types
-import Network.Radius'.Wire (encodePacket, maxPacketLength)
+import Network.Radius'.Wire (encodePacketStrict)
 import Text.Printf (printf)
 import Airdash.Auth.Backend (AuthBackendDriver (..), BackendRegistry, lookupBackend)
 import Airdash.Mux.ChallengePin (ChallengePinCache, insertChallengePinForClient, lookupChallengePinForClient)
@@ -390,14 +390,17 @@ realizeDecision dict upMap mr ctx spanCtx req decision = do
   case mPkt of
     Nothing -> pure Nothing
     Just resp ->
-      let wireLen = BS.length (encodePacket resp)
-       in if wireLen > maxPacketLength
-            then do
-              emitLog (mrTelemetry mr) (Just spanCtx) LogError ("Outbound response exceeded 4096-byte RFC 2865 limit (" <> T.pack (show wireLen) <> " bytes)") []
-              recordCounter (mrTelemetry mr) "airdash.packets.oversized_response" 1 []
-              recordCounter (mrTelemetry mr) "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
-              pure Nothing
-            else pure (Just resp)
+      case encodePacketStrict resp of
+        Left (CodecPacketTooLong wireLen) -> do
+          emitLog (mrTelemetry mr) (Just spanCtx) LogError ("Outbound response exceeded 4096-byte RFC 2865 limit (" <> T.pack (show wireLen) <> " bytes)") []
+          recordCounter (mrTelemetry mr) "airdash.packets.oversized_response" 1 []
+          recordCounter (mrTelemetry mr) "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
+          pure Nothing
+        Left err -> do
+          emitLog (mrTelemetry mr) (Just spanCtx) LogError ("Outbound response failed wire encoding: " <> T.pack (show err)) []
+          recordCounter (mrTelemetry mr) "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "encode_error")]
+          pure Nothing
+        Right _ -> pure (Just resp)
 
 -- | Concurrently fan out a request across multiple next-hop servers (UDP, TCP, RadSec),
 -- streaming arrivals into 'stepResponsePolicy' and handling 'PostDecisionMode'.

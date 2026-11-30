@@ -265,10 +265,12 @@ buildClientRequest dict secret code pid reqAuth forceMa rawPairs = do
   pktWithAvps <- foldMWithIdx (addOneAttr chapChal) (Packet finalCode pid reqAuth []) pairs
   let needMa = forceMa || finalCode == StatusServer || hasEapMessage dict pktWithAvps
       finalPkt = finalizeRequest dict secret needMa pktWithAvps
-      wireLen = BS.length (encodePacket finalPkt)
-   in if wireLen > maxPacketLength
-        then Left ("Crafted RADIUS packet exceeds RFC 2865 4096-byte maximum (" <> T.pack (show wireLen) <> " bytes)")
-        else Right finalPkt
+   in case encodePacketStrict finalPkt of
+        Left (CodecPacketTooLong wireLen) ->
+          Left ("Crafted RADIUS packet exceeds RFC 2865 4096-byte maximum (" <> T.pack (show wireLen) <> " bytes)")
+        Left err ->
+          Left ("Failed to encode crafted RADIUS packet: " <> T.pack (show err))
+        Right _ -> Right finalPkt
   where
     foldMWithIdx f z xs = go 0 z xs
       where

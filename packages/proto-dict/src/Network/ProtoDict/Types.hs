@@ -252,36 +252,57 @@ emptyDictionary =
 -- | Compact, NOINLINE constructor used by 'Lift Dictionary' to keep GHC Core tiny under -O2.
 mkLiftedDictionary ::
   [AttrDef] ->
+  [(Text, AttrDef)] ->
   [VendorDef] ->
   [(Text, [(Integer, Text)])] ->
+  [(Text, [(Text, Integer)])] ->
   [(Text, Text)] ->
   Dictionary
 {-# NOINLINE mkLiftedDictionary #-}
-mkLiftedDictionary attrs vendors vals defines =
-  Dictionary
-    { dictByOid = Map.fromList [(adOid a, a) | a <- attrs]
-    , dictByName = Map.fromList [(T.toLower (adName a), a) | a <- attrs]
-    , dictVendorsById = Map.fromList [(vdId v, v) | v <- vendors]
-    , dictVendorsByName = Map.fromList [(T.toLower (vdName v), v) | v <- vendors]
-    , dictValuesByAttr = Map.fromList [(k, Map.fromList vs) | (k, vs) <- vals]
-    , dictValuesByName = Map.fromList [(k, Map.fromList [(T.toLower vn, num) | (num, vn) <- vs]) | (k, vs) <- vals]
-    , dictEncryptedOids = Set.fromList [adOid a | a <- attrs, flagEncrypt (adFlags a) /= EncryptNone]
-    , dictEncryptedMap = Map.fromList [(adOid a, flagEncrypt (adFlags a)) | a <- attrs, flagEncrypt (adFlags a) /= EncryptNone]
-    , dictConcatOids = Set.fromList [adOid a | a <- attrs, flagConcat (adFlags a) || adType a == DtConcat]
-    , dictDefines = Map.fromList defines
-    }
+mkLiftedDictionary attrs extraNames vendors vals extraValNames defines =
+  let baseByName = Map.fromList [(T.toLower (adName a), a) | a <- attrs]
+      baseValByName = Map.fromList [(k, Map.fromList [(T.toLower vn, num) | (num, vn) <- vs]) | (k, vs) <- vals]
+      extraValByName = Map.fromList [(k, Map.fromList vs) | (k, vs) <- extraValNames]
+   in Dictionary
+        { dictByOid = Map.fromList [(adOid a, a) | a <- attrs]
+        , dictByName = Map.union (Map.fromList extraNames) baseByName
+        , dictVendorsById = Map.fromList [(vdId v, v) | v <- vendors]
+        , dictVendorsByName = Map.fromList [(T.toLower (vdName v), v) | v <- vendors]
+        , dictValuesByAttr = Map.fromList [(k, Map.fromList vs) | (k, vs) <- vals]
+        , dictValuesByName = Map.unionWith Map.union extraValByName baseValByName
+        , dictEncryptedOids = Set.fromList [adOid a | a <- attrs, flagEncrypt (adFlags a) /= EncryptNone]
+        , dictEncryptedMap = Map.fromList [(adOid a, flagEncrypt (adFlags a)) | a <- attrs, flagEncrypt (adFlags a) /= EncryptNone]
+        , dictConcatOids = Set.fromList [adOid a | a <- attrs, flagConcat (adFlags a) || adType a == DtConcat]
+        , dictDefines = Map.fromList defines
+        }
 
 instance Lift Dictionary where
   lift d =
     let attrs = Map.elems (dictByOid d)
+        baseByName = Map.fromList [(T.toLower (adName a), a) | a <- attrs]
+        extraNames =
+          [ (k, v)
+          | (k, v) <- Map.toList (dictByName d)
+          , Map.lookup k baseByName /= Just v
+          ]
         vendors = Map.elems (dictVendorsById d)
         vals = [(k, Map.toList m) | (k, m) <- Map.toList (dictValuesByAttr d)]
+        baseValByName = Map.fromList [(k, Map.fromList [(T.toLower vn, num) | (num, vn) <- vs]) | (k, vs) <- vals]
+        extraValNames =
+          [ (k, extras)
+          | (k, vm) <- Map.toList (dictValuesByName d)
+          , let baseM = Map.findWithDefault Map.empty k baseValByName
+                extras = [(vn, num) | (vn, num) <- Map.toList vm, Map.lookup vn baseM /= Just num]
+          , not (null extras)
+          ]
         defs = Map.toList (dictDefines d)
      in [|
           mkLiftedDictionary
             $(liftListWith lift attrs)
+            $(liftListWith (liftPair liftText lift) extraNames)
             $(liftListWith lift vendors)
             $(liftListWith (liftPair liftText (liftListWith (liftPair lift liftText))) vals)
+            $(liftListWith (liftPair liftText (liftListWith (liftPair liftText lift))) extraValNames)
             $(liftListWith (liftPair liftText liftText) defs)
           |]
   liftTyped = TH.unsafeCodeCoerce . lift
@@ -308,6 +329,8 @@ data DictError
   -- ^ Requested dictionary file could not be found across the searched directories.
   | DictUnknownVendor !FilePath !Text
   -- ^ @BEGIN-VENDOR@ referenced a vendor name not yet declared via @VENDOR@.
+  | DictUnknownParent !FilePath !Text
+  -- ^ @BEGIN-VENDOR ... parent=<attr>@ referenced an unknown or non-EVS parent attribute.
   | DictUnmatchedEndVendor !FilePath !Text
   -- ^ @END-VENDOR@ did not match the active @BEGIN-VENDOR@ block.
   | DictUnknownTlv !FilePath !Text

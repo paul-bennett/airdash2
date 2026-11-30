@@ -124,11 +124,15 @@ genAttrs :: Name -> Set String -> [AttrDef] -> Q (Set String, [Dec])
 genAttrs _ used [] = pure (used, [])
 genAttrs dictName used (def : rest) = do
   let base = pascalIdent (adName def)
-      attrIdent = "attr" <> base
-  if Set.member attrIdent used || null base
+      isEnc = flagEncrypt (adFlags def) /= EncryptNone
+      candidates =
+        if isEnc
+          then ["attr" <> base, "get" <> base, "set" <> base, "add" <> base, "delete" <> base]
+          else ["attr" <> base, "get" <> base, "get" <> base <> "s", "set" <> base, "add" <> base, "delete" <> base]
+  if null base || any (`Set.member` used) candidates
     then genAttrs dictName used rest
     else do
-      let used' = Set.insert attrIdent used
+      let used' = foldl (flip Set.insert) used candidates
       decs <- genSingleAttr dictName base def
       (usedFinal, restDecs) <- genAttrs dictName used' rest
       pure (usedFinal, decs <> restDecs)

@@ -24,7 +24,9 @@ module Network.Radius'.Wire
     -- * VSA Framing (RFC 2865 §5.26)
   , extractVsaVendorId
   , decodeVsa
+  , decodeVsaFragments
   , encodeVsa
+  , encodeVsaFragments
 
     -- * Concat Framing (RFC 2869)
   , splitConcat
@@ -39,7 +41,7 @@ module Network.Radius'.Wire
   , putWord64BE
   ) where
 
-import Data.Bits (shiftL, shiftR, (.&.), (.|.))
+import Data.Bits (shiftL, shiftR, testBit, (.&.), (.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Builder (Builder)
@@ -111,7 +113,8 @@ decodeAvps bs off
   where
     total = BS.length bs
 
--- | Encode a 't:Packet' with full validation.
+-- | Encode a 't:Packet' with full validation (16-byte authenticator, AVPs <= 253 bytes,
+-- and total wire length <= 'maxPacketLength').
 encodePacketStrict :: Packet -> Either CodecError ByteString
 encodePacketStrict pkt
   | BS.length (unAuthenticator (pktAuthenticator pkt)) /= 16 =
@@ -121,34 +124,34 @@ encodePacketStrict pkt
       let totalLen = 20 + avpTotal
       if totalLen > maxPacketLength
         then Left (CodecPacketTooLong totalLen)
-        else Right (encodePacketUnsafe totalLen pkt)
+        else Right (encodePacketValidated totalLen pkt)
   where
     validateAvps [] = Right 0
     validateAvps (RawAvp _ val : rest)
       | BS.length val > maxAvpValueLength = Left (CodecAvpValueTooLong (BS.length val))
       | otherwise = (BS.length val + 2 +) <$> validateAvps rest
 
--- | Fast hot-path packet encoder using 'Data.ByteString.Builder'.
+-- | Hot-path packet encoder using 'Data.ByteString.Builder'.
+-- Validates authenticator length (16 bytes), per-AVP value length (<= 253 bytes),
+-- and total wire length (<= 4096 bytes) via 'encodePacketStrict' so invalid packets
+-- are never silently truncated modulo 256 or 65536. Prefer 'encodePacketStrict'
+-- whenever encoding untrusted or unbounded packets.
 encodePacket :: Packet -> ByteString
 encodePacket pkt =
-  let avpTotal = sum [BS.length (avpValue a) + 2 | a <- pktAvps pkt]
-      totalLen = 20 + avpTotal
-   in encodePacketUnsafe totalLen pkt
+  case encodePacketStrict pkt of
+    Right bs -> bs
+    Left err -> error ("Network.Radius'.Wire.encodePacket: invalid packet: " <> show err)
 
-encodePacketUnsafe :: Int -> Packet -> ByteString
-encodePacketUnsafe totalLen pkt =
+encodePacketValidated :: Int -> Packet -> ByteString
+encodePacketValidated totalLen pkt =
   BL.toStrict $
     B.toLazyByteString $
       B.word8 (codeToWord8 (pktCode pkt))
         <> B.word8 (pktId pkt)
         <> B.word16BE (fromIntegral totalLen)
-        <> B.byteString (padAuth (unAuthenticator (pktAuthenticator pkt)))
+        <> B.byteString (unAuthenticator (pktAuthenticator pkt))
         <> foldMap encodeAvpBuilder (pktAvps pkt)
   where
-    padAuth a
-      | BS.length a == 16 = a
-      | BS.length a > 16 = BS.take 16 a
-      | otherwise = a <> BS.replicate (16 - BS.length a) 0
     encodeAvpBuilder (RawAvp ty val) =
       B.word8 ty
         <> B.word8 (fromIntegral (BS.length val + 2))
@@ -160,9 +163,11 @@ extractVsaVendorId bs
   | BS.length bs < 4 = Nothing
   | otherwise = Just (getWord32BE bs 0)
 
--- | Decode a Vendor-Specific (Attr 26) value into @(vendorId, [(subType, subValue)])@ using the vendor's 't:VendorFormat'.
-decodeVsa :: VendorFormat -> ByteString -> Either CodecError (Word32, [(Word32, ByteString)])
-decodeVsa fmt bs
+-- | Decode a Vendor-Specific (Attr 26) value into @(vendorId, [(subType, hasContinuation, subValue)])@
+-- using the vendor's 't:VendorFormat', preserving WiMAX continuation flags (@C@ bit 7 = @0x80@)
+-- for cross-AVP reassembly.
+decodeVsaFragments :: VendorFormat -> ByteString -> Either CodecError (Word32, [(Word32, Bool, ByteString)])
+decodeVsaFragments fmt bs
   | BS.length bs < 4 = Left (CodecInvalidVsa "VSA shorter than 4-byte vendor ID")
   | otherwise = do
       let vid = getWord32BE bs 0
@@ -170,7 +175,26 @@ decodeVsa fmt bs
       subs <- decodeVsaSubs fmt body 0
       Right (vid, subs)
 
-decodeVsaSubs :: VendorFormat -> ByteString -> Int -> Either CodecError [(Word32, ByteString)]
+-- | Decode a Vendor-Specific (Attr 26) value into @(vendorId, [(subType, subValue)])@ using the
+-- vendor's 't:VendorFormat', reassembling any intra-AVP WiMAX continuation fragments and
+-- rejecting unterminated continuation sequences.
+decodeVsa :: VendorFormat -> ByteString -> Either CodecError (Word32, [(Word32, ByteString)])
+decodeVsa fmt bs = do
+  (vid, frags) <- decodeVsaFragments fmt bs
+  reassembled <- reassemble frags
+  Right (vid, reassembled)
+  where
+    reassemble [] = Right []
+    reassemble ((vt, False, val) : rest) = ((vt, val) :) <$> reassemble rest
+    reassemble ((vt, True, val) : rest) = collect vt [val] rest
+
+    collect _ _ [] = Left (CodecInvalidVsa "Unterminated WiMAX continuation fragment")
+    collect vt acc ((vt', cont, val) : rest)
+      | vt' /= vt = Left (CodecInvalidVsa "Interrupted WiMAX continuation fragment")
+      | cont = collect vt (val : acc) rest
+      | otherwise = ((vt, BS.concat (reverse (val : acc))) :) <$> reassemble rest
+
+decodeVsaSubs :: VendorFormat -> ByteString -> Int -> Either CodecError [(Word32, Bool, ByteString)]
 decodeVsaSubs fmt bs off
   | off == total = Right []
   | otherwise = do
@@ -183,21 +207,56 @@ decodeVsaSubs fmt bs off
         else do
           vType <- readBEUint tLen bs off
           if lLen == 0
-            then Right [(vType, BS.drop (off + hdrLen) bs)]
+            then
+              if vfHasContinuation fmt
+                then Left (CodecInvalidVsa "Continuation flag requires non-zero VSA length width")
+                else Right [(vType, False, BS.drop (off + hdrLen) bs)]
             else do
               vLen <- fromIntegral <$> readBEUint lLen bs (off + tLen)
               if vLen < hdrLen || off + vLen > total
                 then Left (CodecInvalidVsa "Invalid VSA sub-attribute length")
                 else do
-                  let val = BS.take (vLen - hdrLen) (BS.drop (off + hdrLen) bs)
+                  let cont = vfHasContinuation fmt && testBit (BS.index bs (off + tLen + lLen)) 7
+                      val = BS.take (vLen - hdrLen) (BS.drop (off + hdrLen) bs)
                   rest <- decodeVsaSubs fmt bs (off + vLen)
-                  Right ((vType, val) : rest)
+                  Right ((vType, cont, val) : rest)
   where
     total = BS.length bs
 
 -- | Encode a single vendor sub-attribute into a Vendor-Specific (Attr 26) 't:RawAvp'.
 encodeVsa :: VendorFormat -> Word32 -> Word32 -> ByteString -> Either CodecError RawAvp
-encodeVsa fmt vid vType val = do
+encodeVsa fmt vid vType val = encodeVsaOne fmt vid vType False val
+
+-- | Encode a vendor sub-attribute into one or more Vendor-Specific (Attr 26) 't:RawAvp's,
+-- automatically fragmenting with the WiMAX continuation bit (@0x80@) when 'vfHasContinuation'
+-- is enabled and the payload exceeds a single AVP.
+encodeVsaFragments :: VendorFormat -> Word32 -> Word32 -> ByteString -> Either CodecError [RawAvp]
+encodeVsaFragments fmt vid vType val
+  | not (vfHasContinuation fmt) = (: []) <$> encodeVsaOne fmt vid vType False val
+  | otherwise = do
+      let tLen = fromIntegral (vfTypeLen fmt) :: Int
+          lLen = fromIntegral (vfLengthLen fmt) :: Int
+          hdrLen = tLen + lLen + 1
+          maxChunk = maxAvpValueLength - 4 - hdrLen
+      if lLen == 0
+        then Left (CodecInvalidVsa "Continuation flag requires non-zero VSA length width")
+        else
+          if maxChunk <= 0
+            then Left (CodecInvalidVsa "VSA header exceeds maximum AVP payload")
+            else
+              if BS.length val <= maxChunk
+                then (: []) <$> encodeVsaOne fmt vid vType False val
+                else go maxChunk val
+  where
+    go maxChunk bs
+      | BS.length bs <= maxChunk = (: []) <$> encodeVsaOne fmt vid vType False bs
+      | otherwise = do
+          let (chunk, rest) = BS.splitAt maxChunk bs
+          avp <- encodeVsaOne fmt vid vType True chunk
+          (avp :) <$> go maxChunk rest
+
+encodeVsaOne :: VendorFormat -> Word32 -> Word32 -> Bool -> ByteString -> Either CodecError RawAvp
+encodeVsaOne fmt vid vType cont val = do
   let tLen = fromIntegral (vfTypeLen fmt) :: Int
       lLen = fromIntegral (vfLengthLen fmt) :: Int
       cLen = if vfHasContinuation fmt then 1 else 0
@@ -206,12 +265,15 @@ encodeVsa fmt vid vType val = do
       totalBodyLen = 4 + subLen
   if totalBodyLen > maxAvpValueLength
     then Left (CodecAvpValueTooLong totalBodyLen)
-    else do
-      tB <- writeBEUint tLen vType
-      lB <- if lLen == 0 then Right mempty else writeBEUint lLen (fromIntegral subLen)
-      let cB = if vfHasContinuation fmt then B.word8 0 else mempty
-          body = BL.toStrict (B.toLazyByteString (B.word32BE vid <> tB <> lB <> cB <> B.byteString val))
-      Right (RawAvp 26 body)
+    else
+      if lLen == 0 && vfHasContinuation fmt
+        then Left (CodecInvalidVsa "Continuation flag requires non-zero VSA length width")
+        else do
+          tB <- writeBEUint tLen vType
+          lB <- if lLen == 0 then Right mempty else writeBEUint lLen (fromIntegral subLen)
+          let cB = if vfHasContinuation fmt then B.word8 (if cont then 0x80 else 0x00) else mempty
+              body = BL.toStrict (B.toLazyByteString (B.word32BE vid <> tB <> lB <> cB <> B.byteString val))
+          Right (RawAvp 26 body)
 
 readBEUint :: Int -> ByteString -> Int -> Either CodecError Word32
 readBEUint 1 bs off = Right (fromIntegral (BS.index bs off))
@@ -220,8 +282,12 @@ readBEUint 4 bs off = Right (getWord32BE bs off)
 readBEUint n _ _ = Left (CodecInvalidVsa ("Unsupported VSA integer width: " <> T.pack (show n)))
 
 writeBEUint :: Int -> Word32 -> Either CodecError Builder
-writeBEUint 1 w = Right (B.word8 (fromIntegral w))
-writeBEUint 2 w = Right (B.word16BE (fromIntegral w))
+writeBEUint 1 w
+  | w <= 0xff = Right (B.word8 (fromIntegral w))
+  | otherwise = Left (CodecInvalidVsa ("VSA 1-byte field value out of range: " <> T.pack (show w)))
+writeBEUint 2 w
+  | w <= 0xffff = Right (B.word16BE (fromIntegral w))
+  | otherwise = Left (CodecInvalidVsa ("VSA 2-byte field value out of range: " <> T.pack (show w)))
 writeBEUint 4 w = Right (B.word32BE w)
 writeBEUint n _ = Left (CodecInvalidVsa ("Unsupported VSA integer width: " <> T.pack (show n)))
 

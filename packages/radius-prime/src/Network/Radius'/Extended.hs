@@ -78,50 +78,64 @@ encodeEvsAvp extCode vid vType val =
    in encodeExtendedAvp extCode 26 evsPayload
 
 -- | Extract all values for an RFC 6929 Short or Long Extended attribute, reassembling
--- any @M@-bit fragmented Long Extended sequences.
+-- any @M@-bit fragmented Long Extended sequences and rejecting truncated payloads.
 extractExtendedValues :: Word8 -> Word8 -> [RawAvp] -> Either CodecError [ByteString]
 extractExtendedValues extCode extType avps
-  | isShortExtended extCode =
-      Right
-        [ BS.drop 1 v
-        | RawAvp t v <- avps
-        , t == extCode
-        , BS.length v >= 1
-        , BS.index v 0 == extType
-        ]
-  | isLongExtended extCode =
-      goLong Nothing avps
+  | isShortExtended extCode = goShort avps
+  | isLongExtended extCode = goLong Nothing avps
   | otherwise =
       Left (CodecInvalidExtended ("Not an RFC 6929 extended type: " <> T.pack (show extCode)))
   where
+    goShort [] = Right []
+    goShort (RawAvp t v : rest)
+      | t == extCode =
+          if BS.length v < 1
+            then Left (CodecInvalidExtended "Truncated RFC 6929 Short-Extended attribute (< 1 byte)")
+            else
+              if BS.index v 0 == extType
+                then (BS.drop 1 v :) <$> goShort rest
+                else goShort rest
+      | otherwise = goShort rest
+
     goLong (Just _) [] =
       Left (CodecInvalidExtended "Unterminated RFC 6929 Long-Extended fragment sequence")
     goLong Nothing [] = Right []
     goLong mAcc (RawAvp t v : rest)
-      | t == extCode && BS.length v >= 2 && BS.index v 0 == extType =
-          let flags = BS.index v 1
-              more = testBit flags 7
-              chunk = BS.drop 2 v
-              acc' = maybe chunk (<> chunk) mAcc
-           in if more
-                then goLong (Just acc') rest
-                else (acc' :) <$> goLong Nothing rest
+      | t == extCode =
+          if BS.length v < 2
+            then Left (CodecInvalidExtended "Truncated RFC 6929 Long-Extended attribute (< 2 bytes)")
+            else
+              if BS.index v 0 == extType
+                then
+                  let flags = BS.index v 1
+                      more = testBit flags 7
+                      chunk = BS.drop 2 v
+                      acc' = maybe chunk (<> chunk) mAcc
+                   in if more
+                        then goLong (Just acc') rest
+                        else (acc' :) <$> goLong Nothing rest
+                else case mAcc of
+                  Just _ -> Left (CodecInvalidExtended "Interrupted RFC 6929 Long-Extended fragment sequence")
+                  Nothing -> goLong Nothing rest
       | otherwise =
           case mAcc of
             Just _ -> Left (CodecInvalidExtended "Interrupted RFC 6929 Long-Extended fragment sequence")
             Nothing -> goLong Nothing rest
 
--- | Extract all values for an RFC 6929 Extended-Vendor-Specific attribute.
+-- | Extract all values for an RFC 6929 Extended-Vendor-Specific attribute,
+-- rejecting truncated EVS payloads (< 5 bytes).
 extractEvsValues :: Word8 -> Word32 -> Word8 -> [RawAvp] -> Either CodecError [ByteString]
 extractEvsValues extCode vid vType avps = do
   evsBlobs <- extractExtendedValues extCode 26 avps
-  Right
-    [ BS.drop 5 blob
-    | blob <- evsBlobs
-    , BS.length blob >= 5
-    , getWord32BE blob 0 == vid
-    , BS.index blob 4 == vType
-    ]
+  go evsBlobs
+  where
+    go [] = Right []
+    go (blob : rest)
+      | BS.length blob < 5 =
+          Left (CodecInvalidExtended "Truncated RFC 6929 EVS attribute (< 5 bytes)")
+      | getWord32BE blob 0 == vid && BS.index blob 4 == vType =
+          (BS.drop 5 blob :) <$> go rest
+      | otherwise = go rest
 
 -- | Encode a flat list of RFC 6929 TLV child entries (@[Type(1), Len(1), Value...]@).
 encodeTlvEntries :: [TlvEntry] -> Either CodecError ByteString
@@ -157,13 +171,19 @@ data NestedTlv
   | TlvNode !Word8 ![NestedTlv]
   deriving stock (Eq, Ord, Show)
 
--- | Recursively encode a 'NestedTlv' tree into a single wire-ready 't:TlvEntry'.
+-- | Recursively encode a 'NestedTlv' tree into a single wire-ready 't:TlvEntry',
+-- rejecting any leaf or container body exceeding the 253-octet RFC 6929 TLV limit.
 encodeNestedTlv :: NestedTlv -> Either CodecError TlvEntry
-encodeNestedTlv (TlvLeaf ty val) = Right (TlvEntry ty val)
+encodeNestedTlv (TlvLeaf ty val)
+  | BS.length val > 253 =
+      Left (CodecInvalidTlv ("TLV leaf value exceeds 253 bytes for type " <> T.pack (show ty)))
+  | otherwise = Right (TlvEntry ty val)
 encodeNestedTlv (TlvNode ty children) = do
   childEntries <- traverse encodeNestedTlv children
   body <- encodeTlvEntries childEntries
-  Right (TlvEntry ty body)
+  if BS.length body > 253
+    then Left (CodecInvalidTlv ("TLV container body exceeds 253 bytes for type " <> T.pack (show ty)))
+    else Right (TlvEntry ty body)
 
 -- | Maximum recursive TLV nesting depth permitted by 'decodeNestedTlv'.
 maxTlvNestingDepth :: Int

@@ -3,7 +3,7 @@
 module Main (main) where
 
 import CustomVendorBindings qualified as CVB
-import Data.Bits (testBit)
+import Data.Bits (testBit, xor)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Char (digitToInt)
@@ -389,7 +389,120 @@ propertyTests :: TestTree
 propertyTests =
   testGroup
     "Hedgehog Properties"
-    [ testProperty "lossless Packet wire encode/decode round-trip" prop_wireRoundTrip
+    [ testCase "Issue #136: WiMAX continuation, VSA overflow, Long-Extended/EVS/TLV delete & rekey, Ascend >16B chaining, encrypt limits, and strict parsing" $ do
+        -- 1. VSA width overflow rejected
+        case encodeVsa (VendorFormat 1 1 False) 9 300 "abc" of
+          Left (CodecInvalidVsa _) -> pure ()
+          other -> assertFailure ("Expected CodecInvalidVsa for 1-byte vType=300, got: " <> show other)
+
+        -- 2. WiMAX continuation multi-AVP encode/decode/extract/delete round-trip (>246 bytes)
+        let longWimaxPayload = BS.replicate 400 0x5A
+            pktW0 = Packet AccessAccept 1 zeroAuthenticator []
+        pktW1 <- either (assertFailure . show) pure (setAttrByName GB.radiusDictionary "WiMAX-AAA-Session-Id" (ValOctets longWimaxPayload) pktW0)
+        assertBool "WiMAX >246B value must fragment into 2 Attr-26 AVPs" (length (pktAvps pktW1) == 2)
+        getAttrByName GB.radiusDictionary "WiMAX-AAA-Session-Id" pktW1 @?= Right (Just (ValOctets longWimaxPayload))
+        let decWimax = decodeAllAttrs GB.radiusDictionary pktW1
+        assertBool "decodeAllAttrs must reassemble WiMAX continuation fragments" (any (\d -> case d of DecodedKnown ad (ValOctets v) -> adName ad == "WiMAX-AAA-Session-Id" && v == longWimaxPayload; _ -> False) decWimax)
+        let pktWDel = deleteAttrByName GB.radiusDictionary "WiMAX-AAA-Session-Id" pktW1
+        pktAvps pktWDel @?= []
+
+        -- 3. Truncated Short/Long-Extended & EVS rejected, NestedTlv > 253B rejected
+        assertBool "truncated short-extended rejected" (either (const True) (const False) (extractExtendedValues 241 1 [RawAvp 241 BS.empty]))
+        assertBool "truncated long-extended rejected" (either (const True) (const False) (extractExtendedValues 245 3 [RawAvp 245 (BS.singleton 3)]))
+        assertBool "truncated EVS rejected" (either (const True) (const False) (extractEvsValues 241 9 1 [RawAvp 241 (BS.pack [26, 0, 0])]))
+        assertBool "oversized TlvLeaf > 253B rejected" (either (const True) (const False) (encodeNestedTlv (TlvLeaf 1 (BS.replicate 254 0x01))))
+        assertBool "oversized TlvNode > 253B rejected" (either (const True) (const False) (encodeNestedTlv (TlvNode 1 [TlvLeaf 2 (BS.replicate 150 0x02), TlvLeaf 3 (BS.replicate 150 0x03)])))
+
+        -- 4. Long-Extended decodeAllAttrs, Long-Extended EVS delete, and TlvChild delete
+        let customSrc =
+              T.unlines
+                [ "VENDOR Acme 55555"
+                , "ATTRIBUTE Extended-Vendor-Specific-5 245.26 evs"
+                , "BEGIN-VENDOR Acme parent=Extended-Vendor-Specific-5"
+                , "ATTRIBUTE Acme-Long-Evs 7 string encrypt=2"
+                , "END-VENDOR Acme"
+                , "ATTRIBUTE Long-Enc-Ext 245.10 octets encrypt=2"
+                , "ATTRIBUTE My-Tlv-Box 241.50 tlv"
+                , "BEGIN-TLV My-Tlv-Box"
+                , "ATTRIBUTE My-Tlv-Keep 1 integer"
+                , "ATTRIBUTE My-Tlv-Drop 2 string"
+                , "ATTRIBUTE My-Tlv-Secret 3 string encrypt=2"
+                , "END-TLV My-Tlv-Box"
+                , "ATTRIBUTE My-Virtual 200 string virtual"
+                ]
+        cDict <- either (assertFailure . show) pure (parseDictionaryText "c136" customSrc >>= compileDeclarations "c136")
+        let fullDict = mergeDictionaries GB.radiusDictionary cDict
+
+        -- Long-Extended decodeAllAttrs does NOT misparse as TLV container
+        let bigLongPayload = BS.replicate 300 0x42
+        pktLong <- either (assertFailure . show) pure (setAttrByName fullDict "DHCPv4-Options" (ValOctets bigLongPayload) (Packet AccessAccept 2 zeroAuthenticator []))
+        let decLong = decodeAllAttrs fullDict pktLong
+        assertBool "decodeAllAttrs must reassemble Long-Extended 245.4" (any (\d -> case d of DecodedKnown ad (ValOctets v) -> adName ad == "DHCPv4-Options" && v == bigLongPayload; _ -> False) decLong)
+
+        -- TlvChild delete preserves sibling TLV entries and drops target child
+        tlvBody <- either (assertFailure . show) pure (encodeTlvEntries [TlvEntry 1 (putWord32BE 42), TlvEntry 2 "drop-me"])
+        tlvAvps <- either (assertFailure . show) pure (encodeExtendedAvp 241 50 tlvBody)
+        let pktTlv = Packet AccessAccept 3 zeroAuthenticator tlvAvps
+            pktTlvAfterDel = deleteAttrByName fullDict "My-Tlv-Drop" pktTlv
+        getAttrByName fullDict "My-Tlv-Keep" pktTlvAfterDel @?= Right (Just (ValWord32 42))
+        getAttrByName fullDict "My-Tlv-Drop" pktTlvAfterDel @?= Right Nothing
+
+        -- Long-Extended EVS delete removes fragmented 245.26 EVS cleanly
+        let oldSec = SharedSecret "old-sec-136"
+            newSec = SharedSecret "new-sec-136"
+            oldAuth = Authenticator (BS.pack [1 .. 16])
+            newAuth = Authenticator (BS.pack [17 .. 32])
+            salt2 = BS.pack [0x80, 0x05]
+        pktEvs <- either (assertFailure . show) pure (setEncryptedAttr fullDict (EvsAttr 245 55555 7) oldSec oldAuth salt2 Nothing "long-evs-secret" (Packet AccessRequest 4 oldAuth []))
+        pktAvps (deleteAttrByName fullDict "Acme-Long-Evs" pktEvs) @?= []
+
+        -- 5. Re-keying Long-Extended, EVS (245.26), and TlvChild encrypted attributes
+        encTlvVal <- either (assertFailure . show) pure (encryptTunnelPassword oldSec oldAuth (BS.pack [0x80, 0x06]) Nothing "nested-tlv-secret")
+        tlvBodyEnc <- either (assertFailure . show) pure (encodeTlvEntries [TlvEntry 1 (putWord32BE 99), TlvEntry 3 encTlvVal])
+        tlvAvpsEnc <- either (assertFailure . show) pure (encodeExtendedAvp 241 50 tlvBodyEnc)
+        pktRekey0 <- either (assertFailure . show) pure (setEncryptedAttr fullDict (ExtendedAttr 245 10) oldSec oldAuth (BS.pack [0x80, 0x07]) Nothing "long-ext-secret" pktEvs)
+        let pktRekeyIn = pktRekey0 {pktAvps = pktAvps pktRekey0 <> tlvAvpsEnc}
+        pktRekeyOut <- either (assertFailure . show) pure (rekeyRequestPure fullDict oldSec oldAuth newSec newAuth "seed-136" pktRekeyIn)
+        getDecryptedAttr fullDict (EvsAttr 245 55555 7) newSec newAuth pktRekeyOut @?= Right (Just (Nothing, "long-evs-secret"))
+        getDecryptedAttr fullDict (ExtendedAttr 245 10) newSec newAuth pktRekeyOut @?= Right (Just (Nothing, "long-ext-secret"))
+        getDecryptedAttr fullDict (TlvChild (ExtendedAttr 241 50) 3) newSec newAuth pktRekeyOut @?= Right (Just (Nothing, "nested-tlv-secret"))
+        getAttrByName fullDict "My-Tlv-Keep" pktRekeyOut @?= Right (Just (ValWord32 99))
+
+        -- Malformed VSA is rejected by rekeyRequestPure (not silently passed through)
+        let badVsaPkt = Packet AccessRequest 5 oldAuth [RawAvp 26 (BS.pack [0x01, 0x02])]
+        assertBool "Malformed VSA must fail rekeyRequestPure" (either (const True) (const False) (rekeyRequestPure fullDict oldSec oldAuth newSec newAuth "s" badVsaPkt))
+
+        -- Accounting/CoA/Disconnect carrying encrypted attribute must fail rekeyRequestPure
+        let acctWithEnc = Packet AccountingRequest 6 zeroAuthenticator (pktAvps pktEvs)
+        assertBool "Accounting-Request with encrypted attr must fail rekeyRequestPure" (either (const True) (const False) (rekeyRequestPure fullDict oldSec oldAuth newSec newAuth "s" acctWithEnc))
+
+        -- 6. Ascend encrypt=3 >16B chaining MD5(reqAuth || secret || prevDigest)
+        let plain32 = BS.pack [1 .. 32]
+            b1 = md5 (unAuthenticator oldAuth <> unSharedSecret oldSec)
+            b2 = md5 (unAuthenticator oldAuth <> unSharedSecret oldSec <> b1)
+            expectedCipher32 = BS.pack (BS.zipWith xor (BS.take 16 plain32) b1) <> BS.pack (BS.zipWith xor (BS.drop 16 plain32) b2)
+        encryptAscendSecret oldSec oldAuth plain32 @?= Right expectedCipher32
+        decryptAscendSecret oldSec oldAuth expectedCipher32 @?= Right plain32
+
+        -- 7. encrypt=1 >128B, encrypt=2 >239B & tag>31 rejected
+        assertBool "User-Password > 128B rejected" (either (const True) (const False) (encryptUserPassword oldSec oldAuth (BS.replicate 129 0x61)))
+        assertBool "Tunnel-Password > 239B rejected" (either (const True) (const False) (encryptTunnelPassword oldSec oldAuth salt2 Nothing (BS.replicate 240 0x61)))
+        assertBool "Tunnel-Password tag > 31 rejected" (either (const True) (const False) (encryptTunnelPassword oldSec oldAuth salt2 (Just 32) "pw"))
+
+        -- 8. Virtual attr, invalid tag, catch-all ValOctets, prefix bounds, strict IP/number parsing
+        assertBool "virtual attr encode rejected" (either (const True) (const False) (setAttrByName fullDict "My-Virtual" (ValText "x") (Packet AccessRequest 1 oldAuth [])))
+        assertBool "tag > 31 rejected on encode" (either (const True) (const False) (setAttrByName GB.radiusDictionary "Tunnel-Type" (ValTagged 32 (ValWord32 1)) (Packet AccessAccept 1 oldAuth [])))
+        assertBool "ValOctets cannot bypass DtInteger check" (either (const True) (const False) (setAttrByName GB.radiusDictionary "NAS-Port" (ValOctets "x") (Packet AccessRequest 1 oldAuth [])))
+        assertBool "IPv4Prefix > 32 rejected" (either (const True) (const False) (setAttrByName GB.radiusDictionary "Framed-IPv4-Prefix" (ValIPv4Prefix (IPv4Prefix 33 (ipv4FromOctets 10 0 0 0))) (Packet AccessAccept 1 oldAuth [])))
+        assertBool "IPv6Prefix > 128 rejected" (either (const True) (const False) (setAttrByName GB.radiusDictionary "Framed-IPv6-Prefix" (ValIPv6Prefix (IPv6Prefix 129 BS.empty)) (Packet AccessAccept 1 oldAuth [])))
+        parseIPv6 "[::1%eth0]" @?= Just (IPv6 (BS.replicate 15 0 <> BS.singleton 1))
+        parseIPv6 "192.0.2.1::1" @?= Nothing
+        parseIPv4 "01.2.3.4" @?= Nothing
+        parseIPv4 " 1.2.3.(4)" @?= Nothing
+        parseAttrValueText GB.radiusDictionary "NAS-Port" "(42)" @?= Nothing
+        parseAttrValueText GB.radiusDictionary "NAS-Port" "0x10" @?= Nothing
+        parseAttrValueText GB.radiusDictionary "NAS-Port" "4294967296" @?= Nothing
+    , testProperty "lossless Packet wire encode/decode round-trip" prop_wireRoundTrip
     , testProperty "encrypt=1 User-Password round-trip" prop_encryptUserPassword
     , testProperty "encrypt=2 Tunnel-Password (tagged & untagged) round-trip" prop_encryptTunnelPassword
     , testProperty "encrypt=3 Ascend round-trip" prop_encryptAscend

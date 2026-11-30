@@ -42,10 +42,13 @@ import Data.Text qualified as T
 import Data.Word (Word32, Word8)
 import Network.ProtoDict.Types
 
+data BlockFrame
+  = FrameVendor !VendorDef !(Maybe AttrDef)
+  | FrameTlv !AttrDef
+
 data CompileState = CompileState
   { csDict :: !Dictionary
-  , csVendorStack :: ![(VendorDef, Maybe AttrDef)]
-  , csTlvStack :: ![AttrDef]
+  , csBlockStack :: ![BlockFrame]
   }
 
 -- | Purely compile a flat list of declarations (without resolving @$INCLUDE@).
@@ -57,15 +60,15 @@ compileDeclarations src decls =
 compileTaggedDeclarations :: [(FilePath, DictDecl)] -> Either DictError Dictionary
 compileTaggedDeclarations taggedDecls = do
   finalState <- foldM step initState taggedDecls
-  case (csVendorStack finalState, csTlvStack finalState) of
-    ((v, _) : _, _) ->
+  case csBlockStack finalState of
+    (FrameVendor v _ : _) ->
       Left (DictUnclosedBlock (vdSource v) ("BEGIN-VENDOR " <> vdName v))
-    (_, t : _) ->
+    (FrameTlv t : _) ->
       Left (DictUnclosedBlock (adSource t) ("BEGIN-TLV " <> adName t))
-    ([], []) ->
+    [] ->
       Right (csDict finalState)
   where
-    initState = CompileState emptyDictionary [] []
+    initState = CompileState emptyDictionary []
 
     step st (src, decl) =
       case decl of
@@ -84,21 +87,27 @@ compileTaggedDeclarations taggedDecls = do
           case Map.lookup (norm name) (dictVendorsByName (csDict st)) of
             Nothing -> Left (DictUnknownVendor src name)
             Just vdef ->
-              let mParentDef = mParent >>= \p -> Map.lookup (norm p) (dictByName (csDict st))
-               in Right st {csVendorStack = (vdef, mParentDef) : csVendorStack st}
+              case mParent of
+                Nothing ->
+                  Right st {csBlockStack = FrameVendor vdef Nothing : csBlockStack st}
+                Just p ->
+                  case Map.lookup (norm p) (dictByName (csDict st)) of
+                    Just pDef | isEvsParent (adOid pDef) ->
+                      Right st {csBlockStack = FrameVendor vdef (Just pDef) : csBlockStack st}
+                    _ -> Left (DictUnknownParent src p)
         DeclEndVendor name ->
-          case csVendorStack st of
-            (vdef, _) : rest | norm (vdName vdef) == norm name ->
-              Right st {csVendorStack = rest}
+          case csBlockStack st of
+            FrameVendor vdef _ : rest | norm (vdName vdef) == norm name ->
+              Right st {csBlockStack = rest}
             _ -> Left (DictUnmatchedEndVendor src name)
         DeclBeginTlv name ->
           case Map.lookup (norm name) (dictByName (csDict st)) of
-            Just adef -> Right st {csTlvStack = adef : csTlvStack st}
+            Just adef -> Right st {csBlockStack = FrameTlv adef : csBlockStack st}
             Nothing -> Left (DictUnknownTlv src name)
         DeclEndTlv name ->
-          case csTlvStack st of
-            adef : rest | norm (adName adef) == norm name ->
-              Right st {csTlvStack = rest}
+          case csBlockStack st of
+            FrameTlv adef : rest | norm (adName adef) == norm name ->
+              Right st {csBlockStack = rest}
             _ -> Left (DictUnmatchedEndTlv src name)
         DeclAttribute name rawOid dt mFixLen flags -> do
           (oid, mVF) <- resolveAttrOid src name rawOid st
@@ -116,19 +125,27 @@ compileTaggedDeclarations taggedDecls = do
               encOids' =
                 if flagEncrypt flags /= EncryptNone
                   then Set.insert oid (dictEncryptedOids d)
-                  else dictEncryptedOids d
+                  else Set.delete oid (dictEncryptedOids d)
               encMap' =
                 if flagEncrypt flags /= EncryptNone
                   then Map.insert oid (flagEncrypt flags) (dictEncryptedMap d)
-                  else dictEncryptedMap d
+                  else Map.delete oid (dictEncryptedMap d)
               concatOids' =
                 if flagConcat flags || dt == DtConcat
                   then Set.insert oid (dictConcatOids d)
-                  else dictConcatOids d
+                  else Set.delete oid (dictConcatOids d)
+              byNameCleaned =
+                case Map.lookup oid (dictByOid d) of
+                  Just oldDef
+                    | adType oldDef /= dt || adFlags oldDef /= flags ->
+                        Map.filter (\existing -> adOid existing /= oid) (dictByName d)
+                    | otherwise ->
+                        Map.map (\existing -> if adOid existing == oid then adef else existing) (dictByName d)
+                  Nothing -> dictByName d
               d' =
                 d
                   { dictByOid = Map.insert oid adef (dictByOid d)
-                  , dictByName = Map.insert (norm name) adef (dictByName d)
+                  , dictByName = Map.insert (norm name) adef byNameCleaned
                   , dictEncryptedOids = encOids'
                   , dictEncryptedMap = encMap'
                   , dictConcatOids = concatOids'
@@ -152,6 +169,9 @@ compileTaggedDeclarations taggedDecls = do
           let d = csDict st
            in Right st {csDict = d {dictDefines = Map.insert k v (dictDefines d)}}
 
+    isEvsParent (ExtendedAttr extCode 26) = extCode >= 241 && extCode <= 246
+    isEvsParent _ = False
+
 resolveAttrOid ::
   FilePath ->
   Text ->
@@ -159,62 +179,71 @@ resolveAttrOid ::
   CompileState ->
   Either DictError (AttrOid, Maybe VendorFormat)
 resolveAttrOid src name rawOid st =
-  case csTlvStack st of
-    parentAttr : _ ->
+  case csBlockStack st of
+    FrameTlv parentAttr : _ ->
       case rawOid of
-        [sub] | sub <= 255 ->
-          Right (TlvChild (adOid parentAttr) (fromIntegral sub), adVendorFormat parentAttr)
         [] -> Left (DictInvalidOid src name rawOid)
-        subs ->
-          Right (foldl (\p s -> TlvChild p (fromIntegral s)) (adOid parentAttr) subs, adVendorFormat parentAttr)
-    [] ->
-      case csVendorStack st of
-        (vdef, Just parentExt) : _ ->
-          case (adOid parentExt, rawOid) of
-            (ExtendedAttr extCode 26, [vSub]) | vSub <= 255 ->
-              Right (EvsAttr extCode (vdId vdef) (fromIntegral vSub), Just (vdFormat vdef))
-            _ ->
-              Right (CustomOid (vdId vdef : rawOid), Just (vdFormat vdef))
-        (vdef, Nothing) : _ ->
-          case rawOid of
-            [vSub] -> Right (VsaAttr (vdId vdef) vSub, Just (vdFormat vdef))
-            [] -> Left (DictInvalidOid src name rawOid)
-            _ -> Right (CustomOid (26 : vdId vdef : rawOid), Just (vdFormat vdef))
-        [] ->
-          case rawOid of
-            [n] | n <= 255 ->
-              Right (StandardAttr (fromIntegral n), Nothing)
-            [extCode, extSub]
-              | extCode >= 241 && extCode <= 246 && extSub <= 255 ->
-                  Right (ExtendedAttr (fromIntegral extCode) (fromIntegral extSub), Nothing)
-            [extCode, 26, vid, vSub]
-              | extCode >= 241 && extCode <= 246 && vSub <= 255 ->
-                  Right (EvsAttr (fromIntegral extCode) vid (fromIntegral vSub), Nothing)
-            [26, vid, vSub] ->
-              Right (VsaAttr vid vSub, Nothing)
-            [extCode, extSub, tlvSub]
-              | extCode >= 241 && extCode <= 246 && extSub <= 255 && tlvSub <= 255 ->
-                  Right (TlvChild (ExtendedAttr (fromIntegral extCode) (fromIntegral extSub)) (fromIntegral tlvSub), Nothing)
-            [] ->
+        subs
+          | all (<= 255) subs ->
+              Right (foldl (\p s -> TlvChild p (fromIntegral s)) (adOid parentAttr) subs, adVendorFormat parentAttr)
+          | otherwise ->
               Left (DictInvalidOid src name rawOid)
-            _ ->
-              Right (CustomOid rawOid, Nothing)
+    FrameVendor vdef (Just parentExt) : _ ->
+      case (adOid parentExt, rawOid) of
+        (ExtendedAttr extCode 26, [vSub]) | vSub <= 255 ->
+          Right (EvsAttr extCode (vdId vdef) (fromIntegral vSub), Just (vdFormat vdef))
+        _ ->
+          Left (DictInvalidOid src name rawOid)
+    FrameVendor vdef Nothing : _ ->
+      case rawOid of
+        [vSub] -> Right (VsaAttr (vdId vdef) vSub, Just (vdFormat vdef))
+        [] -> Left (DictInvalidOid src name rawOid)
+        _ -> Right (CustomOid (26 : vdId vdef : rawOid), Just (vdFormat vdef))
+    [] ->
+      case rawOid of
+        [n] | n >= 1 && n <= 255 ->
+          Right (StandardAttr (fromIntegral n), Nothing)
+        [0] ->
+          Left (DictInvalidOid src name rawOid)
+        [extCode, extSub]
+          | extCode >= 241 && extCode <= 246 && extSub <= 255 ->
+              Right (ExtendedAttr (fromIntegral extCode) (fromIntegral extSub), Nothing)
+        [extCode, 26, vid, vSub]
+          | extCode >= 241 && extCode <= 246 && vSub <= 255 ->
+              Right (EvsAttr (fromIntegral extCode) vid (fromIntegral vSub), Nothing)
+        [26, vid, vSub] ->
+          Right (VsaAttr vid vSub, Nothing)
+        [extCode, extSub, tlvSub]
+          | extCode >= 241 && extCode <= 246 && extSub <= 255 && tlvSub <= 255 ->
+              Right (TlvChild (ExtendedAttr (fromIntegral extCode) (fromIntegral extSub)) (fromIntegral tlvSub), Nothing)
+        [] ->
+          Left (DictInvalidOid src name rawOid)
+        _ ->
+          Right (CustomOid rawOid, Nothing)
 
--- | Merge two compiled dictionaries; right-hand entries take precedence on conflict.
+-- | Merge two compiled dictionaries; right-hand entries take precedence on conflict
+-- and stale encrypted/concat/name index entries from overridden OIDs are cleaned.
 mergeDictionaries :: Dictionary -> Dictionary -> Dictionary
 mergeDictionaries a b =
-  Dictionary
-    { dictByOid = Map.union (dictByOid b) (dictByOid a)
-    , dictByName = Map.union (dictByName b) (dictByName a)
-    , dictVendorsById = Map.union (dictVendorsById b) (dictVendorsById a)
-    , dictVendorsByName = Map.union (dictVendorsByName b) (dictVendorsByName a)
-    , dictValuesByAttr = Map.unionWith Map.union (dictValuesByAttr b) (dictValuesByAttr a)
-    , dictValuesByName = Map.unionWith Map.union (dictValuesByName b) (dictValuesByName a)
-    , dictEncryptedOids = Set.union (dictEncryptedOids a) (dictEncryptedOids b)
-    , dictEncryptedMap = Map.union (dictEncryptedMap b) (dictEncryptedMap a)
-    , dictConcatOids = Set.union (dictConcatOids a) (dictConcatOids b)
-    , dictDefines = Map.union (dictDefines b) (dictDefines a)
-    }
+  let byOid = Map.union (dictByOid b) (dictByOid a)
+      overriddenOids = Map.keysSet (dictByOid b)
+      aByNameFiltered = Map.filter (\ad -> not (Set.member (adOid ad) overriddenOids)) (dictByName a)
+      byName = Map.union (dictByName b) aByNameFiltered
+      encMap = Map.fromList [(adOid ad, flagEncrypt (adFlags ad)) | ad <- Map.elems byOid, flagEncrypt (adFlags ad) /= EncryptNone]
+      encOids = Map.keysSet encMap
+      concatOids = Set.fromList [adOid ad | ad <- Map.elems byOid, flagConcat (adFlags ad) || adType ad == DtConcat]
+   in Dictionary
+        { dictByOid = byOid
+        , dictByName = byName
+        , dictVendorsById = Map.union (dictVendorsById b) (dictVendorsById a)
+        , dictVendorsByName = Map.union (dictVendorsByName b) (dictVendorsByName a)
+        , dictValuesByAttr = Map.unionWith Map.union (dictValuesByAttr b) (dictValuesByAttr a)
+        , dictValuesByName = Map.unionWith Map.union (dictValuesByName b) (dictValuesByName a)
+        , dictEncryptedOids = encOids
+        , dictEncryptedMap = encMap
+        , dictConcatOids = concatOids
+        , dictDefines = Map.union (dictDefines b) (dictDefines a)
+        }
 
 -- Fast O(log n) lookup helpers
 

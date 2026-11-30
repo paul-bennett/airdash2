@@ -15,12 +15,12 @@ module Network.ProtoDict.Parser
   , parseVendorFormat
   ) where
 
-import Data.Char (isAlphaNum, isSpace)
+import Data.Char (isSpace)
 import Data.Maybe (catMaybes)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Void (Void)
-import Data.Word (Word32, Word8)
+import Data.Word (Word32)
 import Network.ProtoDict.Types
 import Text.Megaparsec
 import Text.Megaparsec.Char
@@ -126,23 +126,44 @@ parseVendorFormat raw =
     Just rest ->
       case T.splitOn "," rest of
         [tStr, lStr] -> do
-          t <- parseSmallWord8 tStr
-          l <- parseSmallWord8 lStr
+          t <- parseTypeWidth tStr
+          l <- parseLenWidth lStr
           Right (VendorFormat t l False)
         [tStr, lStr, cStr] -> do
-          t <- parseSmallWord8 tStr
-          l <- parseSmallWord8 lStr
-          hasC <-
-            case cStr of
-              "c" -> Right True
+          t <- parseTypeWidth tStr
+          l <- parseLenWidth lStr
+          if l == 0
+            then Left ("Continuation flag requires non-zero length width in format: " <> T.unpack raw)
+            else case cStr of
+              "c" -> Right (VendorFormat t l True)
               _ -> Left ("Invalid continuation flag: " <> T.unpack cStr)
-          Right (VendorFormat t l hasC)
         _ -> Left ("Invalid format specification: " <> T.unpack raw)
   where
-    parseSmallWord8 s =
-      case reads (T.unpack s) of
-        [(n :: Int, "")] | n >= 0 && n <= 4 -> Right (fromIntegral n :: Word8)
-        _ -> Left ("Invalid octet size in format: " <> T.unpack s)
+    parseTypeWidth s =
+      case parseStrictDecimal s of
+        Just 1 -> Right 1
+        Just 2 -> Right 2
+        Just 4 -> Right 4
+        _ -> Left ("Unsupported vendor type width (must be 1, 2, or 4): " <> T.unpack s)
+
+    parseLenWidth s =
+      case parseStrictDecimal s of
+        Just 0 -> Right 0
+        Just 1 -> Right 1
+        Just 2 -> Right 2
+        Just 4 -> Right 4
+        _ -> Left ("Unsupported vendor length width (must be 0, 1, 2, or 4): " <> T.unpack s)
+
+parseStrictDecimal :: Text -> Maybe Int
+parseStrictDecimal t
+  | T.null t || not (T.all isAsciiDigit t) = Nothing
+  | otherwise =
+      let val = T.foldl' (\acc c -> acc * 10 + fromIntegral (fromEnum c - fromEnum '0')) (0 :: Integer) t
+       in if val <= fromIntegral (maxBound :: Int)
+            then Just (fromIntegral val)
+            else Nothing
+  where
+    isAsciiDigit c = c >= '0' && c <= '9'
 
 pBeginVendor :: Parser DictDecl
 pBeginVendor = do
@@ -219,8 +240,8 @@ parseDataTypeSpec raw = do
       else
         case T.stripPrefix "[" rest >>= T.stripSuffix "]" of
           Just numTxt ->
-            case reads (T.unpack numTxt) of
-              [(n :: Int, "")] | n > 0 -> Right (Just n)
+            case parseStrictDecimal numTxt of
+              Just n | n > 0 -> Right (Just n)
               _ -> Left ("Invalid fixed length specification: " <> T.unpack raw)
           Nothing -> Left ("Malformed fixed length bracket: " <> T.unpack raw)
   dt <- parseDataType basePart
@@ -228,7 +249,7 @@ parseDataTypeSpec raw = do
 
 parseDataType :: Text -> Either String DataType
 parseDataType raw =
-  case T.toLower (T.takeWhile (\c -> isAlphaNum c || c == '-' || c == '_') raw) of
+  case T.toLower raw of
     "integer" -> Right DtInteger
     "uint32" -> Right DtInteger
     "integer64" -> Right DtInteger64
@@ -284,4 +305,4 @@ parseFlags toks =
         _ ->
           if "encrypt=" `T.isPrefixOf` T.toLower tok
             then Left ("Unsupported encrypt method flag: " <> T.unpack tok)
-            else Right fl
+            else Left ("Unknown attribute flag: " <> T.unpack tok)

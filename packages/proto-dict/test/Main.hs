@@ -271,6 +271,67 @@ unitTests =
             case resUtf8 of
               Left (DictUtf8Error _ _) -> pure ()
               other -> assertFailure ("Expected DictUtf8Error for invalid UTF-8 file, got: " <> show other)
+    , testCase "Issue #136: cleans stale OID override/merge indices, rejects bad blocks/parents/OIDs/types/flags/formats, and preserves aliases in Lift" $ do
+        -- 1. Overriding encrypted/concat OID in single compile clears stale encrypted/concat/name entries
+        let overrideSrc =
+              T.unlines
+                [ "ATTRIBUTE Old-Secret 10 octets encrypt=1,concat"
+                , "ATTRIBUTE New-Plain 10 integer"
+                ]
+        ovDecls <- either (assertFailure . show) pure (parseDictionaryText "ov" overrideSrc)
+        ovDict <- either (assertFailure . show) pure (compileDeclarations "ov" ovDecls)
+        assertBool "Overridden OID must no longer be encrypted" (not (isEncryptedOid (StandardAttr 10) ovDict))
+        lookupEncryptMethod (StandardAttr 10) ovDict @?= EncryptNone
+        assertBool "Overridden OID must no longer be concat" (not (isConcatOid (StandardAttr 10) ovDict))
+        lookupByName "Old-Secret" ovDict @?= Nothing
+        (adName <$> lookupByName "New-Plain" ovDict) @?= Just "New-Plain"
+
+        -- 2. mergeDictionaries clears stale encrypted/concat/name entries from overridden OIDs
+        dEnc <- either (assertFailure . show) pure (parseDictionaryText "a" "ATTRIBUTE Secret-A 11 octets encrypt=2,concat\n" >>= compileDeclarations "a")
+        dPlain <- either (assertFailure . show) pure (parseDictionaryText "b" "ATTRIBUTE Plain-B 11 integer\n" >>= compileDeclarations "b")
+        let merged = mergeDictionaries dEnc dPlain
+        assertBool "Merged overridden OID must not remain encrypted" (not (isEncryptedOid (StandardAttr 11) merged))
+        lookupEncryptMethod (StandardAttr 11) merged @?= EncryptNone
+        assertBool "Merged overridden OID must not remain concat" (not (isConcatOid (StandardAttr 11) merged))
+        lookupByName "Secret-A" merged @?= Nothing
+
+        -- 3. Rejects StandardAttr 0, TLV child > 255, unknown BEGIN-VENDOR parent=, and interleaved blocks
+        let expectCompileErr caseName src = do
+              ds <- either (assertFailure . show) pure (parseDictionaryText caseName src)
+              case compileDeclarations caseName ds of
+                Left _ -> pure ()
+                Right _ -> assertFailure ("Expected compile error for " <> caseName)
+        expectCompileErr "std-zero" "ATTRIBUTE Zero 0 integer\n"
+        expectCompileErr "tlv-gt255" "ATTRIBUTE Cont 241.50 tlv\nBEGIN-TLV Cont\nATTRIBUTE Big 300 integer\nEND-TLV Cont\n"
+        expectCompileErr "unknown-parent" "VENDOR V 42\nBEGIN-VENDOR V parent=NoSuchAttr\nATTRIBUTE A 1 string\nEND-VENDOR V\n"
+        expectCompileErr "interleaved" "VENDOR V 42\nATTRIBUTE Cont 241.50 tlv\nBEGIN-VENDOR V\nBEGIN-TLV Cont\nEND-VENDOR V\nEND-TLV Cont\n"
+
+        -- 4. Parser rejects trailing garbage in types, unknown flags, and invalid vendor format widths
+        assertBool "trailing garbage in type rejected" (either (const True) (const False) (parseDataTypeSpec "integer!junk"))
+        assertBool "misspelled flag rejected" (either (const True) (const False) (parseDictionaryText "f" "ATTRIBUTE A 1 string encryp=1\n"))
+        assertBool "format=0,1 rejected" (either (const True) (const False) (parseVendorFormat "format=0,1"))
+        assertBool "format=3,1 rejected" (either (const True) (const False) (parseVendorFormat "format=3,1"))
+        assertBool "format=1,3 rejected" (either (const True) (const False) (parseVendorFormat "format=1,3"))
+        assertBool "format=1,0,c rejected" (either (const True) (const False) (parseVendorFormat "format=1,0,c"))
+
+        -- 5. Attribute aliases & VALUE aliases preserved across compile and TH Lift
+        let aliasDict =
+              $( do
+                   let src =
+                         T.unlines
+                           [ "ATTRIBUTE Primary-Name 55 integer"
+                           , "ATTRIBUTE Alias-Name 55 integer"
+                           , "VALUE Primary-Name Val-Canonical 7"
+                           , "VALUE Primary-Name Val-Alias 7"
+                           ]
+                   case parseDictionaryText "alias" src >>= compileDeclarations "alias" of
+                     Left err -> fail (show err)
+                     Right d -> lift d
+               )
+        (adOid <$> lookupByName "Primary-Name" aliasDict) @?= Just (StandardAttr 55)
+        (adOid <$> lookupByName "Alias-Name" aliasDict) @?= Just (StandardAttr 55)
+        lookupValueNumber "Primary-Name" "Val-Canonical" aliasDict @?= Just 7
+        lookupValueNumber "Primary-Name" "Val-Alias" aliasDict @?= Just 7
     ]
 
 propertyTests :: TestTree
