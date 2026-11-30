@@ -5024,6 +5024,157 @@ liveIntegrationTests dict =
         (s1, a1) <- either (assertFailure . T.unpack) pure eU1
         Sock.close s1
         addrFamily a1 @?= Sock.AF_INET
+    , testCase "Issue #120: live IPv6 (::1) end-to-end integration tests for UDP, TCP, RadSec mTLS, Prometheus, and Airdash.Client" $ do
+        -- Gracefully skip on hosts without IPv6 loopback support
+        v6Ready <-
+          ( do
+              ai <- resolveAddrOne (Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Datagram}) "::1" "0"
+              bracket (Sock.openSocket ai) Sock.close $ \s -> Sock.bind s (addrAddress ai) >> pure True
+          )
+            `catch` (\(_ :: SomeException) -> pure False)
+        when v6Ready $ do
+          let udpSec = SharedSecret "ipv6-udp-secret-1234"
+              tcpSec = SharedSecret "ipv6-tcp-secret-1234"
+              radsecSec = SharedSecret "radsec"
+          -- 1. Start ::1 mock UDP upstream, ::1 mock TCP upstream, and ::1 mock RadSec upstream
+          (upUdpPort, upUdpSock, upUdpW) <-
+            startUdpListenerWithOptions Nothing "::1" 0 $ \_ raw ->
+              case decodePacket raw of
+                Right req -> pure (Just (encodePacket (mockReplyFor dict udpSec False "v6-udp-upstream" req)))
+                Left _ -> pure Nothing
+          flip finally (Sock.close upUdpSock >> cancel upUdpW) $ do
+            (upTcpPort, upTcpSock, upTcpW) <-
+              startTcpListenerWithLimits "::1" 0 (pure defaultStreamListenerLimits) $ \_ raw ->
+                case decodePacket raw of
+                  Right req -> pure (Just (encodePacket (mockReplyFor dict tcpSec False "v6-tcp-upstream" req)))
+                  Left _ -> pure Nothing
+            flip finally (Sock.close upTcpSock >> cancel upTcpW) $ do
+              withSystemTempDirectory "airdash-120" $ \dir -> do
+                let caKey = dir </> "ca.key"
+                    caCert = dir </> "ca.crt"
+                    srvKey = dir </> "srv.key"
+                    srvCsr = dir </> "srv.csr"
+                    srvCert = dir </> "srv.crt"
+                    srvExt = dir </> "srv.ext"
+                    cliKey = dir </> "cli.key"
+                    cliCsr = dir </> "cli.csr"
+                    cliCert = dir </> "cli.crt"
+                    cliExt = dir </> "cli.ext"
+                callProcess "openssl" ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", caKey, "-out", caCert, "-days", "1", "-subj", "/CN=ipv6-ca-120"]
+                writeFile srvExt "subjectAltName=DNS:radsec-v6.test,IP:::1\nextendedKeyUsage=serverAuth\n"
+                callProcess "openssl" ["req", "-newkey", "rsa:2048", "-nodes", "-keyout", srvKey, "-out", srvCsr, "-subj", "/CN=radsec-v6.test"]
+                callProcess "openssl" ["x509", "-req", "-in", srvCsr, "-CA", caCert, "-CAkey", caKey, "-CAcreateserial", "-out", srvCert, "-days", "1", "-extfile", srvExt]
+                writeFile cliExt "extendedKeyUsage=clientAuth\n"
+                callProcess "openssl" ["req", "-newkey", "rsa:2048", "-nodes", "-keyout", cliKey, "-out", cliCsr, "-subj", "/CN=radsec-v6-client"]
+                callProcess "openssl" ["x509", "-req", "-in", cliCsr, "-CA", caCert, "-CAkey", caKey, "-CAcreateserial", "-out", cliCert, "-days", "1", "-extfile", cliExt]
+
+                let upRadSecTls = TlsConfig (Just srvCert) (Just srvKey) (Just caCert) True False Nothing
+                eUpRadSec <-
+                  startRadSecListener "::1" 0 upRadSecTls $ \_ raw ->
+                    case decodePacket raw of
+                      Right req -> pure (Just (encodePacket (mockReplyFor dict radsecSec False "v6-radsec-upstream" req)))
+                      Left _ -> pure Nothing
+                (upRadSecPort, upRadSecSock, upRadSecW) <- either (assertFailure . T.unpack) pure eUpRadSec
+                flip finally (Sock.close upRadSecSock >> cancel upRadSecW) $ do
+                  -- 2. Start full Airdash2 proxy server with ::1 UDP, TCP, and RadSec mTLS listeners & ::1/128 clients
+                  let srvCfg =
+                        AirdashConfig
+                          { cfgDictionaries = []
+                          , cfgListeners =
+                              [ ListenerConfig "v6-udp" "::1" 0 TransportUDP RoleAuth Nothing (Just True)
+                              , ListenerConfig "v6-tcp" "::1" 0 TransportTCP RoleAuth Nothing (Just True)
+                              , ListenerConfig "v6-radsec" "::1" 0 TransportRadSec RoleRadSec (Just (TlsConfig (Just srvCert) (Just srvKey) (Just caCert) True False Nothing)) (Just True)
+                              ]
+                          , cfgClients =
+                              [ ClientDef (ClientId "v6-nas") "IPv6 NAS" "::1/128" udpSec
+                              ]
+                          , cfgUpstreams =
+                              [ UpstreamDef (TargetId "up-v6-udp") "::1" upUdpPort TransportUDP (Just udpSec) 2000 1 1 4 Nothing defaultHealthCheckConfig Nothing
+                              , UpstreamDef (TargetId "up-v6-tcp") "::1" upTcpPort TransportTCP (Just tcpSec) 2000 1 1 4 Nothing defaultHealthCheckConfig Nothing
+                              , UpstreamDef (TargetId "up-v6-radsec") "::1" upRadSecPort TransportRadSec Nothing 2000 1 1 4 (Just (TlsConfig (Just cliCert) (Just cliKey) (Just caCert) False False (Just "radsec-v6.test"))) defaultHealthCheckConfig Nothing
+                              ]
+                          , cfgBackends = []
+                          , cfgRoutes =
+                              [ RouteConfig "r-udp" (RouteMatchConfig Nothing Nothing (Just "udp.v6") Nothing [] Map.empty) [] (ActionForward (ForwardActionConfig [TargetId "up-v6-udp"] RpcFirstResponse AmcFromPrimary PdcCancelRemaining False False True))
+                              , RouteConfig "r-tcp" (RouteMatchConfig Nothing Nothing (Just "tcp.v6") Nothing [] Map.empty) [] (ActionForward (ForwardActionConfig [TargetId "up-v6-tcp"] RpcFirstResponse AmcFromPrimary PdcCancelRemaining False False True))
+                              , RouteConfig "r-radsec" (RouteMatchConfig Nothing Nothing (Just "radsec.v6") Nothing [] Map.empty) [] (ActionForward (ForwardActionConfig [TargetId "up-v6-radsec"] RpcFirstResponse AmcFromPrimary PdcCancelRemaining False False True))
+                              ]
+                          , cfgDedup = DedupConfig 4 5 64
+                          , cfgStatePin = StatePinConfig 4 60 64
+                          , cfgSecurity = defaultSecurityConfig
+                          , cfgTelemetry = defaultTelemetryConfig
+                          }
+                  eSrv <- startServer srvCfg Nothing
+                  srv <- either (assertFailure . T.unpack) pure eSrv
+                  flip finally (stopServer srv) $ do
+                    let ports = serverBoundPorts srv
+                        udpPort = ports Map.! "v6-udp"
+                        tcpPort = ports Map.! "v6-tcp"
+                        radsecPort = ports Map.! "v6-radsec"
+
+                    -- 3a. UDP over ::1 via Airdash.Client
+                    eUdpRes <-
+                      sendClientRequest
+                        dict
+                        (ClientTarget "::1" udpPort udpSec TransportUDP Nothing)
+                        (singleShotPolicy 2000)
+                        Nothing
+                        True
+                        AccessRequest
+                        [("User-Name", "alice@udp.v6")]
+                        (\_ _ -> pure ())
+                    udpRes <- either (assertFailure . T.unpack) pure eUdpRes
+                    pktCode (cerResponse udpRes) @?= AccessAccept
+                    cerResponseAuthValid udpRes @?= True
+                    getAttrByName dict "Reply-Message" (cerResponse udpRes) @?= Right (Just (ValText "v6-udp-upstream"))
+
+                    -- 3b. TCP over ::1 via Airdash.Client
+                    eTcpRes <-
+                      sendClientRequest
+                        dict
+                        (ClientTarget "::1" tcpPort udpSec TransportTCP Nothing)
+                        (singleShotPolicy 2000)
+                        Nothing
+                        True
+                        AccessRequest
+                        [("User-Name", "alice@tcp.v6")]
+                        (\_ _ -> pure ())
+                    tcpRes <- either (assertFailure . T.unpack) pure eTcpRes
+                    pktCode (cerResponse tcpRes) @?= AccessAccept
+                    cerResponseAuthValid tcpRes @?= True
+                    getAttrByName dict "Reply-Message" (cerResponse tcpRes) @?= Right (Just (ValText "v6-tcp-upstream"))
+
+                    -- 3c. RadSec mTLS over ::1 via Airdash.Client (using tls.server_name)
+                    eRsRes <-
+                      sendClientRequest
+                        dict
+                        (ClientTarget "::1" radsecPort udpSec TransportRadSec (Just (TlsConfig (Just cliCert) (Just cliKey) (Just caCert) False False (Just "radsec-v6.test"))))
+                        (singleShotPolicy 3000)
+                        Nothing
+                        True
+                        AccessRequest
+                        [("User-Name", "alice@radsec.v6")]
+                        (\_ _ -> pure ())
+                    rsRes <- either (assertFailure . T.unpack) pure eRsRes
+                    pktCode (cerResponse rsRes) @?= AccessAccept
+                    cerResponseAuthValid rsRes @?= True
+                    getAttrByName dict "Reply-Message" (cerResponse rsRes) @?= Right (Just (ValText "v6-radsec-upstream"))
+
+                  -- 4. Prometheus scrape over [::1]:0 via parseListenHostPort + startPrometheusServer
+                  (promHost, promCfgPort) <- either (assertFailure . T.unpack) pure (parseListenHostPort "[::1]:0")
+                  promHost @?= "::1"
+                  promCfgPort @?= 0
+                  reg <- newPrometheusRegistry
+                  observePrometheusMetric reg (MetricPoint "airdash.ipv6.test" MetricCounter 7.0 0 [("family", "ipv6")])
+                  (promPort, promSock, promW) <- startPrometheusServer promHost promCfgPort reg
+                  flip finally (Sock.close promSock >> cancel promW) $ do
+                    aiProm <- resolveAddrOne (Sock.defaultHints {addrSocketType = Stream}) "::1" (show promPort)
+                    bracket (Sock.openSocket aiProm) Sock.close $ \s -> do
+                      Sock.connect s (addrAddress aiProm)
+                      SB.sendAll s "GET /metrics HTTP/1.1\r\nHost: [::1]\r\nConnection: close\r\n\r\n"
+                      body <- SB.recv s 8192
+                      assertBool ("Expected 200 OK over ::1, got: " <> show body) ("200 OK" `BS.isInfixOf` body)
+                      assertBool ("Expected ipv6 metric in /metrics response, got: " <> show body) ("airdash_ipv6_test{family=\"ipv6\"} 7.0" `BS.isInfixOf` body)
     ]
   where
     sendUdpOnceMaybe _ port wire =
