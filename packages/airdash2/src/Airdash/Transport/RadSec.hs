@@ -86,12 +86,13 @@ loadOptionalCaStore (Just caPath) = do
     Right (Just store) -> pure (Right (Just store))
 
 -- | Validate an mTLS client certificate chain against the configured CA trust
--- store (checking signatures, CA constraints, and validity window; skipping
--- server FQHN checks since client certificates identify peers, not hostnames).
+-- store (checking signatures, CA constraints, validity window, and RFC 5280
+-- @id-kp-clientAuth@ Extended Key Usage when an EKU extension is present;
+-- skipping server FQHN checks since client certificates identify peers, not hostnames).
 validateClientCertificate :: CertificateStore -> X509.CertificateChain -> IO TLS.CertificateUsage
 validateClientCertificate _ (X509.CertificateChain []) =
   pure (TLS.CertificateUsageReject TLS.CertificateRejectAbsent)
-validateClientCertificate caStore chain = do
+validateClientCertificate caStore chain@(X509.CertificateChain (signedLeaf : _)) = do
   let checks =
         X509V.defaultChecks
           { X509V.checkFQHN = False
@@ -107,7 +108,7 @@ validateClientCertificate caStore chain = do
       chain
   pure $
     case reasons of
-      [] -> TLS.CertificateUsageAccept
+      [] -> checkClientAuthEku (X509.getCertificate signedLeaf)
       _
         | X509V.Expired `elem` reasons || X509V.InFuture `elem` reasons ->
             TLS.CertificateUsageReject TLS.CertificateRejectExpired
@@ -117,50 +118,70 @@ validateClientCertificate caStore chain = do
             TLS.CertificateUsageReject TLS.CertificateRejectAbsent
         | otherwise ->
             TLS.CertificateUsageReject (TLS.CertificateRejectOther (show reasons))
+  where
+    -- RFC 5280 §4.2.1.12 anyExtendedKeyUsage OID (2.5.29.37.0)
+    anyEkuOid = [2, 5, 29, 37, 0]
+
+    checkClientAuthEku leafCert =
+      case X509.extensionGetE (X509.certExtensions leafCert) :: Maybe (Either String X509.ExtExtendedKeyUsage) of
+        Nothing -> TLS.CertificateUsageAccept
+        Just (Left err) ->
+          TLS.CertificateUsageReject (TLS.CertificateRejectOther ("Malformed ExtendedKeyUsage extension: " <> err))
+        Just (Right (X509.ExtExtendedKeyUsage purposes))
+          | X509.KeyUsagePurpose_ClientAuth `elem` purposes
+              || X509.KeyUsagePurpose_Unknown anyEkuOid `elem` purposes ->
+              TLS.CertificateUsageAccept
+          | otherwise ->
+              TLS.CertificateUsageReject
+                (TLS.CertificateRejectOther "Client certificate ExtendedKeyUsage does not permit id-kp-clientAuth")
 
 -- | Load PEM certificate, private key, and optional mTLS CA store from 't:TlsConfig'
--- into TLS 1.2/1.3 'TLS.ServerParams'.
+-- into TLS 1.2/1.3 'TLS.ServerParams'. Requires @ca_file@ whenever @require_client_cert@
+-- is enabled.
 buildServerTlsParams :: TlsConfig -> IO (Either Text TLS.ServerParams)
 buildServerTlsParams cfg =
   case (tlsCertFile cfg, tlsKeyFile cfg) of
-    (Just certPath, Just keyPath) -> do
-      eCred <-
-        try (TLS.credentialLoadX509 certPath keyPath) >>= \case
-          Left (ex :: SomeException) -> pure (Left (show ex))
-          Right r -> pure r
-      case eCred of
-        Left err -> pure (Left ("Failed to load RadSec server cert/key: " <> T.pack err))
-        Right cred -> do
-          eCaStore <- loadOptionalCaStore (tlsCaFile cfg)
-          case eCaStore of
-            Left err -> pure (Left err)
-            Right mCaStore -> do
-              let caStore = maybe mempty id mCaStore
-                  shared =
-                    def
-                      { TLS.sharedCredentials = TLS.Credentials [cred]
-                      , TLS.sharedCAStore = caStore
-                      }
-                  supported =
-                    def
-                      { TLS.supportedCiphers = TLSCipher.ciphersuite_default
-                      , TLS.supportedVersions = [TLS.TLS13, TLS.TLS12]
-                      }
-                  hooks =
-                    def
-                      { TLS.onClientCertificate =
-                          if tlsRequireClientCert cfg
-                            then validateClientCertificate caStore
-                            else \_ -> pure TLS.CertificateUsageAccept
-                      }
-                  params =
-                    def
-                      { TLS.serverWantClientCert = tlsRequireClientCert cfg
-                      , TLS.serverShared = shared
-                      , TLS.serverSupported = supported
-                      , TLS.serverHooks = hooks
-                      }
-              pure (Right params)
+    (Just certPath, Just keyPath) ->
+      if tlsRequireClientCert cfg && maybe True (T.null . T.strip . T.pack) (tlsCaFile cfg)
+        then pure (Left "RadSec listener with require_client_cert: true requires tls.ca_file")
+        else do
+          eCred <-
+            try (TLS.credentialLoadX509 certPath keyPath) >>= \case
+              Left (ex :: SomeException) -> pure (Left (show ex))
+              Right r -> pure r
+          case eCred of
+            Left err -> pure (Left ("Failed to load RadSec server cert/key: " <> T.pack err))
+            Right cred -> do
+              eCaStore <- loadOptionalCaStore (tlsCaFile cfg)
+              case eCaStore of
+                Left err -> pure (Left err)
+                Right mCaStore -> do
+                  let caStore = maybe mempty id mCaStore
+                      shared =
+                        def
+                          { TLS.sharedCredentials = TLS.Credentials [cred]
+                          , TLS.sharedCAStore = caStore
+                          }
+                      supported =
+                        def
+                          { TLS.supportedCiphers = TLSCipher.ciphersuite_strong
+                          , TLS.supportedVersions = [TLS.TLS13, TLS.TLS12]
+                          }
+                      hooks =
+                        def
+                          { TLS.onClientCertificate =
+                              if tlsRequireClientCert cfg
+                                then validateClientCertificate caStore
+                                else \_ -> pure TLS.CertificateUsageAccept
+                          }
+                      params =
+                        def
+                          { TLS.serverWantClientCert = tlsRequireClientCert cfg
+                          , TLS.serverShared = shared
+                          , TLS.serverSupported = supported
+                          , TLS.serverHooks = hooks
+                          }
+                  pure (Right params)
     _ -> pure (Left "RadSec listener requires tls.cert_file and tls.key_file")
 
 -- | Build TLS 1.2/1.3 'TLS.ClientParams' using optional client credentials (mTLS),
@@ -200,7 +221,7 @@ buildClientTlsParams host _port mCfg = do
                   }
               supported =
                 (TLS.clientSupported baseParams)
-                  { TLS.supportedCiphers = TLSCipher.ciphersuite_default
+                  { TLS.supportedCiphers = TLSCipher.ciphersuite_strong
                   , TLS.supportedVersions = [TLS.TLS13, TLS.TLS12]
                   }
               hooks =

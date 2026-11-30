@@ -1882,7 +1882,7 @@ liveIntegrationTests dict =
                 pure (bs, presented)
 
           -- Start mock RadSec upstream requiring mTLS client cert and capturing presented client certs
-          Right upTlsBase <- buildServerTlsParams (TlsConfig (Just upCert) (Just upKey) Nothing True False Nothing)
+          Right upTlsBase <- buildServerTlsParams (TlsConfig (Just upCert) (Just upKey) (Just upCert) True False Nothing)
           let upTls =
                 upTlsBase
                   { TLS.serverHooks =
@@ -3595,6 +3595,159 @@ liveIntegrationTests dict =
               waitUntil 1500 ((>= 1) <$> readTVarIO closedCount)
               readTVarIO closedCount >>= (@?= 1)
               bsClose bs
+    , testCase "Issue #127: RadSec defaults require_client_cert=true, validates ca_file, enforces clientAuth EKU, and audits unsafe TLS" $ do
+        -- 1. YAML default for TlsConfig.require_client_cert must be True, and parseConfigYaml/validateConfig must reject missing ca_file
+        let yamlDefaultMtlsNoCa =
+              BS8.unlines
+                [ "dictionaries: []"
+                , "listeners:"
+                , "  - name: radsec-default"
+                , "    port: 2083"
+                , "    transport: radsec"
+                , "    tls:"
+                , "      cert_file: /tmp/srv.crt"
+                , "      key_file: /tmp/srv.key"
+                ]
+        case parseConfigYaml yamlDefaultMtlsNoCa of
+          Left err -> assertBool ("Expected ca_file error, got: " <> T.unpack err) ("ca_file" `T.isInfixOf` err)
+          Right _ -> assertFailure "Expected parseConfigYaml/validateConfig to reject default require_client_cert=true without ca_file"
+
+        let yamlDefaultMtlsWithCa =
+              BS8.unlines
+                [ "dictionaries: []"
+                , "listeners:"
+                , "  - name: radsec-default"
+                , "    port: 2083"
+                , "    transport: radsec"
+                , "    tls:"
+                , "      cert_file: /tmp/srv.crt"
+                , "      key_file: /tmp/srv.key"
+                , "      ca_file: /tmp/ca.crt"
+                ]
+        cfgWithCa <- either (assertFailure . T.unpack) pure (parseConfigYaml yamlDefaultMtlsWithCa)
+        case cfgListeners cfgWithCa of
+          [l] ->
+            case lcTls l of
+              Just t -> tlsRequireClientCert t @?= True
+              Nothing -> assertFailure "Expected tls config on radsec-default"
+          other -> assertFailure ("Unexpected listeners: " <> show other)
+
+        -- 2. auditConfigWarnings flags require_client_cert=false on RadSec listeners and insecure_skip_verify=true
+        let yamlUnsafeTls =
+              BS8.unlines
+                [ "dictionaries: []"
+                , "listeners:"
+                , "  - name: radsec-nomtls"
+                , "    port: 2083"
+                , "    transport: radsec"
+                , "    tls:"
+                , "      cert_file: /tmp/srv.crt"
+                , "      key_file: /tmp/srv.key"
+                , "      require_client_cert: false"
+                , "upstreams:"
+                , "  - id: up-insecure"
+                , "    host: 127.0.0.1"
+                , "    port: 2083"
+                , "    transport: radsec"
+                , "    tls:"
+                , "      insecure_skip_verify: true"
+                ]
+        cfgUnsafe <- either (assertFailure . T.unpack) pure (parseConfigYaml yamlUnsafeTls)
+        validateConfig cfgUnsafe @?= Right ()
+        let warns = auditConfigWarnings cfgUnsafe
+        assertBool ("Expected require_client_cert audit warning, got: " <> show warns) (any ("require_client_cert" `T.isInfixOf`) warns)
+        assertBool ("Expected insecure_skip_verify audit warning, got: " <> show warns) (any ("insecure_skip_verify" `T.isInfixOf`) warns)
+
+        -- 3. Live RadSec mTLS: buildServerTlsParams rejects missing ca_file; EKU enforces id-kp-clientAuth
+        withSystemTempDirectory "airdash-127-eku" $ \tmpDir -> do
+          let caCert = tmpDir </> "ca.crt"
+              caKey = tmpDir </> "ca.key"
+              srvCert = tmpDir </> "srv.crt"
+              srvKey = tmpDir </> "srv.key"
+              cliGoodCert = tmpDir </> "cli-good.crt"
+              cliGoodKey = tmpDir </> "cli-good.key"
+              cliSrvOnlyCert = tmpDir </> "cli-srvonly.crt"
+              cliSrvOnlyKey = tmpDir </> "cli-srvonly.key"
+              cliNoEkuCert = tmpDir </> "cli-noeku.crt"
+              cliNoEkuKey = tmpDir </> "cli-noeku.key"
+              srvExt = tmpDir </> "srv.ext"
+              cliGoodExt = tmpDir </> "cli-good.ext"
+              cliSrvOnlyExt = tmpDir </> "cli-srvonly.ext"
+              cliNoEkuExt = tmpDir </> "cli-noeku.ext"
+          callProcess
+            "openssl"
+            [ "req"
+            , "-x509"
+            , "-newkey"
+            , "rsa:2048"
+            , "-nodes"
+            , "-keyout"
+            , caKey
+            , "-out"
+            , caCert
+            , "-days"
+            , "1"
+            , "-subj"
+            , "/CN=Test-CA-127"
+            , "-addext"
+            , "basicConstraints=critical,CA:TRUE"
+            , "-addext"
+            , "keyUsage=critical,keyCertSign,cRLSign"
+            ]
+          BS8.writeFile srvExt "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n"
+          callProcess "openssl" ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", srvKey, "-out", tmpDir </> "srv.csr", "-subj", "/CN=localhost"]
+          callProcess "openssl" ["x509", "-req", "-in", tmpDir </> "srv.csr", "-CA", caCert, "-CAkey", caKey, "-CAcreateserial", "-out", srvCert, "-days", "1", "-extfile", srvExt]
+
+          BS8.writeFile cliGoodExt "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\n"
+          callProcess "openssl" ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", cliGoodKey, "-out", tmpDir </> "cli-good.csr", "-subj", "/CN=good-client"]
+          callProcess "openssl" ["x509", "-req", "-in", tmpDir </> "cli-good.csr", "-CA", caCert, "-CAkey", caKey, "-CAcreateserial", "-out", cliGoodCert, "-days", "1", "-extfile", cliGoodExt]
+
+          BS8.writeFile cliSrvOnlyExt "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n"
+          callProcess "openssl" ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", cliSrvOnlyKey, "-out", tmpDir </> "cli-srvonly.csr", "-subj", "/CN=server-only-cert"]
+          callProcess "openssl" ["x509", "-req", "-in", tmpDir </> "cli-srvonly.csr", "-CA", caCert, "-CAkey", caKey, "-CAcreateserial", "-out", cliSrvOnlyCert, "-days", "1", "-extfile", cliSrvOnlyExt]
+
+          BS8.writeFile cliNoEkuExt "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\n"
+          callProcess "openssl" ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", cliNoEkuKey, "-out", tmpDir </> "cli-noeku.csr", "-subj", "/CN=no-eku-client"]
+          callProcess "openssl" ["x509", "-req", "-in", tmpDir </> "cli-noeku.csr", "-CA", caCert, "-CAkey", caKey, "-CAcreateserial", "-out", cliNoEkuCert, "-days", "1", "-extfile", cliNoEkuExt]
+
+          -- buildServerTlsParams must fail fast when require_client_cert=True and ca_file=Nothing
+          eMissingCa <- buildServerTlsParams (TlsConfig (Just srvCert) (Just srvKey) Nothing True False Nothing)
+          case eMissingCa of
+            Left err -> assertBool ("Expected ca_file error, got: " <> T.unpack err) ("ca_file" `T.isInfixOf` err)
+            Right _ -> assertFailure "Expected buildServerTlsParams to reject missing ca_file when require_client_cert=True"
+
+          let srvTls = TlsConfig (Just srvCert) (Just srvKey) (Just caCert) True False Nothing
+              reqFrame = encodePacket (Packet AccessRequest 12 zeroAuthenticator [])
+          Right (radPort, radSock, radWorker) <-
+            startRadSecListener "127.0.0.1" 0 srvTls (\_ raw -> pure (Just raw))
+          let cleanupSrv = cancel radWorker >> Sock.close radSock
+              tryClient certPath keyPath = do
+                Right cParams <-
+                  buildClientTlsParams
+                    "127.0.0.1"
+                    radPort
+                    (Just (TlsConfig (Just certPath) (Just keyPath) (Just caCert) False False (Just "localhost")))
+                ai <- resolveAddrOne (Sock.defaultHints {addrSocketType = Stream}) "127.0.0.1" (show radPort)
+                try @SomeException $
+                  bracket (Sock.openSocket ai) (\s -> Sock.close s `catch` (\(_ :: SomeException) -> pure ())) $ \s -> do
+                    Sock.connect s (addrAddress ai)
+                    bs <- connectRadSec cParams s "127.0.0.1"
+                    sendFramedRadius bs reqFrame
+                    res <- recvFramedRadius bs
+                    bsClose bs
+                    either (ioError . userError . T.unpack) pure res
+          flip finally cleanupSrv $ do
+            -- Cert with clientAuth EKU succeeds
+            rGood <- tryClient cliGoodCert cliGoodKey
+            either (assertFailure . show) (@?= reqFrame) rGood
+            -- Cert without EKU extension succeeds per RFC 5280
+            rNoEku <- tryClient cliNoEkuCert cliNoEkuKey
+            either (assertFailure . show) (@?= reqFrame) rNoEku
+            -- Cert with serverAuth-only EKU MUST be rejected by mTLS validator
+            rSrvOnly <- tryClient cliSrvOnlyCert cliSrvOnlyKey
+            case rSrvOnly of
+              Left _ -> pure ()
+              Right _ -> assertFailure "Expected RadSec mTLS to reject CA-signed certificate with serverAuth-only EKU"
     ]
   where
     sendUdpOnceMaybe _ port wire =

@@ -142,7 +142,7 @@ instance FromJSON TlsConfig where
       <$> o .:? "cert_file"
       <*> o .:? "key_file"
       <*> o .:? "ca_file"
-      <*> o .:? "require_client_cert" .!= False
+      <*> o .:? "require_client_cert" .!= True
       <*> o .:? "insecure_skip_verify" .!= False
       <*> o .:? "server_name"
 

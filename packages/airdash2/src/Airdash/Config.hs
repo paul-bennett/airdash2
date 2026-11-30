@@ -65,7 +65,7 @@ import Network.Radius'.Types (IPv4 (..), PacketCode (..), SharedSecret (..), ipv
 import Airdash.Auth.Backend
 import Airdash.Pipeline
 import Airdash.Policy (Policy, WeightedTarget (..), defaultHashAttrs)
-import Airdash.Telemetry.Types (TelemetryConfig, defaultTelemetryConfig)
+import Airdash.Telemetry.Types (TelemetryConfig (..), defaultTelemetryConfig)
 import Airdash.Types
 
 -- | YAML declaration of a local authentication or attribute-lookup backend.
@@ -437,6 +437,7 @@ validateConfig cfg = do
   mapM_ (validateRoute knownTargets knownBackends) (cfgRoutes cfg)
   whenStrictUdpDisabled sec
   whenShortUdpSecrets sec hasUdpListener
+  whenRadSecMissingCa
   if dcShards (cfgDedup cfg) < 1
     then Left "dedup.shards must be >= 1"
     else
@@ -444,6 +445,18 @@ validateConfig cfg = do
         then Left "state_pinning.shards must be >= 1"
         else Right ()
   where
+    whenRadSecMissingCa =
+      case [ lcName l
+           | l <- cfgListeners cfg
+           , lcTransport l == TransportRadSec
+           , Just t <- [lcTls l]
+           , tlsRequireClientCert t
+           , maybe True (T.null . T.strip . T.pack) (tlsCaFile t)
+           ] of
+        (lname : _) ->
+          Left ("RadSec listener '" <> lname <> "' has require_client_cert enabled but is missing tls.ca_file")
+        [] -> Right ()
+
     whenStrictUdpDisabled sec
       | not (secDisableUdp sec) = Right ()
       | otherwise = do
@@ -537,7 +550,8 @@ validateConfig cfg = do
 
 -- | Produce non-fatal @draft-ietf-radext-deprecating-radius@ security audit
 -- warnings for an 't:AirdashConfig' (e.g., UDP shared secrets shorter than
--- 16 octets), suitable for @airdash2 --check-config@.
+-- 16 octets, plaintext REST backends, RadSec listeners without mTLS, or
+-- @insecure_skip_verify: true@), suitable for @airdash2 --check-config@.
 auditConfigWarnings :: AirdashConfig -> [Text]
 auditConfigWarnings cfg =
   let hasUdpListener = any (\l -> lcTransport l == TransportUDP) (cfgListeners cfg)
@@ -574,7 +588,36 @@ auditConfigWarnings cfg =
         | BackendRest bid rcfg <- cfgBackends cfg
         , "http://" `T.isPrefixOf` T.toLower (T.strip (rbcBaseUrl rcfg))
         ]
-   in clientWarns <> upstreamWarns <> restWarns
+      radsecNoMtlsWarns =
+        [ "RadSec listener '"
+            <> lcName l
+            <> "' has tls.require_client_cert disabled; RFC 6614 requires mutual TLS authentication"
+        | l <- cfgListeners cfg
+        , lcTransport l == TransportRadSec
+        , Just t <- [lcTls l]
+        , not (tlsRequireClientCert t)
+        ]
+      insecureTlsWarns =
+        [ "Listener '" <> lcName l <> "' has tls.insecure_skip_verify enabled; disable in production"
+        | l <- cfgListeners cfg
+        , Just t <- [lcTls l]
+        , tlsInsecureSkipVerify t
+        ]
+          <> [ "Upstream '" <> unTargetId (udId u) <> "' has tls.insecure_skip_verify enabled; disable in production"
+             | u <- cfgUpstreams cfg
+             , Just t <- [udTls u]
+             , tlsInsecureSkipVerify t
+             ]
+          <> [ "REST auth backend '" <> unBackendId bid <> "' has tls.insecure_skip_verify enabled; disable in production"
+             | BackendRest bid rcfg <- cfgBackends cfg
+             , Just t <- [rbcTls rcfg]
+             , tlsInsecureSkipVerify t
+             ]
+          <> [ "Telemetry OTLP TLS has insecure_skip_verify enabled; disable in production"
+             | Just t <- [telOtlpTls (cfgTelemetry cfg)]
+             , tlsInsecureSkipVerify t
+             ]
+   in clientWarns <> upstreamWarns <> restWarns <> radsecNoMtlsWarns <> insecureTlsWarns
 
 -- | Load and register all YAML-configured auth/directory backends into a 'BackendRegistry'.
 loadConfiguredBackends :: BackendRegistry -> [BackendConfig] -> IO (Either Text ())
