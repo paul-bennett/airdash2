@@ -20,7 +20,7 @@ module Airdash.Transport.TCP
 
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, async)
-import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, writeTVar)
+import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Exception (IOException, SomeException, bracketOnError, catch, finally, mask_, onException, try)
 import Data.ByteString (ByteString)
 import Data.Map.Strict (Map)
@@ -72,7 +72,11 @@ startTcpListenerWithLimits host port getLimits onPacket = do
         activeConns <- newTVarIO (0 :: Int)
         activePerIp <- newTVarIO (Map.empty :: Map Text Int)
         connReg <- newConnRegistry
-        worker <- async (acceptLoop sock activeConns activePerIp connReg `finally` closeAllTrackedConns connReg)
+        let drainThenClose =
+              case sllShutdown initLimits of
+                Nothing -> pure ()
+                Just (_, forceCloseVar) -> waitAllTrackedConnsOrForce connReg forceCloseVar
+        worker <- async ((acceptLoop sock activeConns activePerIp connReg >> drainThenClose) `finally` closeAllTrackedConns connReg)
         pure (boundPort, sock, worker)
   where
     closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
@@ -90,59 +94,68 @@ startTcpListenerWithLimits host port getLimits onPacket = do
       eConn <- try (Sock.accept sock)
       case eConn of
         Left (_ :: IOException) -> do
-          threadDelay 50_000
-          acceptLoop sock activeConns activePerIp connReg
+          limits <- getLimits
+          draining <- maybe (pure False) (\(dv, _) -> readTVarIO dv) (sllShutdown limits)
+          if draining
+            then pure ()
+            else do
+              threadDelay 50_000
+              acceptLoop sock activeConns activePerIp connReg
         Right (connSock, peerSa) -> do
           limits <- getLimits
-          let peer = sockAddrToPeer peerSa
-              peerIp = paHost peer
-          allowed <- sllAllowPeer limits peer `catch` (\(_ :: SomeException) -> pure False)
-          if not allowed
-            then do
-              sllOnConnRejected limits "unauthorized" `catch` (\(_ :: SomeException) -> pure ())
-              closeQuietly connSock
-            else mask_ $ do
-              let maxConns = sllMaxConnections limits
-                  maxPerIp = sllMaxConnectionsPerIp limits
-              admitRes <- atomically $ do
-                cur <- readTVar activeConns
-                ipMap <- readTVar activePerIp
-                let curIp = Map.findWithDefault 0 peerIp ipMap
-                if maxConns > 0 && cur >= maxConns
-                  then pure (Left "max_connections")
-                  else
-                    if maxPerIp > 0 && curIp >= maxPerIp
-                      then pure (Left "max_connections_per_ip")
-                      else do
-                        writeTVar activeConns (cur + 1)
-                        writeTVar activePerIp (Map.insert peerIp (curIp + 1) ipMap)
-                        pure (Right ())
-              case admitRes of
-                Left reason -> do
-                  sllOnConnRejected limits reason `catch` (\(_ :: SomeException) -> pure ())
+          draining <- maybe (pure False) (\(dv, _) -> readTVarIO dv) (sllShutdown limits)
+          if draining
+            then closeQuietly connSock
+            else do
+              let peer = sockAddrToPeer peerSa
+                  peerIp = paHost peer
+              allowed <- sllAllowPeer limits peer `catch` (\(_ :: SomeException) -> pure False)
+              if not allowed
+                then do
+                  sllOnConnRejected limits "unauthorized" `catch` (\(_ :: SomeException) -> pure ())
                   closeQuietly connSock
-                Right () ->
-                  ( do
-                      sllOnConnOpen limits `catch` (\(_ :: SomeException) -> pure ())
-                      spawnTrackedConn connReg connSock $
-                        ( do
-                            Sock.setSocketOption connSock Sock.NoDelay 1
-                            bs <- socketToByteStream connSock (paHost peer <> ":" <> T.pack (show (paPort peer)))
-                            runStreamServerLoopWithTimeouts (sllReadTimeoutMs limits) (sllWriteTimeoutMs limits) bs (onPacket peer)
-                        )
-                          `catch` (\(_ :: SomeException) -> closeQuietly connSock)
-                          `finally` do
-                            sllOnConnClose limits `catch` (\(_ :: SomeException) -> pure ())
-                            atomically $ do
-                              modifyTVar' activeConns (\c -> max 0 (c - 1))
-                              decPeerIp activePerIp peerIp
-                  )
-                    `onException` do
-                      atomically $ do
-                        modifyTVar' activeConns (\c -> max 0 (c - 1))
-                        decPeerIp activePerIp peerIp
+                else mask_ $ do
+                  let maxConns = sllMaxConnections limits
+                      maxPerIp = sllMaxConnectionsPerIp limits
+                  admitRes <- atomically $ do
+                    cur <- readTVar activeConns
+                    ipMap <- readTVar activePerIp
+                    let curIp = Map.findWithDefault 0 peerIp ipMap
+                    if maxConns > 0 && cur >= maxConns
+                      then pure (Left "max_connections")
+                      else
+                        if maxPerIp > 0 && curIp >= maxPerIp
+                          then pure (Left "max_connections_per_ip")
+                          else do
+                            writeTVar activeConns (cur + 1)
+                            writeTVar activePerIp (Map.insert peerIp (curIp + 1) ipMap)
+                            pure (Right ())
+                  case admitRes of
+                    Left reason -> do
+                      sllOnConnRejected limits reason `catch` (\(_ :: SomeException) -> pure ())
                       closeQuietly connSock
-          acceptLoop sock activeConns activePerIp connReg
+                    Right () ->
+                      ( do
+                          sllOnConnOpen limits `catch` (\(_ :: SomeException) -> pure ())
+                          spawnTrackedConn connReg connSock $
+                            ( do
+                                Sock.setSocketOption connSock Sock.NoDelay 1
+                                bs <- socketToByteStream connSock (paHost peer <> ":" <> T.pack (show (paPort peer)))
+                                runStreamServerLoopWithDrain (sllReadTimeoutMs limits) (sllWriteTimeoutMs limits) (sllShutdown limits) bs (onPacket peer)
+                            )
+                              `catch` (\(_ :: SomeException) -> closeQuietly connSock)
+                              `finally` do
+                                sllOnConnClose limits `catch` (\(_ :: SomeException) -> pure ())
+                                atomically $ do
+                                  modifyTVar' activeConns (\c -> max 0 (c - 1))
+                                  decPeerIp activePerIp peerIp
+                      )
+                        `onException` do
+                          atomically $ do
+                            modifyTVar' activeConns (\c -> max 0 (c - 1))
+                            decPeerIp activePerIp peerIp
+                          closeQuietly connSock
+              acceptLoop sock activeConns activePerIp connReg
 
 -- | Open a connected TCP 't:ByteStream' with @TCP_NODELAY@ and a 10-second connect timeout for RFC 6613 upstreams.
 openTcpByteStream :: String -> Int -> IO (Either Text ByteStream)

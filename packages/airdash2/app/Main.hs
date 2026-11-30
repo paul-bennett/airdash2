@@ -10,7 +10,7 @@ import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
 import Network.ProtoDict
 import Options.Applicative
-import System.Exit (exitFailure)
+import System.Exit (exitFailure, exitSuccess)
 import System.IO (stderr)
 import System.Posix.Signals qualified as Sig
 import Airdash.Config
@@ -95,6 +95,7 @@ main = do
         Left err -> TIO.hPutStrLn stderr ("Failed to start Airdash2: " <> err) >> exitFailure
         Right s -> pure s
       putStrLn ("Airdash2 started. Bound listeners: " <> show (Map.toList (serverBoundPorts srv)))
+      sdNotify "READY=1"
       shutdownVar <- newEmptyMVar
       _ <- Sig.installHandler Sig.sigINT (Sig.CatchOnce (void (tryPutMVar shutdownVar ()))) Nothing
       _ <- Sig.installHandler Sig.sigTERM (Sig.CatchOnce (void (tryPutMVar shutdownVar ()))) Nothing
@@ -102,10 +103,12 @@ main = do
         Sig.installHandler
           Sig.sigHUP
           ( Sig.Catch $ do
+              sdNotify "RELOADING=1"
               res <- reloadServerFromFile srv cfgPath
               case res of
                 Left err -> TIO.hPutStrLn stderr ("Hot-reload failed: " <> err)
                 Right gen -> putStrLn ("Hot-reloaded configuration & TLS certificates (generation " <> show gen <> ")")
+              sdNotify "READY=1"
           )
           Nothing
       _ <-
@@ -119,5 +122,7 @@ main = do
           )
           Nothing
       takeMVar shutdownVar
-      putStrLn "Shutting down Airdash2..."
+      putStrLn "Shutting down Airdash2 gracefully..."
+      sdNotify "STOPPING=1"
       stopServer srv
+      exitSuccess

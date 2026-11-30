@@ -218,6 +218,8 @@ data SecurityConfig = SecurityConfig
   -- ^ Minimum shared secret length in octets enforced by @validateConfig@ for UDP/TCP peers (@0@ = warn only in audit; @16@ in strict profile).
   , secAllowedRealms :: ![Text]
   -- ^ Optional realm allowlist (exact domain like @\"example.com\"@ or suffix like @\".example.com\"@) enforced before routing/proxying; empty disables filtering.
+  , secShutdownDrainTimeoutMs :: !Int
+  -- ^ Graceful shutdown drain deadline in milliseconds waiting for in-flight requests to finish before forced teardown (@0@ = immediate stop; default @5000@).
   }
   deriving stock (Eq, Show, Generic)
 
@@ -244,6 +246,7 @@ defaultSecurityConfig =
     , secDisableUdp = False
     , secMinUdpSecretBytes = 0
     , secAllowedRealms = []
+    , secShutdownDrainTimeoutMs = 5000
     }
 
 -- | Opt-in strict @draft-ietf-radext-deprecating-radius@ hardening profile:
@@ -282,6 +285,7 @@ instance FromJSON SecurityConfig where
       <*> o .:? "disable_udp" .!= secDisableUdp baseCfg
       <*> o .:? "min_udp_secret_bytes" .!= secMinUdpSecretBytes baseCfg
       <*> o .:? "allowed_realms" .!= secAllowedRealms baseCfg
+      <*> o .:? "shutdown_drain_timeout_ms" .!= secShutdownDrainTimeoutMs baseCfg
 
 instance ToJSON SecurityConfig where
   toJSON sc =
@@ -305,6 +309,7 @@ instance ToJSON SecurityConfig where
       , "disable_udp" .= secDisableUdp sc
       , "min_udp_secret_bytes" .= secMinUdpSecretBytes sc
       , "allowed_realms" .= secAllowedRealms sc
+      , "shutdown_drain_timeout_ms" .= secShutdownDrainTimeoutMs sc
       ]
 
 -- | Configured RADIUS client (NAS) definition with IP/CIDR matcher and shared secret.

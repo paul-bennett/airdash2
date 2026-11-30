@@ -27,10 +27,12 @@ module Airdash.Transport.Stream
   , ConnRegistry
   , newConnRegistry
   , spawnTrackedConn
+  , waitAllTrackedConnsOrForce
   , closeAllTrackedConns
   , runStreamServerLoop
   , runStreamServerLoopWithTimeout
   , runStreamServerLoopWithTimeouts
+  , runStreamServerLoopWithDrain
 
     -- * Auto-Scaling Multiplexed Stream Client Pool
   , IdMask256 (..)
@@ -51,10 +53,10 @@ module Airdash.Transport.Stream
   ) where
 
 import Control.Concurrent (myThreadId)
-import Control.Concurrent.Async (Async, async, asyncWithUnmask, asyncThreadId, cancel, withAsync)
+import Control.Concurrent.Async (Async, async, asyncThreadId, asyncWithUnmask, cancel, race, withAsync)
 import Control.Concurrent.STM
 import Control.Exception (SomeException, bracket, catch, finally, mask, mask_, onException, try)
-import Control.Monad (unless)
+import Control.Monad (unless, when)
 import Data.Bits (clearBit, countTrailingZeros, setBit, shiftL, (.&.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -179,6 +181,8 @@ data StreamListenerLimits = StreamListenerLimits
   , sllTlsHandshakeTimeoutMs :: !Int
   , sllIpv6Only :: !(Maybe Bool)
   -- ^ Optional explicit @IPV6_V6ONLY@ socket option for @AF_INET6@ binds (@Nothing@ = OS default).
+  , sllShutdown :: !(Maybe (TVar Bool, TVar Bool))
+  -- ^ Optional @(drainingVar, forceCloseVar)@ pair coordinating graceful shutdown draining.
   , sllAllowPeer :: PeerAddr -> IO Bool
   , sllOnConnOpen :: IO ()
   , sllOnConnClose :: IO ()
@@ -195,6 +199,7 @@ defaultStreamListenerLimits =
     , sllWriteTimeoutMs = 10000
     , sllTlsHandshakeTimeoutMs = 10000
     , sllIpv6Only = Nothing
+    , sllShutdown = Nothing
     , sllAllowPeer = \_ -> pure True
     , sllOnConnOpen = pure ()
     , sllOnConnClose = pure ()
@@ -247,6 +252,15 @@ spawnTrackedConn reg sock action = mask_ $ do
       cancel a `catch` (\(_ :: SomeException) -> pure ())
     else pure ()
 
+-- | Block until either all tracked connections in 't:ConnRegistry' have exited
+-- gracefully or @forceCloseVar@ flips @True@.
+waitAllTrackedConnsOrForce :: ConnRegistry -> TVar Bool -> IO ()
+waitAllTrackedConnsOrForce reg forceCloseVar =
+  atomically $ do
+    forced <- readTVar forceCloseVar
+    active <- readTVar (crActive reg)
+    unless (forced || IntMap.null active) retry
+
 -- | Close all tracked peer sockets and cancel their handler asyncs during listener shutdown.
 closeAllTrackedConns :: ConnRegistry -> IO ()
 closeAllTrackedConns reg = do
@@ -278,27 +292,55 @@ runStreamServerLoopWithTimeout :: Int -> ByteStream -> (ByteString -> IO (Maybe 
 runStreamServerLoopWithTimeout readTimeoutMs = runStreamServerLoopWithTimeouts readTimeoutMs readTimeoutMs
 
 -- | Full-duplex server loop with explicit per-frame read and write timeouts (in ms; @0@ = disabled).
--- Bounds per-connection in-flight handlers (applying bounded TCP back-pressure above 256),
--- caps outbound queueing to 256 frames, disconnects Slowloris peers on read timeout,
--- disconnects stalled slow-reading peers on write timeout or queue saturation, and
--- tracks/cancels all in-flight per-packet handler asyncs on disconnect.
 runStreamServerLoopWithTimeouts :: Int -> Int -> ByteStream -> (ByteString -> IO (Maybe ByteString)) -> IO ()
-runStreamServerLoopWithTimeouts readTimeoutMs writeTimeoutMs stream handlePacket = do
+runStreamServerLoopWithTimeouts readTimeoutMs writeTimeoutMs =
+  runStreamServerLoopWithDrain readTimeoutMs writeTimeoutMs Nothing
+
+-- | Full-duplex server loop with explicit per-frame read/write timeouts and optional
+-- graceful shutdown coordination @(drainingVar, forceCloseVar)@.
+-- When @drainingVar@ becomes @True@, stops admitting new inbound frames, waits for
+-- already-running per-packet handlers to finish and flush their outbound responses
+-- (until drained or @forceCloseVar@ becomes @True@), and then closes the stream cleanly
+-- (sending bounded @TLS.bye@ on RadSec).
+runStreamServerLoopWithDrain ::
+  Int ->
+  Int ->
+  Maybe (TVar Bool, TVar Bool) ->
+  ByteStream ->
+  (ByteString -> IO (Maybe ByteString)) ->
+  IO ()
+runStreamServerLoopWithDrain readTimeoutMs writeTimeoutMs mShutdown stream handlePacket = do
   writeQ <- newTBQueueIO 256
   inFlightVar <- newTVarIO (0 :: Int)
   stalledVar <- newTVarIO False
+  writerIdleVar <- newTVarIO True
   nextHandlerId <- newTVarIO (0 :: Int)
   handlersVar <- newTVarIO (IntMap.empty :: IntMap (Async ()))
-  withAsync (writerLoop writeQ stalledVar) $ \writerAsync ->
-    readerLoop writeQ inFlightVar stalledVar nextHandlerId handlersVar `finally` do
-      atomically (writeTVar stalledVar True)
-      cancel writerAsync `catch` (\(_ :: SomeException) -> pure ())
-      bsClose stream `catch` (\(_ :: SomeException) -> pure ())
-      activeHandlers <- atomically $ do
-        m <- readTVar handlersVar
-        writeTVar handlersVar IntMap.empty
-        pure (IntMap.elems m)
-      mapM_ (\a -> cancel a `catch` (\(_ :: SomeException) -> pure ())) activeHandlers
+  withAsync (writerLoop writeQ stalledVar writerIdleVar) $ \writerAsync ->
+    ( do
+        readerLoop writeQ inFlightVar stalledVar nextHandlerId handlersVar
+        case mShutdown of
+          Nothing -> pure ()
+          Just (drainingVar, forceCloseVar) -> do
+            draining <- readTVarIO drainingVar
+            when draining $
+              atomically $ do
+                forced <- readTVar forceCloseVar
+                stalled <- readTVar stalledVar
+                inFl <- readTVar inFlightVar
+                qEmpty <- isEmptyTBQueue writeQ
+                wIdle <- readTVar writerIdleVar
+                unless (forced || stalled || (inFl == 0 && qEmpty && wIdle)) retry
+    )
+      `finally` do
+        atomically (writeTVar stalledVar True)
+        cancel writerAsync `catch` (\(_ :: SomeException) -> pure ())
+        bsClose stream `catch` (\(_ :: SomeException) -> pure ())
+        activeHandlers <- atomically $ do
+          m <- readTVar handlersVar
+          writeTVar handlersVar IntMap.empty
+          pure (IntMap.elems m)
+        mapM_ (\a -> cancel a `catch` (\(_ :: SomeException) -> pure ())) activeHandlers
   where
     writeOneFrame bytes =
       let act = sendFramedRadius stream bytes
@@ -308,24 +350,36 @@ runStreamServerLoopWithTimeouts readTimeoutMs writeTimeoutMs stream handlePacket
               mRes <- timeout (writeTimeoutMs * 1000) act
               pure (maybe (Left ("Stream frame write timeout" :: Text)) Right mRes)
 
-    writerLoop writeQ stalledVar = do
-      bytes <- atomically (readTBQueue writeQ)
+    writerLoop writeQ stalledVar writerIdleVar = do
+      bytes <- atomically $ do
+        b <- readTBQueue writeQ
+        writeTVar writerIdleVar False
+        pure b
       eWrite <- try @SomeException (writeOneFrame bytes)
+      atomically (writeTVar writerIdleVar True)
       case eWrite of
         Right (Right ()) -> do
           stalled <- readTVarIO stalledVar
-          if stalled then pure () else writerLoop writeQ stalledVar
+          if stalled then pure () else writerLoop writeQ stalledVar writerIdleVar
         _ -> do
           atomically (writeTVar stalledVar True)
           bsClose stream `catch` (\(_ :: SomeException) -> pure ())
 
     readOneFrame =
       let act = recvFramedRadius stream `catch` (\(ex :: SomeException) -> pure (Left (T.pack (show ex))))
-       in if readTimeoutMs <= 0
-            then act
-            else do
-              mRes <- timeout (readTimeoutMs * 1000) act
-              pure (maybe (Left "Stream frame read timeout") id mRes)
+          timed =
+            if readTimeoutMs <= 0
+              then act
+              else do
+                mRes <- timeout (readTimeoutMs * 1000) act
+                pure (maybe (Left "Stream frame read timeout") id mRes)
+       in case mShutdown of
+            Nothing -> timed
+            Just (drainingVar, _) -> do
+              r <- race (atomically (readTVar drainingVar >>= \d -> unless d retry)) timed
+              pure $ case r of
+                Left () -> Left "Listener draining"
+                Right res -> res
 
     waitForSlot inFlightVar stalledVar =
       let waitAct = atomically $ do
@@ -347,7 +401,8 @@ runStreamServerLoopWithTimeouts readTimeoutMs writeTimeoutMs stream handlePacket
 
     readerLoop writeQ inFlightVar stalledVar nextHandlerId handlersVar = do
       stalled <- readTVarIO stalledVar
-      if stalled
+      draining <- maybe (pure False) (\(dv, _) -> readTVarIO dv) mShutdown
+      if stalled || draining
         then pure ()
         else do
           ePkt <- readOneFrame

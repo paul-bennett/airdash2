@@ -18,6 +18,10 @@ module Airdash.Server
   , runServerWithPolicyExt
   , startServer
   , stopServer
+  , stopServerWithTimeout
+  , isServerDraining
+  , serverInFlightCount
+  , sdNotify
   , reloadServer
   , reloadServerFromFile
   , reloadTlsCertificates
@@ -38,10 +42,10 @@ module Airdash.Server
   ) where
 
 import Control.Concurrent (MVar, newMVar, threadDelay, withMVar)
-import Control.Concurrent.Async (Async, async, cancel)
-import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, writeTVar)
-import Control.Exception (IOException, SomeException, catch, finally, mask, onException, try)
-import Control.Monad (when)
+import Control.Concurrent.Async (Async, async, cancel, waitCatch)
+import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, retry, writeTVar)
+import Control.Exception (IOException, SomeException, bracket, catch, finally, mask, onException, try)
+import Control.Monad (unless, when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Char (isAscii, isAsciiLower, isAsciiUpper, isDigit)
@@ -54,6 +58,7 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
 import Data.Time (UTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import Data.Word (Word64)
@@ -67,7 +72,10 @@ import Network.Radius'.Types
 import Network.Radius'.Wire (decodePacket, encodePacketStrict)
 import Network.Socket (Socket)
 import Network.Socket qualified as Sock
+import Network.Socket.ByteString qualified as SB
 import Network.TLS qualified as TLS
+import System.Environment (lookupEnv)
+import System.Timeout (timeout)
 import Text.Printf (printf)
 import Airdash.Auth.Backend
 import Airdash.Config
@@ -83,7 +91,7 @@ import Airdash.Transport
 import Airdash.Transport.RadSec (buildServerTlsParams, startRadSecListenerDynamic)
 import Airdash.Transport.Stream (StreamListenerLimits (..))
 import Airdash.Transport.TCP (startTcpListenerWithLimits)
-import Airdash.Transport.UDP (startUdpListenerWithFilter)
+import Airdash.Transport.UDP (startUdpListenerWithCounter)
 import Airdash.Types
 
 data ClientTokenBucket = ClientTokenBucket
@@ -143,10 +151,17 @@ data AirdashServer = AirdashServer
   , srvMux :: !MuxRuntime
   , srvTelemetry :: !TelemetryHandle
   , srvTrafficControl :: !TrafficControl
+  , srvInFlight :: !(TVar Int)
+  , srvUdpInFlight :: !(TVar Int)
+  , srvDraining :: !(TVar Bool)
+  , srvForceClose :: !(TVar Bool)
   , srvRadSecTls :: !(Map Text (TVar TLS.ServerParams))
   , srvBoundPorts :: !(Map Text Int)
-  , srvSockets :: ![Socket]
-  , srvWorkers :: ![Async ()]
+  , srvUdpSockets :: ![Socket]
+  , srvStreamSockets :: ![Socket]
+  , srvUdpWorkers :: ![Async ()]
+  , srvStreamWorkers :: ![Async ()]
+  , srvSweeper :: !(Async ())
   , srvReloadLock :: !(MVar ())
   , srvHasUdpListeners :: !Bool
   }
@@ -261,11 +276,26 @@ startServerWithDict dict cfg mCustomPolicy runner = do
       setMuxSecurity muxRt (cfgSecurity cfg)
 
       inFlightVar <- newTVarIO (0 :: Int)
+      udpInFlightVar <- newTVarIO (0 :: Int)
+      drainingVar <- newTVarIO False
+      forceCloseVar <- newTVarIO False
       trafficCtl <- newTrafficControl
       startNs <- getMonotonicTimeNSec
       sweeper <- async (cacheSweeperLoop tel startNs dedup pinCache)
 
-      eListeners <- startAllListeners store dedup muxRt backendReg tel inFlightVar trafficCtl runner (cfgListeners cfg)
+      eListeners <-
+        startAllListeners
+          store
+          dedup
+          muxRt
+          backendReg
+          tel
+          inFlightVar
+          udpInFlightVar
+          (drainingVar, forceCloseVar)
+          trafficCtl
+          runner
+          (cfgListeners cfg)
       case eListeners of
         Left err -> do
           cancel sweeper
@@ -274,7 +304,7 @@ startServerWithDict dict cfg mCustomPolicy runner = do
           closeBackendRegistry backendReg
           shutdownTelemetry tel
           pure (Left err)
-        Right (portsMap, radSecTlsMap, socks, listenerAsyncs) -> do
+        Right (portsMap, radSecTlsMap, udpSocks, streamSocks, udpWorkers, streamWorkers) -> do
           reloadLock <- newMVar ()
           let hasUdp = any (\l -> lcTransport l == TransportUDP) (cfgListeners cfg)
           recordGauge tel "airdash.config.generation" 1.0 []
@@ -291,20 +321,100 @@ startServerWithDict dict cfg mCustomPolicy runner = do
                 , srvMux = muxRt
                 , srvTelemetry = tel
                 , srvTrafficControl = trafficCtl
+                , srvInFlight = inFlightVar
+                , srvUdpInFlight = udpInFlightVar
+                , srvDraining = drainingVar
+                , srvForceClose = forceCloseVar
                 , srvRadSecTls = radSecTlsMap
                 , srvBoundPorts = portsMap
-                , srvSockets = socks
-                , srvWorkers = sweeper : listenerAsyncs
+                , srvUdpSockets = udpSocks
+                , srvStreamSockets = streamSocks
+                , srvUdpWorkers = udpWorkers
+                , srvStreamWorkers = streamWorkers
+                , srvSweeper = sweeper
                 , srvReloadLock = reloadLock
                 , srvHasUdpListeners = hasUdp
                 }
 
--- | Gracefully shut down a running 't:AirdashServer', cancelling listener and
--- sweeper threads and closing sockets, upstream pools, backends, and telemetry.
+-- | Return @True@ once graceful shutdown draining has begun on this server.
+-- Suitable for readiness probes (e.g., @\/readyz@) to shed traffic during deploys.
+isServerDraining :: AirdashServer -> IO Bool
+isServerDraining srv = readTVarIO (srvDraining srv)
+
+-- | Return the current number of in-flight RADIUS requests being processed.
+serverInFlightCount :: AirdashServer -> IO Int
+serverInFlightCount srv = readTVarIO (srvInFlight srv)
+
+-- | Send a readiness, reload, or shutdown notification datagram to @systemd@
+-- over the Unix domain datagram socket named by the @NOTIFY_SOCKET@
+-- environment variable (supporting both filesystem paths and Linux abstract
+-- namespace sockets prefixed with @\'@\'@). No-op when @NOTIFY_SOCKET@ is
+-- unset or empty; socket errors are swallowed so notification failures never
+-- disrupt server startup or shutdown.
+sdNotify :: Text -> IO ()
+sdNotify msg = do
+  mPath <- lookupEnv "NOTIFY_SOCKET"
+  case mPath of
+    Nothing -> pure ()
+    Just "" -> pure ()
+    Just rawPath -> do
+      let addrPath =
+            case rawPath of
+              '@' : rest -> '\0' : rest
+              _ -> rawPath
+          closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
+      ( bracket
+          (Sock.socket Sock.AF_UNIX Sock.Datagram Sock.defaultProtocol)
+          closeQuietly
+          (\sock -> SB.sendAllTo sock (TE.encodeUtf8 msg) (Sock.SockAddrUnix addrPath))
+        )
+        `catch` (\(_ :: SomeException) -> pure ())
+
+-- | Gracefully shut down a running 't:AirdashServer' using the configured
+-- @security.shutdown_drain_timeout_ms@ deadline.
+--
+-- Stops admitting new connections and datagrams, waits up to the drain timeout
+-- for in-flight requests and outbound responses to flush cleanly (sending
+-- bounded @TLS.bye@ on RadSec streams), and then forcefully tears down any
+-- remaining workers, sockets, upstream pools, backends, and telemetry.
 stopServer :: AirdashServer -> IO ()
 stopServer srv = do
-  mapM_ cancel (srvWorkers srv)
-  mapM_ (\s -> Sock.close s `catch` (\(_ :: SomeException) -> pure ())) (srvSockets srv)
+  rcfg <- readConfigStore (srvConfigStore srv)
+  let drainMs = secShutdownDrainTimeoutMs (cfgSecurity (rcfgRaw rcfg))
+  stopServerWithTimeout drainMs srv
+
+-- | Like 'stopServer', overriding the graceful drain deadline in milliseconds
+-- (@0@ skips waiting and performs immediate teardown).
+stopServerWithTimeout :: Int -> AirdashServer -> IO ()
+stopServerWithTimeout drainMs srv = do
+  let closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
+  -- Phase 1: Mark server draining and stop admitting new work.
+  -- Close stream listening sockets so no new TCP/RadSec connections are accepted
+  -- (active client sockets stay open to drain), and cancel UDP recv loops while
+  -- keeping UDP sockets open so in-flight datagram handlers can send replies.
+  atomically (writeTVar (srvDraining srv) True)
+  mapM_ closeQuietly (srvStreamSockets srv)
+  mapM_ (\w -> cancel w `catch` (\(_ :: SomeException) -> pure ())) (srvUdpWorkers srv)
+
+  -- Phase 2: Drain in-flight requests, pending mux drainers, delayed rejects,
+  -- and active stream connections (flushing replies and sending bounded TLS.bye).
+  when (drainMs > 0) $ do
+    _ <- timeout (drainMs * 1000) $ do
+      atomically $ do
+        inFl <- readTVar (srvInFlight srv)
+        udpFl <- readTVar (srvUdpInFlight srv)
+        delRej <- readTVar (tcDelayedRejects (srvTrafficControl srv))
+        drainers <- readTVar (mrActiveDrainers (srvMux srv))
+        unless (inFl == 0 && udpFl == 0 && delRej == 0 && drainers == 0) retry
+      mapM_ waitCatch (srvStreamWorkers srv)
+    pure ()
+
+  -- Phase 3: Force teardown of any remaining connections, sockets, and pools.
+  atomically (writeTVar (srvForceClose srv) True)
+  cancel (srvSweeper srv) `catch` (\(_ :: SomeException) -> pure ())
+  mapM_ (\w -> cancel w `catch` (\(_ :: SomeException) -> pure ())) (srvStreamWorkers srv)
+  mapM_ closeQuietly (srvUdpSockets srv)
+  mapM_ closeQuietly (srvStreamSockets srv)
   stopHealthTracker (srvHealth srv)
   closeUpstreamPoolManager (srvPoolMgr srv)
   closeBackendRegistry (srvBackends srv)
@@ -451,23 +561,32 @@ startAllListeners ::
   BackendRegistry ->
   TelemetryHandle ->
   TVar Int ->
+  TVar Int ->
+  (TVar Bool, TVar Bool) ->
   TrafficControl ->
   PolicyRunner ->
   [ListenerConfig] ->
-  IO (Either Text (Map Text Int, Map Text (TVar TLS.ServerParams), [Socket], [Async ()]))
-startAllListeners store dedup muxRt reg tel inFlightVar trafficCtl runner = go Map.empty Map.empty [] []
+  IO (Either Text (Map Text Int, Map Text (TVar TLS.ServerParams), [Socket], [Socket], [Async ()], [Async ()]))
+startAllListeners store dedup muxRt reg tel inFlightVar udpInFlightVar shutdownVars trafficCtl runner =
+  go Map.empty Map.empty [] [] [] []
   where
-    go ports tlsVars socks workers [] = pure (Right (ports, tlsVars, socks, workers))
-    go ports tlsVars socks workers (lc : rest) = do
-      eOne <- startOneListener store dedup muxRt reg tel inFlightVar trafficCtl runner lc
+    go ports tlsVars udpSocks streamSocks udpWorkers streamWorkers [] =
+      pure (Right (ports, tlsVars, udpSocks, streamSocks, udpWorkers, streamWorkers))
+    go ports tlsVars udpSocks streamSocks udpWorkers streamWorkers (lc : rest) = do
+      eOne <- startOneListener store dedup muxRt reg tel inFlightVar udpInFlightVar shutdownVars trafficCtl runner lc
       case eOne of
         Left err -> do
-          mapM_ cancel workers
-          mapM_ (\s -> Sock.close s `catch` (\(_ :: SomeException) -> pure ())) socks
+          mapM_ cancel (udpWorkers <> streamWorkers)
+          mapM_ (\s -> Sock.close s `catch` (\(_ :: SomeException) -> pure ())) (udpSocks <> streamSocks)
           pure (Left err)
         Right (boundPort, sock, worker, mTlsVar) ->
           let tlsVars' = maybe tlsVars (\v -> Map.insert (lcName lc) v tlsVars) mTlsVar
-           in go (Map.insert (lcName lc) boundPort ports) tlsVars' (sock : socks) (worker : workers) rest
+              ports' = Map.insert (lcName lc) boundPort ports
+           in case lcTransport lc of
+                TransportUDP ->
+                  go ports' tlsVars' (sock : udpSocks) streamSocks (worker : udpWorkers) streamWorkers rest
+                _ ->
+                  go ports' tlsVars' udpSocks (sock : streamSocks) udpWorkers (worker : streamWorkers) rest
 
 startOneListener ::
   ConfigStore ->
@@ -476,11 +595,13 @@ startOneListener ::
   BackendRegistry ->
   TelemetryHandle ->
   TVar Int ->
+  TVar Int ->
+  (TVar Bool, TVar Bool) ->
   TrafficControl ->
   PolicyRunner ->
   ListenerConfig ->
   IO (Either Text (Int, Socket, Async (), Maybe (TVar TLS.ServerParams)))
-startOneListener store dedup muxRt reg tel inFlightVar trafficCtl runner lc =
+startOneListener store dedup muxRt reg tel inFlightVar udpInFlightVar shutdownVars@(drainingVar, _) trafficCtl runner lc =
   let handler peer raw = handleRawPacket store dedup muxRt reg tel inFlightVar trafficCtl runner (lcTransport lc) (lcRole lc) peer raw
       transportLabel :: Text
       transportLabel =
@@ -488,12 +609,16 @@ startOneListener store dedup muxRt reg tel inFlightVar trafficCtl runner lc =
           TransportRadSec -> "radsec"
           _ -> "tcp"
       allowUdpPeer peer = do
-        rcfg <- readConfigStore store
-        let ok = isJust (matchClient (cfgClients (rcfgRaw rcfg)) peer TransportUDP (lcRole lc))
-        when (not ok) $ do
-          recordCounter tel "airdash.packets.unknown_client" 1 [("transport", "TransportUDP"), ("role", T.pack (show (lcRole lc)))]
-          recordCounter tel "airdash.packets.dropped" 1 [("client", "unknown"), ("code", "unknown"), ("reason", "unknown_client")]
-        pure ok
+        draining <- readTVarIO drainingVar
+        if draining
+          then pure False
+          else do
+            rcfg <- readConfigStore store
+            let ok = isJust (matchClient (cfgClients (rcfgRaw rcfg)) peer TransportUDP (lcRole lc))
+            when (not ok) $ do
+              recordCounter tel "airdash.packets.unknown_client" 1 [("transport", "TransportUDP"), ("role", T.pack (show (lcRole lc)))]
+              recordCounter tel "airdash.packets.dropped" 1 [("client", "unknown"), ("code", "unknown"), ("reason", "unknown_client")]
+            pure ok
       getLimits = do
         rcfg <- readConfigStore store
         let sec = cfgSecurity (rcfgRaw rcfg)
@@ -506,6 +631,7 @@ startOneListener store dedup muxRt reg tel inFlightVar trafficCtl runner lc =
             , sllWriteTimeoutMs = secStreamWriteTimeoutMs sec
             , sllTlsHandshakeTimeoutMs = secTlsHandshakeTimeoutMs sec
             , sllIpv6Only = lcIpv6Only lc
+            , sllShutdown = Just shutdownVars
             , sllAllowPeer = \peer -> do
                 let ok = isJust (matchClient clients peer (lcTransport lc) (lcRole lc))
                 when (not ok) $ recordCounter tel "airdash.connections.unauthorized" 1 []
@@ -519,7 +645,7 @@ startOneListener store dedup muxRt reg tel inFlightVar trafficCtl runner lc =
             }
    in case lcTransport lc of
         TransportUDP -> do
-          eRes <- try @IOException (startUdpListenerWithFilter (lcIpv6Only lc) allowUdpPeer (lcHost lc) (lcPort lc) handler)
+          eRes <- try @IOException (startUdpListenerWithCounter (lcIpv6Only lc) allowUdpPeer udpInFlightVar (lcHost lc) (lcPort lc) handler)
           pure $ case eRes of
             Left ex -> Left ("UDP listener " <> lcName lc <> " failed to start: " <> T.pack (show ex))
             Right (p, s, w) -> Right (p, s, w, Nothing)

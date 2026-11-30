@@ -712,6 +712,7 @@ validateConfig cfg = do
       | secClientBurst sc < 0 = Left "security.client_burst must be >= 0"
       | secAuthFailMaxPerMin sc < 0 = Left "security.auth_fail_max_per_min must be >= 0"
       | secMinUdpSecretBytes sc < 0 = Left "security.min_udp_secret_bytes must be >= 0"
+      | secShutdownDrainTimeoutMs sc < 0 = Left "security.shutdown_drain_timeout_ms must be >= 0"
       | otherwise = Right ()
 
     whenRadSecMissingCa =

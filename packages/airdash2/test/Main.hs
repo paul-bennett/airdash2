@@ -5435,6 +5435,236 @@ liveIntegrationTests dict =
           threadDelay 50_000
           hits <- readIORef policyHits
           assertEqual "Pre-filtered UDP datagram must never invoke onDatagram handler" 0 hits
+    , testCase "Issue #142: graceful shutdown draining across UDP/TCP/RadSec, bounded forced timeout, and sd_notify" $ do
+        -- 1. Config default, YAML parsing, and negative-value rejection for shutdown_drain_timeout_ms
+        secShutdownDrainTimeoutMs defaultSecurityConfig @?= 5000
+        let mkDrainYaml drainVal =
+              BS8.unlines
+                [ "listeners:"
+                , "  - name: udp-142"
+                , "    host: 127.0.0.1"
+                , "    port: 1812"
+                , "    transport: udp"
+                , "    role: auth"
+                , "clients:"
+                , "  - id: c142"
+                , "    address: 127.0.0.1/32"
+                , "    secret: testing1234567890"
+                , "security:"
+                , "  shutdown_drain_timeout_ms: " <> drainVal
+                , "routes:"
+                , "  - name: accept-all"
+                , "    action: { type: accept }"
+                ]
+        cfgDrainOk <- either (assertFailure . T.unpack) pure (parseConfigYaml (mkDrainYaml "2500"))
+        validateConfig cfgDrainOk @?= Right ()
+        secShutdownDrainTimeoutMs (cfgSecurity cfgDrainOk) @?= 2500
+        assertBool
+          "Negative shutdown_drain_timeout_ms must fail validation"
+          (either (const True) (const False) (parseConfigYaml (mkDrainYaml "-1") >>= validateConfig))
+
+        -- 2. Live UDP + TCP + RadSec in-flight request draining + idle RadSec clean EOF during stopServer
+        withSystemTempDirectory "airdash-142-drain" $ \tmpDir -> do
+          let srvCert = tmpDir </> "srv.crt"
+              srvKey = tmpDir </> "srv.key"
+          callProcess
+            "openssl"
+            [ "req"
+            , "-x509"
+            , "-newkey"
+            , "rsa:2048"
+            , "-nodes"
+            , "-keyout"
+            , srvKey
+            , "-out"
+            , srvCert
+            , "-days"
+            , "1"
+            , "-subj"
+            , "/CN=127.0.0.1"
+            ]
+          let upSec = SharedSecret "upstream-142-secret"
+              cliSec = SharedSecret "client-142-secret"
+          upHits <- newTVarIO (0 :: Int)
+          bracket (startMockUdpUpstream dict upSec upHits False 250_000 "drained-ok") (\(_, s, w) -> cancel w >> Sock.close s) $ \(upPort, _, _) -> do
+            let srvTls = TlsConfig (Just srvCert) (Just srvKey) Nothing False False Nothing
+                cliTls = TlsConfig Nothing Nothing Nothing False True (Just "127.0.0.1")
+                cfg =
+                  AirdashConfig
+                    { cfgDictionaries = []
+                    , cfgListeners =
+                        [ ListenerConfig "udp-drain" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing
+                        , ListenerConfig "tcp-drain" "127.0.0.1" 0 TransportTCP RoleAuth Nothing Nothing
+                        , ListenerConfig "radsec-drain" "127.0.0.1" 0 TransportRadSec RoleAuth (Just srvTls) Nothing
+                        ]
+                    , cfgClients =
+                        [ ClientDef (ClientId "c-142") "Test NAS" "127.0.0.1/32" cliSec
+                        ]
+                    , cfgUpstreams =
+                        [ UpstreamDef
+                            { udId = TargetId "slow-up"
+                            , udHost = "127.0.0.1"
+                            , udPort = upPort
+                            , udTransport = TransportUDP
+                            , udSecret = Just upSec
+                            , udTimeoutMs = 3000
+                            , udRetries = 0
+                            , udRetransmit = Nothing
+                            , udMinPoolSize = 1
+                            , udMaxPoolSize = 4
+                            , udTls = Nothing
+                            , udStatusServerProbe = defaultHealthCheckConfig
+                            }
+                        ]
+                    , cfgBackends = []
+                    , cfgRoutes =
+                        [ RouteConfig
+                            "forward-all"
+                            (RouteMatchConfig Nothing Nothing Nothing Nothing [] Map.empty)
+                            []
+                            (ActionForward (ForwardActionConfig [TargetId "slow-up"] (RpcPrimaryOnly Nothing) AmcFromPrimary PdcCancelRemaining False False False))
+                        ]
+                    , cfgDedup = DedupConfig 4 5 64
+                    , cfgStatePin = StatePinConfig 4 60 64
+                    , cfgSecurity =
+                        defaultSecurityConfig
+                          { secShutdownDrainTimeoutMs = 5000
+                          , secRequireMessageAuthenticator = False
+                          }
+                    , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = False}
+                    }
+            eSrv <- runServerFromConfig cfg
+            srv <- either (assertFailure . T.unpack) pure eSrv
+            let udpPort = Map.findWithDefault 0 "udp-drain" (serverBoundPorts srv)
+                tcpPort = Map.findWithDefault 0 "tcp-drain" (serverBoundPorts srv)
+                radPort = Map.findWithDefault 0 "radsec-drain" (serverBoundPorts srv)
+
+            -- Open an idle RadSec connection so we can confirm clean EOF/TLS.bye on drain
+            Right idleTlsParams <- buildClientTlsParams "127.0.0.1" radPort (Just cliTls)
+            aiIdle <- resolveAddrOne (Sock.defaultHints {addrSocketType = Stream}) "127.0.0.1" (show radPort)
+            idleSock <- Sock.openSocket aiIdle
+            Sock.connect idleSock (addrAddress aiIdle)
+            idleBs <- connectRadSec idleTlsParams idleSock "idle-radsec-142"
+
+            ( do
+                isServerDraining srv >>= assertEqual "Not draining initially" False
+                aUdp <- async $ sendClientRequest dict (ClientTarget "127.0.0.1" udpPort cliSec TransportUDP Nothing) (singleShotPolicy 4000) (Just 11) True AccessRequest [("User-Name", "udp-drain-user")] (\_ _ -> pure ())
+                aTcp <- async $ sendClientRequest dict (ClientTarget "127.0.0.1" tcpPort cliSec TransportTCP Nothing) (singleShotPolicy 4000) (Just 12) True AccessRequest [("User-Name", "tcp-drain-user")] (\_ _ -> pure ())
+                aRad <- async $ sendClientRequest dict (ClientTarget "127.0.0.1" radPort cliSec TransportRadSec (Just cliTls)) (singleShotPolicy 4000) (Just 13) True AccessRequest [("User-Name", "radsec-drain-user")] (\_ _ -> pure ())
+
+                waitUntil 2000 ((>= 3) <$> serverInFlightCount srv)
+                inFlBefore <- serverInFlightCount srv
+                assertBool ("Expected 3 in-flight requests before stopServer, got " <> show inFlBefore) (inFlBefore >= 3)
+
+                -- Begin graceful shutdown while all 3 requests are in-flight
+                stopAsync <- async (stopServer srv)
+                waitUntil 1000 (isServerDraining srv)
+                isServerDraining srv >>= assertEqual "Server must report draining" True
+
+                -- New TCP connections must be refused once shutdown begins
+                eNewTcp <- try @SomeException $ do
+                  aiT <- resolveAddrOne (Sock.defaultHints {addrSocketType = Stream}) "127.0.0.1" (show tcpPort)
+                  bracket (Sock.openSocket aiT) Sock.close $ \s -> Sock.connect s (addrAddress aiT)
+                assertBool "New TCP connection during drain must be refused" (either (const True) (const False) eNewTcp)
+
+                -- All 3 in-flight requests must complete cleanly with Access-Accept + Reply-Message
+                rUdp <- wait aUdp >>= either (assertFailure . ("UDP drain failed: " <>) . T.unpack) pure
+                rTcp <- wait aTcp >>= either (assertFailure . ("TCP drain failed: " <>) . T.unpack) pure
+                rRad <- wait aRad >>= either (assertFailure . ("RadSec drain failed: " <>) . T.unpack) pure
+                pktCode (cerResponse rUdp) @?= AccessAccept
+                pktCode (cerResponse rTcp) @?= AccessAccept
+                pktCode (cerResponse rRad) @?= AccessAccept
+                getAttrByName dict "Reply-Message" (cerResponse rUdp) @?= Right (Just (ValText "drained-ok"))
+                getAttrByName dict "Reply-Message" (cerResponse rTcp) @?= Right (Just (ValText "drained-ok"))
+                getAttrByName dict "Reply-Message" (cerResponse rRad) @?= Right (Just (ValText "drained-ok"))
+
+                -- Idle RadSec client should receive clean EOF/TLS.bye promptly
+                mIdleEof <- timeout 2_000_000 (recvFramedRadius idleBs)
+                case mIdleEof of
+                  Just (Left _) -> pure ()
+                  other -> assertFailure ("Expected clean EOF on idle RadSec connection during drain, got: " <> show other)
+
+                wait stopAsync
+                serverInFlightCount srv >>= assertEqual "In-flight count must be 0 after drain" 0
+              )
+              `finally` (bsClose idleBs `catch` (\(_ :: SomeException) -> pure ()))
+
+        -- 3. Stuck in-flight request exceeding shutdown_drain_timeout_ms is forcefully torn down promptly
+        stuckHits <- newTVarIO (0 :: Int)
+        let stuckUpSec = SharedSecret "stuck-up-142"
+            stuckCliSec = SharedSecret "stuck-cli-142"
+        bracket (startMockUdpUpstream dict stuckUpSec stuckHits False 2_000_000 "too-late") (\(_, s, w) -> cancel w >> Sock.close s) $ \(stuckUpPort, _, _) -> do
+          let stuckCfg =
+                AirdashConfig
+                  { cfgDictionaries = []
+                  , cfgListeners = [ListenerConfig "tcp-stuck" "127.0.0.1" 0 TransportTCP RoleAuth Nothing Nothing]
+                  , cfgClients = [ClientDef (ClientId "c-stuck") "Stuck NAS" "127.0.0.1/32" stuckCliSec]
+                  , cfgUpstreams =
+                      [ UpstreamDef
+                          { udId = TargetId "stuck-up"
+                          , udHost = "127.0.0.1"
+                          , udPort = stuckUpPort
+                          , udTransport = TransportUDP
+                          , udSecret = Just stuckUpSec
+                          , udTimeoutMs = 5000
+                          , udRetries = 0
+                          , udRetransmit = Nothing
+                          , udMinPoolSize = 1
+                          , udMaxPoolSize = 2
+                          , udTls = Nothing
+                          , udStatusServerProbe = defaultHealthCheckConfig
+                          }
+                      ]
+                  , cfgBackends = []
+                  , cfgRoutes =
+                      [ RouteConfig
+                          "fwd-stuck"
+                          (RouteMatchConfig Nothing Nothing Nothing Nothing [] Map.empty)
+                          []
+                          (ActionForward (ForwardActionConfig [TargetId "stuck-up"] (RpcPrimaryOnly Nothing) AmcFromPrimary PdcCancelRemaining False False False))
+                      ]
+                  , cfgDedup = DedupConfig 4 5 64
+                  , cfgStatePin = StatePinConfig 4 60 64
+                  , cfgSecurity =
+                      defaultSecurityConfig
+                        { secShutdownDrainTimeoutMs = 150
+                        , secRequireMessageAuthenticator = False
+                        }
+                  , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = False}
+                  }
+          eStuckSrv <- runServerFromConfig stuckCfg
+          stuckSrv <- either (assertFailure . T.unpack) pure eStuckSrv
+          let stuckTcpPort = Map.findWithDefault 0 "tcp-stuck" (serverBoundPorts stuckSrv)
+          aStuck <- async $ sendClientRequest dict (ClientTarget "127.0.0.1" stuckTcpPort stuckCliSec TransportTCP Nothing) (singleShotPolicy 3000) (Just 21) True AccessRequest [("User-Name", "stuck-user")] (\_ _ -> pure ())
+          waitUntil 1000 ((>= 1) <$> serverInFlightCount stuckSrv)
+          t0 <- getMonotonicTimeNSec
+          stopServer stuckSrv
+          t1 <- getMonotonicTimeNSec
+          let elapsedMs = fromIntegral (t1 - t0) / (1_000_000 :: Double)
+          assertBool ("Forced teardown should finish promptly near 150ms, took " <> show elapsedMs <> "ms") (elapsedMs < 1000)
+          cancel aStuck
+
+        -- 4. sdNotify sends readiness/reload/stopping datagrams over AF_UNIX NOTIFY_SOCKET
+        withSystemTempDirectory "airdash-142-sdnotify" $ \tmpDir -> do
+          let sockPath = tmpDir </> "notify.sock"
+          bracket
+            (Sock.socket Sock.AF_UNIX Sock.Datagram Sock.defaultProtocol)
+            Sock.close
+            $ \notifySock -> do
+              Sock.bind notifySock (Sock.SockAddrUnix sockPath)
+              setEnv "NOTIFY_SOCKET" sockPath
+              ( do
+                  sdNotify "READY=1"
+                  sdNotify "RELOADING=1"
+                  sdNotify "STOPPING=1"
+                  m1 <- timeout 1_000_000 (SB.recv notifySock 256)
+                  m2 <- timeout 1_000_000 (SB.recv notifySock 256)
+                  m3 <- timeout 1_000_000 (SB.recv notifySock 256)
+                  m1 @?= Just "READY=1"
+                  m2 @?= Just "RELOADING=1"
+                  m3 @?= Just "STOPPING=1"
+                )
+                `finally` unsetEnv "NOTIFY_SOCKET"
     ]
   where
     sendUdpOnceMaybe _ port wire =

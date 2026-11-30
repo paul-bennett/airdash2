@@ -15,6 +15,7 @@ module Airdash.Transport.UDP
     startUdpListener
   , startUdpListenerWithOptions
   , startUdpListenerWithFilter
+  , startUdpListenerWithCounter
   , sockAddrToPeer
 
     -- * Auto-Scaling Multi-Socket UDP Upstream Pool (>256 concurrent IDs)
@@ -102,6 +103,21 @@ startUdpListenerWithFilter ::
   (PeerAddr -> ByteString -> IO (Maybe ByteString)) ->
   IO (Int, Socket, Async ())
 startUdpListenerWithFilter mIpv6Only allowPeer host port onDatagram = do
+  inFlightVar <- newTVarIO (0 :: Int)
+  startUdpListenerWithCounter mIpv6Only allowPeer inFlightVar host port onDatagram
+
+-- | Like 'startUdpListenerWithFilter', using a caller-supplied 'TVar' @Int@
+-- to track admitted UDP datagrams synchronously from receipt through reply
+-- transmission for race-free graceful shutdown draining.
+startUdpListenerWithCounter ::
+  Maybe Bool ->
+  (PeerAddr -> IO Bool) ->
+  TVar Int ->
+  String ->
+  Int ->
+  (PeerAddr -> ByteString -> IO (Maybe ByteString)) ->
+  IO (Int, Socket, Async ())
+startUdpListenerWithCounter mIpv6Only allowPeer inFlightVar host port onDatagram = do
   let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Datagram}
   addrs <- Sock.getAddrInfo (Just hints) (Just host) (Just (show port))
   case addrs of
@@ -113,19 +129,18 @@ startUdpListenerWithFilter mIpv6Only allowPeer host port onDatagram = do
         tuneUdpSocket sock
         Sock.bind sock (addrAddress ai)
         boundPort <- fromIntegral <$> Sock.socketPort sock
-        inFlightVar <- newTVarIO (0 :: Int)
-        worker <- async (loop sock inFlightVar)
+        worker <- async (loop sock)
         pure (boundPort, sock, worker)
   where
     maxUdpInFlight :: Int
     maxUdpInFlight = 4096
 
-    loop sock inFlightVar = do
+    loop sock = do
       (raw, peerSa) <- SB.recvFrom sock 4096
       let peer = sockAddrToPeer peerSa
       peerOk <- allowPeer peer `catch` (\(_ :: SomeException) -> pure False)
       if not peerOk
-        then loop sock inFlightVar
+        then loop sock
         else do
           mask_ $ do
             admitted <- atomically $ do
@@ -151,7 +166,7 @@ startUdpListenerWithFilter mIpv6Only allowPeer host port onDatagram = do
                     pure ()
                 )
                   `onException` atomically (modifyTVar' inFlightVar (\c -> max 0 (c - 1)))
-          loop sock inFlightVar
+          loop sock
 
 -- | Convert a 'SockAddr' (IPv4, IPv6, or IPv4-mapped IPv6) into a 't:PeerAddr'.
 sockAddrToPeer :: SockAddr -> PeerAddr
