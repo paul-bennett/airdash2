@@ -23,6 +23,8 @@ import Control.Concurrent.Async (Async, async)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, writeTVar)
 import Control.Exception (IOException, SomeException, bracketOnError, catch, finally, mask_, onException, try)
 import Data.ByteString (ByteString)
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
 import Network.Socket (AddrInfo (..), Socket, SocketType (..))
@@ -46,8 +48,8 @@ startTcpListener host port =
   startTcpListenerWithLimits host port (pure defaultStreamListenerLimits)
 
 -- | Start an RFC 6613 RADIUS-over-TCP listener enforcing dynamic 't:StreamListenerLimits'
--- (pre-read peer allowlist, max concurrent connections, per-frame Slowloris timeout,
--- and resilient accept error recovery).
+-- (pre-read peer allowlist, max total & per-IP concurrent connections, per-frame
+-- Slowloris timeout, and resilient accept error recovery).
 startTcpListenerWithLimits ::
   String ->
   Int ->
@@ -68,22 +70,32 @@ startTcpListenerWithLimits host port getLimits onPacket = do
         Sock.listen sock 128
         boundPort <- fromIntegral <$> Sock.socketPort sock
         activeConns <- newTVarIO (0 :: Int)
+        activePerIp <- newTVarIO (Map.empty :: Map Text Int)
         connReg <- newConnRegistry
-        worker <- async (acceptLoop sock activeConns connReg `finally` closeAllTrackedConns connReg)
+        worker <- async (acceptLoop sock activeConns activePerIp connReg `finally` closeAllTrackedConns connReg)
         pure (boundPort, sock, worker)
   where
     closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
 
-    acceptLoop :: Socket -> TVar Int -> ConnRegistry -> IO ()
-    acceptLoop sock activeConns connReg = do
+    decPeerIp activePerIp peerIp =
+      modifyTVar' activePerIp $ \m ->
+        case Map.lookup peerIp m of
+          Nothing -> m
+          Just n
+            | n <= 1 -> Map.delete peerIp m
+            | otherwise -> Map.insert peerIp (n - 1) m
+
+    acceptLoop :: Socket -> TVar Int -> TVar (Map Text Int) -> ConnRegistry -> IO ()
+    acceptLoop sock activeConns activePerIp connReg = do
       eConn <- try (Sock.accept sock)
       case eConn of
         Left (_ :: IOException) -> do
           threadDelay 50_000
-          acceptLoop sock activeConns connReg
+          acceptLoop sock activeConns activePerIp connReg
         Right (connSock, peerSa) -> do
           limits <- getLimits
           let peer = sockAddrToPeer peerSa
+              peerIp = paHost peer
           allowed <- sllAllowPeer limits peer `catch` (\(_ :: SomeException) -> pure False)
           if not allowed
             then do
@@ -91,18 +103,25 @@ startTcpListenerWithLimits host port getLimits onPacket = do
               closeQuietly connSock
             else mask_ $ do
               let maxConns = sllMaxConnections limits
-              admitted <- atomically $ do
+                  maxPerIp = sllMaxConnectionsPerIp limits
+              admitRes <- atomically $ do
                 cur <- readTVar activeConns
+                ipMap <- readTVar activePerIp
+                let curIp = Map.findWithDefault 0 peerIp ipMap
                 if maxConns > 0 && cur >= maxConns
-                  then pure False
-                  else do
-                    writeTVar activeConns (cur + 1)
-                    pure True
-              if not admitted
-                then do
-                  sllOnConnRejected limits "max_connections" `catch` (\(_ :: SomeException) -> pure ())
+                  then pure (Left "max_connections")
+                  else
+                    if maxPerIp > 0 && curIp >= maxPerIp
+                      then pure (Left "max_connections_per_ip")
+                      else do
+                        writeTVar activeConns (cur + 1)
+                        writeTVar activePerIp (Map.insert peerIp (curIp + 1) ipMap)
+                        pure (Right ())
+              case admitRes of
+                Left reason -> do
+                  sllOnConnRejected limits reason `catch` (\(_ :: SomeException) -> pure ())
                   closeQuietly connSock
-                else
+                Right () ->
                   ( do
                       sllOnConnOpen limits `catch` (\(_ :: SomeException) -> pure ())
                       spawnTrackedConn connReg connSock $
@@ -114,12 +133,16 @@ startTcpListenerWithLimits host port getLimits onPacket = do
                           `catch` (\(_ :: SomeException) -> closeQuietly connSock)
                           `finally` do
                             sllOnConnClose limits `catch` (\(_ :: SomeException) -> pure ())
-                            atomically (modifyTVar' activeConns (\c -> max 0 (c - 1)))
+                            atomically $ do
+                              modifyTVar' activeConns (\c -> max 0 (c - 1))
+                              decPeerIp activePerIp peerIp
                   )
                     `onException` do
-                      atomically (modifyTVar' activeConns (\c -> max 0 (c - 1)))
+                      atomically $ do
+                        modifyTVar' activeConns (\c -> max 0 (c - 1))
+                        decPeerIp activePerIp peerIp
                       closeQuietly connSock
-          acceptLoop sock activeConns connReg
+          acceptLoop sock activeConns activePerIp connReg
 
 -- | Open a connected TCP 't:ByteStream' with @TCP_NODELAY@ and a 10-second connect timeout for RFC 6613 upstreams.
 openTcpByteStream :: String -> Int -> IO (Either Text ByteStream)

@@ -172,6 +172,8 @@ applyIpv6OnlyOption sock ai mIpv6Only =
 -- | Resource & DoS limits for TCP (RFC 6613) and RadSec (RFC 6614) listeners.
 data StreamListenerLimits = StreamListenerLimits
   { sllMaxConnections :: !Int
+  , sllMaxConnectionsPerIp :: !Int
+  -- ^ Maximum concurrent TCP / RadSec connections per peer IP address (@0@ = unlimited).
   , sllReadTimeoutMs :: !Int
   , sllWriteTimeoutMs :: !Int
   , sllTlsHandshakeTimeoutMs :: !Int
@@ -183,11 +185,12 @@ data StreamListenerLimits = StreamListenerLimits
   , sllOnConnRejected :: Text -> IO ()
   }
 
--- | Default 't:StreamListenerLimits' (512 connections, 30 s read timeout, 10 s write timeout, 10 s TLS handshake timeout, OS-default @IPV6_V6ONLY@, allow all peers).
+-- | Default 't:StreamListenerLimits' (512 connections, unlimited per-IP, 30 s read timeout, 10 s write timeout, 10 s TLS handshake timeout, OS-default @IPV6_V6ONLY@, allow all peers).
 defaultStreamListenerLimits :: StreamListenerLimits
 defaultStreamListenerLimits =
   StreamListenerLimits
     { sllMaxConnections = 512
+    , sllMaxConnectionsPerIp = 0
     , sllReadTimeoutMs = 30000
     , sllWriteTimeoutMs = 10000
     , sllTlsHandshakeTimeoutMs = 10000

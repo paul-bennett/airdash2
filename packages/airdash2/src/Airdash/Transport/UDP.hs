@@ -14,6 +14,7 @@ module Airdash.Transport.UDP
   ( -- * UDP Listener (with SO_REUSEADDR & tuned SO_RCVBUF/SO_SNDBUF)
     startUdpListener
   , startUdpListenerWithOptions
+  , startUdpListenerWithFilter
   , sockAddrToPeer
 
     -- * Auto-Scaling Multi-Socket UDP Upstream Pool (>256 concurrent IDs)
@@ -86,7 +87,21 @@ startUdpListenerWithOptions ::
   Int ->
   (PeerAddr -> ByteString -> IO (Maybe ByteString)) ->
   IO (Int, Socket, Async ())
-startUdpListenerWithOptions mIpv6Only host port onDatagram = do
+startUdpListenerWithOptions mIpv6Only =
+  startUdpListenerWithFilter mIpv6Only (\_ -> pure True)
+
+-- | Like 'startUdpListenerWithOptions', additionally invoking a synchronous
+-- peer allowlist predicate @allowPeer peer@ before spawning a per-datagram
+-- worker thread so spoofed datagrams from unknown IPs cannot consume thread
+-- or in-flight slots.
+startUdpListenerWithFilter ::
+  Maybe Bool ->
+  (PeerAddr -> IO Bool) ->
+  String ->
+  Int ->
+  (PeerAddr -> ByteString -> IO (Maybe ByteString)) ->
+  IO (Int, Socket, Async ())
+startUdpListenerWithFilter mIpv6Only allowPeer host port onDatagram = do
   let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Datagram}
   addrs <- Sock.getAddrInfo (Just hints) (Just host) (Just (show port))
   case addrs of
@@ -107,32 +122,36 @@ startUdpListenerWithOptions mIpv6Only host port onDatagram = do
 
     loop sock inFlightVar = do
       (raw, peerSa) <- SB.recvFrom sock 4096
-      mask_ $ do
-        admitted <- atomically $ do
-          cur <- readTVar inFlightVar
-          if cur >= maxUdpInFlight
-            then pure False
-            else do
-              writeTVar inFlightVar (cur + 1)
-              pure True
-        if not admitted
-          then pure ()
-          else
-            ( do
-                _ <- asyncWithUnmask $ \restore ->
-                  ( restore $ do
-                      let peer = sockAddrToPeer peerSa
-                      mReply <- onDatagram peer raw `catch` (\(_ :: SomeException) -> pure Nothing)
-                      case mReply of
-                        Nothing -> pure ()
-                        Just replyBytes ->
-                          SB.sendAllTo sock replyBytes peerSa `catch` (\(_ :: SomeException) -> pure ())
-                  )
-                    `finally` atomically (modifyTVar' inFlightVar (\c -> max 0 (c - 1)))
-                pure ()
-            )
-              `onException` atomically (modifyTVar' inFlightVar (\c -> max 0 (c - 1)))
-      loop sock inFlightVar
+      let peer = sockAddrToPeer peerSa
+      peerOk <- allowPeer peer `catch` (\(_ :: SomeException) -> pure False)
+      if not peerOk
+        then loop sock inFlightVar
+        else do
+          mask_ $ do
+            admitted <- atomically $ do
+              cur <- readTVar inFlightVar
+              if cur >= maxUdpInFlight
+                then pure False
+                else do
+                  writeTVar inFlightVar (cur + 1)
+                  pure True
+            if not admitted
+              then pure ()
+              else
+                ( do
+                    _ <- asyncWithUnmask $ \restore ->
+                      ( restore $ do
+                          mReply <- onDatagram peer raw `catch` (\(_ :: SomeException) -> pure Nothing)
+                          case mReply of
+                            Nothing -> pure ()
+                            Just replyBytes ->
+                              SB.sendAllTo sock replyBytes peerSa `catch` (\(_ :: SomeException) -> pure ())
+                      )
+                        `finally` atomically (modifyTVar' inFlightVar (\c -> max 0 (c - 1)))
+                    pure ()
+                )
+                  `onException` atomically (modifyTVar' inFlightVar (\c -> max 0 (c - 1)))
+          loop sock inFlightVar
 
 -- | Convert a 'SockAddr' (IPv4, IPv6, or IPv4-mapped IPv6) into a 't:PeerAddr'.
 sockAddrToPeer :: SockAddr -> PeerAddr

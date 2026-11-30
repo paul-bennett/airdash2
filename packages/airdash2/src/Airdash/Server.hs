@@ -45,6 +45,9 @@ import Control.Monad (when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Char (isAscii, isAsciiLower, isAsciiUpper, isDigit)
+import Data.Hashable (hash)
+import Data.IntMap.Strict (IntMap)
+import Data.IntMap.Strict qualified as IntMap
 import Data.List (find)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -80,7 +83,7 @@ import Airdash.Transport
 import Airdash.Transport.RadSec (buildServerTlsParams, startRadSecListenerDynamic)
 import Airdash.Transport.Stream (StreamListenerLimits (..))
 import Airdash.Transport.TCP (startTcpListenerWithLimits)
-import Airdash.Transport.UDP (startUdpListenerWithOptions)
+import Airdash.Transport.UDP (startUdpListenerWithFilter)
 import Airdash.Types
 
 data ClientTokenBucket = ClientTokenBucket
@@ -88,7 +91,36 @@ data ClientTokenBucket = ClientTokenBucket
   , ctbLastNs :: !Word64
   }
 
-type RateLimiter = TVar (Map ClientId ClientTokenBucket)
+data ShardedBuckets = ShardedBuckets
+  { sbShards :: !(IntMap (TVar (Map (ClientId, Text) ClientTokenBucket)))
+  , sbCount :: !Int
+  }
+
+newShardedBuckets :: Int -> IO ShardedBuckets
+newShardedBuckets rawN = do
+  let n = max 1 rawN
+  pairs <- traverse (\i -> (i,) <$> newTVarIO Map.empty) [0 .. n - 1]
+  pure (ShardedBuckets (IntMap.fromList pairs) n)
+
+shardFor :: ShardedBuckets -> (ClientId, Text) -> TVar (Map (ClientId, Text) ClientTokenBucket)
+shardFor sb key =
+  let idx = abs (hash key) `mod` sbCount sb
+   in case IntMap.lookup idx (sbShards sb) of
+        Just tv -> tv
+        Nothing -> snd (IntMap.findMin (sbShards sb))
+
+data TrafficControl = TrafficControl
+  { tcRateLimiter :: !ShardedBuckets
+  , tcAuthFail :: !ShardedBuckets
+  , tcDelayedRejects :: !(TVar Int)
+  }
+
+newTrafficControl :: IO TrafficControl
+newTrafficControl =
+  TrafficControl
+    <$> newShardedBuckets 16
+    <*> newShardedBuckets 16
+    <*> newTVarIO 0
 
 type PolicyRunner =
   RuntimeConfig ->
@@ -110,7 +142,7 @@ data AirdashServer = AirdashServer
   , srvHealth :: !HealthTracker
   , srvMux :: !MuxRuntime
   , srvTelemetry :: !TelemetryHandle
-  , srvRateLimiter :: !RateLimiter
+  , srvTrafficControl :: !TrafficControl
   , srvRadSecTls :: !(Map Text (TVar TLS.ServerParams))
   , srvBoundPorts :: !(Map Text Int)
   , srvSockets :: ![Socket]
@@ -229,11 +261,11 @@ startServerWithDict dict cfg mCustomPolicy runner = do
       setMuxSecurity muxRt (cfgSecurity cfg)
 
       inFlightVar <- newTVarIO (0 :: Int)
-      rateLimiter <- newTVarIO Map.empty
+      trafficCtl <- newTrafficControl
       startNs <- getMonotonicTimeNSec
       sweeper <- async (cacheSweeperLoop tel startNs dedup pinCache)
 
-      eListeners <- startAllListeners store dedup muxRt backendReg tel inFlightVar rateLimiter runner (cfgListeners cfg)
+      eListeners <- startAllListeners store dedup muxRt backendReg tel inFlightVar trafficCtl runner (cfgListeners cfg)
       case eListeners of
         Left err -> do
           cancel sweeper
@@ -258,7 +290,7 @@ startServerWithDict dict cfg mCustomPolicy runner = do
                 , srvHealth = health
                 , srvMux = muxRt
                 , srvTelemetry = tel
-                , srvRateLimiter = rateLimiter
+                , srvTrafficControl = trafficCtl
                 , srvRadSecTls = radSecTlsMap
                 , srvBoundPorts = portsMap
                 , srvSockets = socks
@@ -326,7 +358,12 @@ reloadServer srv newCfg = withMVar (srvReloadLock srv) $ \_ -> do
                           syncHealthTracker (srvHealth srv) (cfgUpstreams newCfg)
                           flushDedup (srvDedup srv)
                           let activeClientIds = Map.fromList [(cdId c, ()) | c <- cfgClients newCfg]
-                          atomically $ modifyTVar' (srvRateLimiter srv) (`Map.intersection` activeClientIds)
+                              pruneShards sb =
+                                mapM_
+                                  (\tv -> atomically (modifyTVar' tv (Map.filterWithKey (\(cid, _) _ -> Map.member cid activeClientIds))))
+                                  (IntMap.elems (sbShards sb))
+                          pruneShards (tcRateLimiter (srvTrafficControl srv))
+                          pruneShards (tcAuthFail (srvTrafficControl srv))
                           let tlsCount = length srvTlsUpdates + Map.size cliTlsMap
                           when (tlsCount > 0) $
                             recordCounter (srvTelemetry srv) "airdash.tls.reloaded" (fromIntegral tlsCount) []
@@ -414,15 +451,15 @@ startAllListeners ::
   BackendRegistry ->
   TelemetryHandle ->
   TVar Int ->
-  RateLimiter ->
+  TrafficControl ->
   PolicyRunner ->
   [ListenerConfig] ->
   IO (Either Text (Map Text Int, Map Text (TVar TLS.ServerParams), [Socket], [Async ()]))
-startAllListeners store dedup muxRt reg tel inFlightVar rateLimiter runner = go Map.empty Map.empty [] []
+startAllListeners store dedup muxRt reg tel inFlightVar trafficCtl runner = go Map.empty Map.empty [] []
   where
     go ports tlsVars socks workers [] = pure (Right (ports, tlsVars, socks, workers))
     go ports tlsVars socks workers (lc : rest) = do
-      eOne <- startOneListener store dedup muxRt reg tel inFlightVar rateLimiter runner lc
+      eOne <- startOneListener store dedup muxRt reg tel inFlightVar trafficCtl runner lc
       case eOne of
         Left err -> do
           mapM_ cancel workers
@@ -439,17 +476,24 @@ startOneListener ::
   BackendRegistry ->
   TelemetryHandle ->
   TVar Int ->
-  RateLimiter ->
+  TrafficControl ->
   PolicyRunner ->
   ListenerConfig ->
   IO (Either Text (Int, Socket, Async (), Maybe (TVar TLS.ServerParams)))
-startOneListener store dedup muxRt reg tel inFlightVar rateLimiter runner lc =
-  let handler peer raw = handleRawPacket store dedup muxRt reg tel inFlightVar rateLimiter runner (lcTransport lc) (lcRole lc) peer raw
+startOneListener store dedup muxRt reg tel inFlightVar trafficCtl runner lc =
+  let handler peer raw = handleRawPacket store dedup muxRt reg tel inFlightVar trafficCtl runner (lcTransport lc) (lcRole lc) peer raw
       transportLabel :: Text
       transportLabel =
         case lcTransport lc of
           TransportRadSec -> "radsec"
           _ -> "tcp"
+      allowUdpPeer peer = do
+        rcfg <- readConfigStore store
+        let ok = isJust (matchClient (cfgClients (rcfgRaw rcfg)) peer TransportUDP (lcRole lc))
+        when (not ok) $ do
+          recordCounter tel "airdash.packets.unknown_client" 1 [("transport", "TransportUDP"), ("role", T.pack (show (lcRole lc)))]
+          recordCounter tel "airdash.packets.dropped" 1 [("client", "unknown"), ("code", "unknown"), ("reason", "unknown_client")]
+        pure ok
       getLimits = do
         rcfg <- readConfigStore store
         let sec = cfgSecurity (rcfgRaw rcfg)
@@ -457,6 +501,7 @@ startOneListener store dedup muxRt reg tel inFlightVar rateLimiter runner lc =
         pure
           StreamListenerLimits
             { sllMaxConnections = secMaxTcpConnections sec
+            , sllMaxConnectionsPerIp = secMaxTcpConnectionsPerIp sec
             , sllReadTimeoutMs = secStreamReadTimeoutMs sec
             , sllWriteTimeoutMs = secStreamWriteTimeoutMs sec
             , sllTlsHandshakeTimeoutMs = secTlsHandshakeTimeoutMs sec
@@ -474,7 +519,7 @@ startOneListener store dedup muxRt reg tel inFlightVar rateLimiter runner lc =
             }
    in case lcTransport lc of
         TransportUDP -> do
-          eRes <- try @IOException (startUdpListenerWithOptions (lcIpv6Only lc) (lcHost lc) (lcPort lc) handler)
+          eRes <- try @IOException (startUdpListenerWithFilter (lcIpv6Only lc) allowUdpPeer (lcHost lc) (lcPort lc) handler)
           pure $ case eRes of
             Left ex -> Left ("UDP listener " <> lcName lc <> " failed to start: " <> T.pack (show ex))
             Right (p, s, w) -> Right (p, s, w, Nothing)
@@ -497,11 +542,26 @@ startOneListener store dedup muxRt reg tel inFlightVar rateLimiter runner lc =
                       `catch` (\(ex :: IOException) -> pure (Left ("RadSec listener " <> lcName lc <> " failed to start: " <> T.pack (show ex))))
                   pure (fmap (\(p, s, w) -> (p, s, w, Just tlsVar)) eStarted)
 
-allowClientPacket :: RateLimiter -> SecurityConfig -> ClientId -> Word64 -> IO Bool
-allowClientPacket rl secCfg cid nowNs
+maxBucketsPerShard :: Int
+maxBucketsPerShard = 4096
+
+pruneStaleBuckets :: Word64 -> Map (ClientId, Text) ClientTokenBucket -> Map (ClientId, Text) ClientTokenBucket
+pruneStaleBuckets nowNs m
+  | Map.size m < maxBucketsPerShard = m
+  | otherwise =
+      let staleCutoffNs = 60_000_000_000 -- 60s
+       in Map.filter (\b -> nowNs >= ctbLastNs b && nowNs - ctbLastNs b < staleCutoffNs) m
+
+-- | Sharded per-(ClientId, peer-IP) token bucket rate limiter.
+-- Performs a read-only STM transaction when rejecting packets under flood to
+-- avoid unnecessary TVar write contention.
+allowClientPacket :: ShardedBuckets -> SecurityConfig -> ClientId -> Text -> Word64 -> IO Bool
+allowClientPacket sb secCfg cid peerIp nowNs
   | secMaxClientPps secCfg <= 0 = pure True
   | otherwise =
-      let rate :: Double
+      let key = (cid, peerIp)
+          shardVar = shardFor sb key
+          rate :: Double
           rate = fromIntegral (secMaxClientPps secCfg)
           burst :: Double
           burst =
@@ -510,11 +570,12 @@ allowClientPacket rl secCfg cid nowNs
                 then secClientBurst secCfg
                 else secMaxClientPps secCfg
        in atomically $ do
-            buckets <- readTVar rl
-            case Map.lookup cid buckets of
+            buckets <- readTVar shardVar
+            case Map.lookup key buckets of
               Nothing -> do
-                let remTokens = max 0.0 (burst - 1.0)
-                writeTVar rl (Map.insert cid (ClientTokenBucket remTokens nowNs) buckets)
+                let cleaned = pruneStaleBuckets nowNs buckets
+                    remTokens = max 0.0 (burst - 1.0)
+                writeTVar shardVar (Map.insert key (ClientTokenBucket remTokens nowNs) cleaned)
                 pure True
               Just b -> do
                 let elapsedSec :: Double
@@ -525,11 +586,82 @@ allowClientPacket rl secCfg cid nowNs
                     refilled = min burst (ctbTokens b + elapsedSec * rate)
                 if refilled >= 1.0
                   then do
-                    writeTVar rl (Map.insert cid (ClientTokenBucket (refilled - 1.0) nowNs) buckets)
+                    writeTVar shardVar (Map.insert key (ClientTokenBucket (refilled - 1.0) nowNs) buckets)
                     pure True
-                  else do
-                    writeTVar rl (Map.insert cid (ClientTokenBucket refilled nowNs) buckets)
-                    pure False
+                  else pure False
+
+-- | Read-only check whether @(ClientId, User-Name)@ has exhausted its per-minute
+-- authentication failure budget ('secAuthFailMaxPerMin').
+isAuthFailThrottled :: ShardedBuckets -> SecurityConfig -> ClientId -> Text -> Word64 -> IO Bool
+isAuthFailThrottled sb secCfg cid userTxt nowNs
+  | secAuthFailMaxPerMin secCfg <= 0 = pure False
+  | otherwise =
+      let key = (cid, userTxt)
+          shardVar = shardFor sb key
+          burst :: Double
+          burst = fromIntegral (secAuthFailMaxPerMin secCfg)
+          ratePerSec :: Double
+          ratePerSec = burst / 60.0
+       in atomically $ do
+            buckets <- readTVar shardVar
+            case Map.lookup key buckets of
+              Nothing -> pure False
+              Just b ->
+                let elapsedSec :: Double
+                    elapsedSec =
+                      if nowNs >= ctbLastNs b
+                        then fromIntegral (nowNs - ctbLastNs b) / 1.0e9
+                        else 0.0
+                    refilled = min burst (ctbTokens b + elapsedSec * ratePerSec)
+                 in pure (refilled < 1.0)
+
+-- | Consume one authentication failure token for @(ClientId, User-Name)@.
+recordAuthFailure :: ShardedBuckets -> SecurityConfig -> ClientId -> Text -> Word64 -> IO ()
+recordAuthFailure sb secCfg cid userTxt nowNs
+  | secAuthFailMaxPerMin secCfg <= 0 = pure ()
+  | otherwise =
+      let key = (cid, userTxt)
+          shardVar = shardFor sb key
+          burst :: Double
+          burst = fromIntegral (secAuthFailMaxPerMin secCfg)
+          ratePerSec :: Double
+          ratePerSec = burst / 60.0
+       in atomically $ do
+            buckets <- readTVar shardVar
+            let cleaned = pruneStaleBuckets nowNs buckets
+                curTokens =
+                  case Map.lookup key cleaned of
+                    Nothing -> burst
+                    Just b ->
+                      let elapsedSec :: Double
+                          elapsedSec =
+                            if nowNs >= ctbLastNs b
+                              then fromIntegral (nowNs - ctbLastNs b) / 1.0e9
+                              else 0.0
+                       in min burst (ctbTokens b + elapsedSec * ratePerSec)
+                remTokens = max 0.0 (curTokens - 1.0)
+            writeTVar shardVar (Map.insert key (ClientTokenBucket remTokens nowNs) cleaned)
+
+-- | Apply configured 'secRejectDelayMs' OUTSIDE the 'inFlightVar' concurrency
+-- cap (bounded by a separate waiter cap) so invalid @Access-Request@ floods
+-- cannot pin or exhaust @max_inflight_requests@.
+applyNonBlockingRejectDelay :: TVar Int -> Int -> IO ()
+applyNonBlockingRejectDelay delayedVar delayMs
+  | delayMs <= 0 = pure ()
+  | otherwise =
+      let maxDelayedWaiters :: Int
+          maxDelayedWaiters = 4096
+       in mask $ \restore -> do
+            admitted <- atomically $ do
+              cur <- readTVar delayedVar
+              if cur >= maxDelayedWaiters
+                then pure False
+                else do
+                  writeTVar delayedVar (cur + 1)
+                  pure True
+            when admitted $
+              restore (threadDelay (delayMs * 1000))
+                `finally` atomically (modifyTVar' delayedVar (\n -> max 0 (n - 1)))
 
 -- | Shared hot-path packet pipeline for UDP, TCP (RFC 6613), and RadSec (RFC 6614).
 handleRawPacket ::
@@ -539,17 +671,19 @@ handleRawPacket ::
   BackendRegistry ->
   TelemetryHandle ->
   TVar Int ->
-  RateLimiter ->
+  TrafficControl ->
   PolicyRunner ->
   TransportKind ->
   ListenerRole ->
   PeerAddr ->
   ByteString ->
   IO (Maybe ByteString)
-handleRawPacket store dedup muxRt reg tel inFlightVar rateLimiter runner transport role peer raw = do
+handleRawPacket store dedup muxRt reg tel inFlightVar trafficCtl runner transport role peer raw = do
   rcfg <- readConfigStore store
-  let maxInFlight = secMaxInFlightRequests (cfgSecurity (rcfgRaw rcfg))
-  mask $ \restore -> do
+  let secCfg = cfgSecurity (rcfgRaw rcfg)
+      maxInFlight = secMaxInFlightRequests secCfg
+      rejectDelayMs = secRejectDelayMs secCfg
+  mResult <- mask $ \restore -> do
     allowed <- atomically $ do
       cur <- readTVar inFlightVar
       if maxInFlight > 0 && cur >= maxInFlight
@@ -565,10 +699,16 @@ handleRawPacket store dedup muxRt reg tel inFlightVar rateLimiter runner transpo
       else
         ( do
             recordUpDownCounter tel "airdash.server.inflight_requests" 1 []
-            restore (handleRawPacketBody rcfg dedup muxRt reg tel rateLimiter runner transport role peer raw)
+            restore (handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner transport role peer raw)
               `finally` recordUpDownCounter tel "airdash.server.inflight_requests" (-1) []
         )
           `finally` atomically (modifyTVar' inFlightVar (\n -> max 0 (n - 1)))
+  case mResult of
+    Nothing -> pure Nothing
+    Just (wireBytes, shouldDelayReject) -> do
+      when (shouldDelayReject && rejectDelayMs > 0) $
+        applyNonBlockingRejectDelay (tcDelayedRejects trafficCtl) rejectDelayMs
+      pure (Just wireBytes)
 
 handleRawPacketBody ::
   RuntimeConfig ->
@@ -576,14 +716,14 @@ handleRawPacketBody ::
   MuxRuntime ->
   BackendRegistry ->
   TelemetryHandle ->
-  RateLimiter ->
+  TrafficControl ->
   PolicyRunner ->
   TransportKind ->
   ListenerRole ->
   PeerAddr ->
   ByteString ->
-  IO (Maybe ByteString)
-handleRawPacketBody rcfg dedup muxRt reg tel rateLimiter runner transport role peer raw = do
+  IO (Maybe (ByteString, Bool))
+handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner transport role peer raw = do
   tStart <- getMonotonicTimeNSec
   let dict = rcfgDictionary rcfg
       clients = cfgClients (rcfgRaw rcfg)
@@ -595,7 +735,7 @@ handleRawPacketBody rcfg dedup muxRt reg tel rateLimiter runner transport role p
     Just ctx -> do
       let cid = cdId (rcClient ctx)
           cidTxt = unClientId cid
-      withinRate <- allowClientPacket rateLimiter (cfgSecurity (rcfgRaw rcfg)) cid tStart
+      withinRate <- allowClientPacket (tcRateLimiter trafficCtl) (cfgSecurity (rcfgRaw rcfg)) cid (paHost peer) tStart
       if not withinRate
         then do
           recordCounter tel "airdash.packets.rate_limited" 1 [("client", cidTxt)]
@@ -650,7 +790,7 @@ handleRawPacketBody rcfg dedup muxRt reg tel rateLimiter runner transport role p
                             tEnd <- getMonotonicTimeNSec
                             let latMs = if tEnd >= tStart then fromIntegral (tEnd - tStart) / 1_000_000.0 else 0.0
                             emitAccessLog tel (cfgTelemetry (rcfgRaw rcfg)) dict ctx spanCtx pkt (pktCode replyPkt) latMs Nothing
-                            pure (Just encoded)
+                            pure (Just (encoded, False))
                     else do
                       let secCfg = cfgSecurity (rcfgRaw rcfg)
                           secret = cdSecret (rcClient ctx)
@@ -696,7 +836,7 @@ handleRawPacketBody rcfg dedup muxRt reg tel rateLimiter runner transport role p
                                     Right encodedNak -> do
                                       recordCounter tel "airdash.packets.sent" 1 [("client", cidTxt), ("code", packetCodeMetricLabel (pktCode signedNak))]
                                       recordCoaNakMetric tel dict cidTxt signedNak
-                                      pure (Just encodedNak)
+                                      pure (Just (encodedNak, False))
                             Right () ->
                               case detectProxyLoop dict (mrInstanceTag muxRt) (secMaxProxyHops secCfg) pkt of
                                 Just loopMsg -> do
@@ -721,7 +861,7 @@ handleRawPacketBody rcfg dedup muxRt reg tel rateLimiter runner transport role p
                                               pure Nothing
                                             Right encodedRej -> do
                                               recordCounter tel "airdash.packets.sent" 1 [("client", cidTxt), ("code", T.pack (show AccessReject))]
-                                              pure (Just encodedRej)
+                                              pure (Just (encodedRej, False))
                                     else do
                                       recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "proxy_loop")]
                                       when (pktCode pkt == AccountingRequest) $
@@ -758,12 +898,27 @@ handleRawPacketBody rcfg dedup muxRt reg tel rateLimiter runner transport role p
                                               cachedCode = either (const (UnknownCode 0)) pktCode (decodePacket cached)
                                           recordCounter tel "airdash.packets.sent" 1 [("client", cidTxt), ("code", packetCodeMetricLabel cachedCode)]
                                           emitAccessLog tel (cfgTelemetry (rcfgRaw rcfg)) dict ctx spanCtx pkt cachedCode latMs (Just "cache_hit")
-                                          pure (Just cached)
+                                          pure (Just (cached, False))
                                         DedupNew ->
                                           let cancelOwn = maybe (cancelDedup dedup dKey) (cancelDedupWithToken dedup dKey) mTok
                                               completeOwn bs = maybe (completeDedup dedup dKey bs) (\tok -> completeDedupWithToken dedup dKey tok bs) mTok
+                                              mAuthUser =
+                                                if pktCode pkt == AccessRequest
+                                                  then case getAttrByName dict "User-Name" pkt of
+                                                    Right (Just (ValText u)) -> Just u
+                                                    _ -> Nothing
+                                                  else Nothing
                                            in ( do
-                                                  decision <- runner rcfg muxRt reg ctx spanCtx attrsVar pkt
+                                                  throttled <-
+                                                    case mAuthUser of
+                                                      Just u -> isAuthFailThrottled (tcAuthFail trafficCtl) secCfg cid u tStart
+                                                      Nothing -> pure False
+                                                  decision <-
+                                                    if throttled
+                                                      then do
+                                                        recordCounter tel "airdash.auth.throttled" 1 [("client", cidTxt)]
+                                                        pure (DecisionReject [RawAvp 18 "Authentication failed"])
+                                                      else runner rcfg muxRt reg ctx spanCtx attrsVar pkt
                                                   mReplyPkt <- realizeDecision dict (rcfgUpstreams rcfg) muxRt ctx spanCtx pkt decision
                                                   tEnd <- getMonotonicTimeNSec
                                                   let latMs = if tEnd >= tStart then fromIntegral (tEnd - tStart) / 1_000_000.0 else 0.0
@@ -782,13 +937,17 @@ handleRawPacketBody rcfg dedup muxRt reg tel rateLimiter runner transport role p
                                                           recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
                                                           pure Nothing
                                                         Right encoded -> do
+                                                          when (not throttled && pktCode replyPkt == AccessReject) $
+                                                            case mAuthUser of
+                                                              Just u -> recordAuthFailure (tcAuthFail trafficCtl) secCfg cid u tEnd
+                                                              Nothing -> pure ()
                                                           completeOwn encoded
                                                           recordCounter tel "airdash.packets.sent" 1 [("client", cidTxt), ("code", packetCodeMetricLabel (pktCode replyPkt))]
                                                           when (pktCode pkt == AccountingRequest && pktCode replyPkt /= AccountingResponse) $
                                                             recordCounter tel "airdash.acct.no_records" 1 [("client", cidTxt)]
                                                           recordCoaNakMetric tel dict cidTxt replyPkt
                                                           emitAccessLog tel (cfgTelemetry (rcfgRaw rcfg)) dict ctx spanCtx pkt (pktCode replyPkt) latMs Nothing
-                                                          pure (Just encoded)
+                                                          pure (Just (encoded, pktCode replyPkt == AccessReject))
                                               )
                                                 `onException` cancelOwn
 

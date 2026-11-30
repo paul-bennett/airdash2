@@ -61,7 +61,7 @@ import Airdash.Transport.Dial
 import Airdash.Transport.RadSec
 import Airdash.Transport.Stream
 import Airdash.Transport.TCP (startTcpListenerWithLimits)
-import Airdash.Transport.UDP (sockAddrToPeer, startUdpListenerWithOptions)
+import Airdash.Transport.UDP (sockAddrToPeer, startUdpListenerWithFilter, startUdpListenerWithOptions)
 import Airdash.Types
 
 main :: IO ()
@@ -784,7 +784,7 @@ liveIntegrationTests dict =
                   1
                   2
                   Nothing
-                  (HealthCheckConfig True 60 80 2 2)
+                  (HealthCheckConfig True 60 80 2 2 0 10000)
                   Nothing
           tel <- newNoopTelemetry
           mgr <- newUpstreamPoolManager [ud]
@@ -4355,7 +4355,7 @@ liveIntegrationTests dict =
             )
             $ \_ -> do
               let hcFast =
-                    HealthCheckConfig
+                    defaultHealthCheckConfig
                       { hcEnabled = True
                       , hcIntervalMs = 50
                       , hcTimeoutMs = 150
@@ -5327,6 +5327,114 @@ liveIntegrationTests dict =
                       ]
               eBadEnv <- parseConfigYamlWithSecrets badEnvYaml
               assertBool "Unset secret_env fails closed" (either (const True) (const False) eBadEnv)
+    , testCase "Issue #143: per-IP TCP connection cap, passive circuit breaker with half-open recovery, non-blocking reject delay, auth-failure throttling, and UDP pre-filtering" $ do
+        -- 1. Per-IP TCP connection cap (sllMaxConnectionsPerIp=1 while total cap=10)
+        rejReasons <- newTVarIO ([] :: [Text])
+        let perIpLimits =
+              defaultStreamListenerLimits
+                { sllMaxConnections = 10
+                , sllMaxConnectionsPerIp = 1
+                , sllReadTimeoutMs = 5000
+                , sllOnConnRejected = \r -> atomically (modifyTVar' rejReasons (<> [r]))
+                }
+        (tcpPort, tcpSock, tcpWorker) <- startTcpListenerWithLimits "127.0.0.1" 0 (pure perIpLimits) (\_ _ -> pure Nothing)
+        flip finally (Sock.close tcpSock >> cancel tcpWorker) $ do
+          ai <- resolveAddrOne (Sock.defaultHints {addrSocketType = Stream}) "127.0.0.1" (show tcpPort)
+          bracket (Sock.openSocket ai) Sock.close $ \c1 -> do
+            Sock.connect c1 (addrAddress ai)
+            threadDelay 40_000
+            bracket (Sock.openSocket ai) Sock.close $ \c2 -> do
+              Sock.connect c2 (addrAddress ai)
+              waitUntil 1000 (("max_connections_per_ip" `elem`) <$> readTVarIO rejReasons)
+              rs <- readTVarIO rejReasons
+              assertBool ("Expected max_connections_per_ip rejection, got: " <> show rs) ("max_connections_per_ip" `elem` rs)
+
+        -- 2. Passive circuit breaker trips on consecutive traffic failures and recovers via half-open
+        let cbHc = defaultHealthCheckConfig {hcPassiveFailureThreshold = 2, hcCircuitOpenMs = 150}
+            cbUd = UpstreamDef (TargetId "cb-up") "127.0.0.1" 1812 TransportUDP (Just (SharedSecret "cb-secret-123456")) 1000 0 1 2 Nothing cbHc Nothing
+        bracket (newUpstreamPoolManager [cbUd]) closeUpstreamPoolManager $ \pm ->
+          bracket (startTelemetry (defaultTelemetryConfig {telEnableInMemory = True, telFlushIntervalMs = 20})) shutdownTelemetry $ \tel ->
+            bracket (startHealthTracker dict pm tel [cbUd]) stopHealthTracker $ \ht -> do
+              getTargetHealth ht (TargetId "cb-up") >>= (@?= TargetHealthy)
+              recordTargetOutcome ht (TargetId "cb-up") False
+              getTargetHealth ht (TargetId "cb-up") >>= (@?= TargetHealthy)
+              recordTargetOutcome ht (TargetId "cb-up") False
+              getTargetHealth ht (TargetId "cb-up") >>= (@?= TargetDead)
+              -- After 150ms cooldown, enters half-open (TargetZombie 1)
+              threadDelay 180_000
+              getTargetHealth ht (TargetId "cb-up") >>= (@?= TargetZombie 1)
+              -- Successful trial restores TargetHealthy
+              recordTargetOutcome ht (TargetId "cb-up") True
+              getTargetHealth ht (TargetId "cb-up") >>= (@?= TargetHealthy)
+
+        -- 3. Non-blocking secRejectDelayMs does NOT pin max_inflight_requests=1, and auth_fail_max_per_min throttles mallory without blocking alice
+        let sec = SharedSecret "traffic-prot-secret-143"
+            srvCfg =
+              AirdashConfig
+                { cfgDictionaries = []
+                , cfgListeners = [ListenerConfig "udp-143" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing]
+                , cfgClients = [ClientDef (ClientId "c-143") "NAS" "127.0.0.1/32" sec]
+                , cfgUpstreams = []
+                , cfgBackends = []
+                , cfgRoutes = []
+                , cfgDedup = DedupConfig 4 5 64
+                , cfgStatePin = StatePinConfig 4 60 64
+                , cfgSecurity =
+                    defaultSecurityConfig
+                      { secMaxInFlightRequests = 1
+                      , secRejectDelayMs = 250
+                      , secAuthFailMaxPerMin = 2
+                      }
+                , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True, telFlushIntervalMs = 20}
+                }
+            pol :: Policy
+            pol pkt = do
+              case getAttrByName dict "User-Name" pkt of
+                Right (Just (ValText "alice")) -> pure (DecisionAccept [])
+                _ -> pure (DecisionReject [RawAvp 18 "denied"])
+        eSrv <- runServerWithPolicy srvCfg pol
+        srv <- either (assertFailure . T.unpack) pure eSrv
+        flip finally (stopServer srv) $ do
+          let port = serverBoundPorts srv Map.! "udp-143"
+          -- 3a. Fire delayed reject for mallory, then immediately fire alice while mallory's 250ms reject delay is sleeping
+          aMallory1 <-
+            async $
+              sendClientRequest dict (ClientTarget "127.0.0.1" port sec TransportUDP Nothing) (singleShotPolicy 2000) (Just 1) True AccessRequest [("User-Name", "mallory")] (\_ _ -> pure ())
+          threadDelay 40_000
+          tAlice0 <- getMonotonicTimeNSec
+          eAlice <- sendClientRequest dict (ClientTarget "127.0.0.1" port sec TransportUDP Nothing) (singleShotPolicy 2000) (Just 2) True AccessRequest [("User-Name", "alice")] (\_ _ -> pure ())
+          tAlice1 <- getMonotonicTimeNSec
+          aliceRes <- either (assertFailure . T.unpack) pure eAlice
+          pktCode (cerResponse aliceRes) @?= AccessAccept
+          let aliceMs = fromIntegral (tAlice1 - tAlice0) / (1_000_000 :: Double)
+          assertBool ("Valid request should not wait behind reject_delay_ms (took " <> show aliceMs <> "ms)") (aliceMs < 150)
+          mallory1 <- wait aMallory1 >>= either (assertFailure . T.unpack) pure
+          pktCode (cerResponse mallory1) @?= AccessReject
+
+          -- 3b. Second failure exhausts mallory's 2/min budget; third triggers airdash.auth.throttled
+          mallory2 <- sendClientRequest dict (ClientTarget "127.0.0.1" port sec TransportUDP Nothing) (singleShotPolicy 2000) (Just 3) True AccessRequest [("User-Name", "mallory")] (\_ _ -> pure ()) >>= either (assertFailure . T.unpack) pure
+          pktCode (cerResponse mallory2) @?= AccessReject
+          mallory3 <- sendClientRequest dict (ClientTarget "127.0.0.1" port sec TransportUDP Nothing) (singleShotPolicy 2000) (Just 4) True AccessRequest [("User-Name", "mallory")] (\_ _ -> pure ()) >>= either (assertFailure . T.unpack) pure
+          pktCode (cerResponse mallory3) @?= AccessReject
+          flushTelemetry (serverTelemetry srv)
+          Just im <- pure (getInMemoryTelemetry (serverTelemetry srv))
+          ms <- readTVarIO (imMetrics im)
+          assertBool "Expected airdash.auth.throttled counter after exceeding auth_fail_max_per_min" (any (\m -> mpName m == "airdash.auth.throttled") ms)
+
+        -- 4. UDP peer pre-filtering skips spawning per-datagram handler for rejected peers
+        policyHits <- newIORef (0 :: Int)
+        (udpPort, udpSock, udpW) <-
+          startUdpListenerWithFilter Nothing (\_ -> pure False) "127.0.0.1" 0 $ \_ _ -> do
+            writeIORef policyHits 1
+            pure Nothing
+        flip finally (Sock.close udpSock >> cancel udpW) $ do
+          aiUdp <- resolveAddrOne (Sock.defaultHints {addrSocketType = Datagram}) "127.0.0.1" (show udpPort)
+          bracket (Sock.openSocket aiUdp) Sock.close $ \s -> do
+            Sock.connect s (addrAddress aiUdp)
+            SB.sendAll s (BS.replicate 20 0x01)
+          threadDelay 50_000
+          hits <- readIORef policyHits
+          assertEqual "Pre-filtered UDP datagram must never invoke onDatagram handler" 0 hits
     ]
   where
     sendUdpOnceMaybe _ port wire =

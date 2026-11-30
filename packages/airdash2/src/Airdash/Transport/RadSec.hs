@@ -41,6 +41,8 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
 import Data.Default (def)
 import Data.IORef (atomicModifyIORef', newIORef)
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.X509 qualified as X509
@@ -485,8 +487,9 @@ startRadSecListenerDynamic host port tlsParamsVar getLimits onPacket = do
           Sock.listen sock 128
           boundPort <- fromIntegral <$> Sock.socketPort sock
           activeConns <- newTVarIO (0 :: Int)
+          activePerIp <- newTVarIO (Map.empty :: Map Text Int)
           connReg <- newConnRegistry
-          worker <- async (acceptLoop sock activeConns connReg `finally` closeAllTrackedConns connReg)
+          worker <- async (acceptLoop sock activeConns activePerIp connReg `finally` closeAllTrackedConns connReg)
           pure (boundPort, sock, worker)
       pure $ case eStarted of
         Left ex -> Left ("Failed to start RadSec listener: " <> T.pack (show ex))
@@ -494,16 +497,25 @@ startRadSecListenerDynamic host port tlsParamsVar getLimits onPacket = do
   where
     closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
 
-    acceptLoop :: Socket -> TVar Int -> ConnRegistry -> IO ()
-    acceptLoop sock activeConns connReg = do
+    decPeerIp activePerIp peerIp =
+      modifyTVar' activePerIp $ \m ->
+        case Map.lookup peerIp m of
+          Nothing -> m
+          Just n
+            | n <= 1 -> Map.delete peerIp m
+            | otherwise -> Map.insert peerIp (n - 1) m
+
+    acceptLoop :: Socket -> TVar Int -> TVar (Map Text Int) -> ConnRegistry -> IO ()
+    acceptLoop sock activeConns activePerIp connReg = do
       eConn <- try (Sock.accept sock)
       case eConn of
         Left (_ :: IOException) -> do
           threadDelay 50_000
-          acceptLoop sock activeConns connReg
+          acceptLoop sock activeConns activePerIp connReg
         Right (connSock, peerSa) -> do
           limits <- getLimits
           let peer = sockAddrToPeer peerSa
+              peerIp = paHost peer
           allowed <- sllAllowPeer limits peer `catch` (\(_ :: SomeException) -> pure False)
           if not allowed
             then do
@@ -511,18 +523,25 @@ startRadSecListenerDynamic host port tlsParamsVar getLimits onPacket = do
               closeQuietly connSock
             else mask_ $ do
               let maxConns = sllMaxConnections limits
-              admitted <- atomically $ do
+                  maxPerIp = sllMaxConnectionsPerIp limits
+              admitRes <- atomically $ do
                 cur <- readTVar activeConns
+                ipMap <- readTVar activePerIp
+                let curIp = Map.findWithDefault 0 peerIp ipMap
                 if maxConns > 0 && cur >= maxConns
-                  then pure False
-                  else do
-                    writeTVar activeConns (cur + 1)
-                    pure True
-              if not admitted
-                then do
-                  sllOnConnRejected limits "max_connections" `catch` (\(_ :: SomeException) -> pure ())
+                  then pure (Left "max_connections")
+                  else
+                    if maxPerIp > 0 && curIp >= maxPerIp
+                      then pure (Left "max_connections_per_ip")
+                      else do
+                        writeTVar activeConns (cur + 1)
+                        writeTVar activePerIp (Map.insert peerIp (curIp + 1) ipMap)
+                        pure (Right ())
+              case admitRes of
+                Left reason -> do
+                  sllOnConnRejected limits reason `catch` (\(_ :: SomeException) -> pure ())
                   closeQuietly connSock
-                else
+                Right () ->
                   ( do
                       sllOnConnOpen limits `catch` (\(_ :: SomeException) -> pure ())
                       spawnTrackedConn connReg connSock $
@@ -540,12 +559,16 @@ startRadSecListenerDynamic host port tlsParamsVar getLimits onPacket = do
                           `catch` (\(_ :: SomeException) -> closeQuietly connSock)
                           `finally` do
                             sllOnConnClose limits `catch` (\(_ :: SomeException) -> pure ())
-                            atomically (modifyTVar' activeConns (\c -> max 0 (c - 1)))
+                            atomically $ do
+                              modifyTVar' activeConns (\c -> max 0 (c - 1))
+                              decPeerIp activePerIp peerIp
                   )
                     `onException` do
-                      atomically (modifyTVar' activeConns (\c -> max 0 (c - 1)))
+                      atomically $ do
+                        modifyTVar' activeConns (\c -> max 0 (c - 1))
+                        decPeerIp activePerIp peerIp
                       closeQuietly connSock
-          acceptLoop sock activeConns connReg
+          acceptLoop sock activeConns activePerIp connReg
 
 -- | Create an auto-scaling RFC 6614 RadSec TLS/TCP upstream client pool.
 newRadSecClientPool :: String -> Int -> Int -> Maybe TlsConfig -> IO StreamClientPool

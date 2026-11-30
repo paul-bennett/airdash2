@@ -703,12 +703,14 @@ validateConfig cfg = do
       | secMaxProxyHops sc < 0 = Left "security.max_proxy_hops must be >= 0"
       | secMaxInFlightRequests sc < 0 = Left "security.max_inflight_requests must be >= 0"
       | secMaxTcpConnections sc < 0 = Left "security.max_tcp_connections must be >= 0"
+      | secMaxTcpConnectionsPerIp sc < 0 = Left "security.max_tcp_connections_per_ip must be >= 0"
       | secStreamReadTimeoutMs sc < 0 = Left "security.stream_read_timeout_ms must be >= 0"
       | secStreamWriteTimeoutMs sc < 0 = Left "security.stream_write_timeout_ms must be >= 0"
       | secTlsHandshakeTimeoutMs sc < 0 = Left "security.tls_handshake_timeout_ms must be >= 0"
       | secMaxAvpsPerPacket sc < 0 = Left "security.max_avps_per_packet must be >= 0"
       | secMaxClientPps sc < 0 = Left "security.max_client_pps must be >= 0"
       | secClientBurst sc < 0 = Left "security.client_burst must be >= 0"
+      | secAuthFailMaxPerMin sc < 0 = Left "security.auth_fail_max_per_min must be >= 0"
       | secMinUdpSecretBytes sc < 0 = Left "security.min_udp_secret_bytes must be >= 0"
       | otherwise = Right ()
 

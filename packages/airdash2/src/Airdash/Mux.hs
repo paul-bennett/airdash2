@@ -28,7 +28,6 @@ module Airdash.Mux
   , stripOurProxyState
   ) where
 
-import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, async, asyncWithUnmask, cancel, waitCatch)
 import Control.Concurrent.STM
 import Control.Exception (SomeException, catch, finally, mask, mask_, onException)
@@ -59,7 +58,7 @@ import Airdash.Auth.Backend (AuthBackendDriver (..), BackendRegistry, lookupBack
 import Airdash.Mux.ChallengePin (ChallengePinCache, insertChallengePinForClient, lookupChallengePinForClient)
 import Airdash.Policy
 import Airdash.Retransmit (RetransmitPolicy (..), applyAcctDelayTime)
-import Airdash.StatusServer (HealthTracker, getTargetHealth)
+import Airdash.StatusServer (HealthTracker, getTargetHealth, recordTargetOutcome)
 import Airdash.Telemetry
 import Airdash.Telemetry.Prometheus (packetCodeMetricLabel)
 import Airdash.Telemetry.Types (SpanContext, SpanKind (..))
@@ -374,8 +373,6 @@ realizeDecision dict upMap mr ctx spanCtx req decision = do
             pure (Just (finalizeResponse dict secret reqAuth needMa (Packet CoANak (pktId req) reqAuth avpsWithPs)))
           AccessRequest -> do
             let avpsWithPs = echoInboundProxyState dict req avps
-            when (secRejectDelayMs secCfg > 0) $
-              threadDelay (secRejectDelayMs secCfg * 1000)
             pure (Just (finalizeResponse dict secret reqAuth needMa (Packet AccessReject (pktId req) reqAuth avpsWithPs)))
           _ -> do
             -- Per RFC 2866, Accounting-Request has no reject reply code; drop silently.
@@ -589,9 +586,11 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
                   let durMs = if t1 >= t0 then fromIntegral (t1 - t0) / 1_000_000.0 else 0.0
                   case res of
                     Left (errReason, err) -> do
+                      recordTargetOutcome (mrHealth mr) tid False
                       recordCounter tel "airdash.upstream.errors" 1 [("target", tidTxt), ("reason", errReason)]
                       pure (OutcomeErr tid err)
                     Right (clientResp, retxCount) -> do
+                      recordTargetOutcome (mrHealth mr) tid True
                       when (retxCount > 0) $
                         atomically (modifyTVar' attrsVar (("radius.retransmits", T.pack (show retxCount)) :))
                       recordCounter tel "airdash.upstream.responses" 1 [("target", tidTxt), ("code", packetCodeMetricLabel (pktCode clientResp))]

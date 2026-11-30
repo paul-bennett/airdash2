@@ -146,19 +146,24 @@ instance FromJSON TlsConfig where
       <*> o .:? "insecure_skip_verify" .!= False
       <*> o .:? "server_name"
 
--- | RFC 5997 @Status-Server@ active health probe configuration for an upstream target.
+-- | RFC 5997 @Status-Server@ active health probe and passive circuit-breaker
+-- configuration for an upstream target.
 data HealthCheckConfig = HealthCheckConfig
   { hcEnabled :: !Bool
   , hcIntervalMs :: !Int
   , hcTimeoutMs :: !Int
   , hcUnhealthyThreshold :: !Int
   , hcRevivalCount :: !Int
+  , hcPassiveFailureThreshold :: !Int
+  -- ^ Consecutive live traffic timeouts/errors before tripping the passive circuit breaker (@0@ = disabled).
+  , hcCircuitOpenMs :: !Int
+  -- ^ Cooldown in milliseconds before a passively tripped circuit enters half-open recovery (default @10000@ ms).
   }
   deriving stock (Eq, Show, Generic)
 
--- | Default 't:HealthCheckConfig' (disabled, 5 s interval, 2 s timeout, 3 failures to mark dead, 2 successes to revive).
+-- | Default 't:HealthCheckConfig' (active probes disabled, 5 s interval, 2 s timeout, 3 failures to mark dead, 2 successes to revive, passive circuit breaker disabled with 10 s open window).
 defaultHealthCheckConfig :: HealthCheckConfig
-defaultHealthCheckConfig = HealthCheckConfig False 5000 2000 3 2
+defaultHealthCheckConfig = HealthCheckConfig False 5000 2000 3 2 0 10000
 
 instance FromJSON HealthCheckConfig where
   parseJSON = withObject "HealthCheckConfig" $ \o ->
@@ -168,6 +173,8 @@ instance FromJSON HealthCheckConfig where
       <*> o .:? "timeout_ms" .!= 2000
       <*> o .:? "unhealthy_threshold" .!= 3
       <*> o .:? "revival_count" .!= 2
+      <*> o .:? "passive_failure_threshold" .!= 0
+      <*> o .:? "circuit_open_ms" .!= 10000
 
 -- | RADIUS protocol security & RFC hardening controls (Blast-RADIUS CVE-2024-3596,
 -- RFC 5176 §2.3 CoA replay window, RFC 5080 §2.4 Access-Reject throttling, and proxy loop limit).
@@ -186,6 +193,8 @@ data SecurityConfig = SecurityConfig
   -- ^ Global cap on concurrent in-flight packet handlers across all listeners (@0@ = unlimited; default @2048@).
   , secMaxTcpConnections :: !Int
   -- ^ Maximum concurrent TCP / RadSec client connections per listener (@0@ = unlimited; default @512@).
+  , secMaxTcpConnectionsPerIp :: !Int
+  -- ^ Maximum concurrent TCP / RadSec connections per individual peer IP address (@0@ = unlimited; default @0@).
   , secStreamReadTimeoutMs :: !Int
   -- ^ Slowloris / idle frame read timeout in milliseconds for TCP and RadSec connections (@0@ = disabled; default @30000@).
   , secStreamWriteTimeoutMs :: !Int
@@ -195,16 +204,18 @@ data SecurityConfig = SecurityConfig
   , secMaxAvpsPerPacket :: !Int
   -- ^ Maximum number of AVPs permitted per inbound RADIUS packet (@0@ = unlimited; default @256@).
   , secMaxClientPps :: !Int
-  -- ^ Per-client sustained packet rate limit in packets/sec (@0@ = unlimited; default @0@).
+  -- ^ Per-peer-IP sustained packet rate limit in packets/sec (@0@ = unlimited; default @0@).
   , secClientBurst :: !Int
-  -- ^ Per-client token-bucket burst capacity (@0@ = defaults to @max_client_pps@ when enabled; default @0@).
+  -- ^ Per-peer-IP token-bucket burst capacity (@0@ = defaults to @max_client_pps@ when enabled; default @0@).
+  , secAuthFailMaxPerMin :: !Int
+  -- ^ Non-blocking per-(client, user) authentication failure limit per minute before fast-throttling (@0@ = disabled; default @0@).
   , secRequireMessageAuthenticatorAll :: !Bool
   -- ^ @draft-ietf-radext-deprecating-radius@: require valid @Message-Authenticator@ on **all** packet
   -- types including @Accounting-*@, @CoA-*@, and @Disconnect-*@ (default @False@).
   , secDisableUdp :: !Bool
   -- ^ Reject plaintext UDP listeners and UDP upstreams globally in favor of RadSec/TCP (default @False@).
   , secMinUdpSecretBytes :: !Int
-  -- ^ Minimum shared secret length in octets enforced by @validateConfig@ for UDP peers (@0@ = warn only in audit; @16@ in strict profile).
+  -- ^ Minimum shared secret length in octets enforced by @validateConfig@ for UDP/TCP peers (@0@ = warn only in audit; @16@ in strict profile).
   , secAllowedRealms :: ![Text]
   -- ^ Optional realm allowlist (exact domain like @\"example.com\"@ or suffix like @\".example.com\"@) enforced before routing/proxying; empty disables filtering.
   }
@@ -221,12 +232,14 @@ defaultSecurityConfig =
     , secMaxProxyHops = 16
     , secMaxInFlightRequests = 2048
     , secMaxTcpConnections = 512
+    , secMaxTcpConnectionsPerIp = 0
     , secStreamReadTimeoutMs = 30000
     , secStreamWriteTimeoutMs = 10000
     , secTlsHandshakeTimeoutMs = 10000
     , secMaxAvpsPerPacket = 256
     , secMaxClientPps = 0
     , secClientBurst = 0
+    , secAuthFailMaxPerMin = 0
     , secRequireMessageAuthenticatorAll = False
     , secDisableUdp = False
     , secMinUdpSecretBytes = 0
@@ -257,12 +270,14 @@ instance FromJSON SecurityConfig where
       <*> o .:? "max_proxy_hops" .!= secMaxProxyHops baseCfg
       <*> o .:? "max_inflight_requests" .!= secMaxInFlightRequests baseCfg
       <*> o .:? "max_tcp_connections" .!= secMaxTcpConnections baseCfg
+      <*> o .:? "max_tcp_connections_per_ip" .!= secMaxTcpConnectionsPerIp baseCfg
       <*> o .:? "stream_read_timeout_ms" .!= secStreamReadTimeoutMs baseCfg
       <*> o .:? "stream_write_timeout_ms" .!= secStreamWriteTimeoutMs baseCfg
       <*> o .:? "tls_handshake_timeout_ms" .!= secTlsHandshakeTimeoutMs baseCfg
       <*> o .:? "max_avps_per_packet" .!= secMaxAvpsPerPacket baseCfg
       <*> o .:? "max_client_pps" .!= secMaxClientPps baseCfg
       <*> o .:? "client_burst" .!= secClientBurst baseCfg
+      <*> o .:? "auth_fail_max_per_min" .!= secAuthFailMaxPerMin baseCfg
       <*> o .:? "require_message_authenticator_all" .!= secRequireMessageAuthenticatorAll baseCfg
       <*> o .:? "disable_udp" .!= secDisableUdp baseCfg
       <*> o .:? "min_udp_secret_bytes" .!= secMinUdpSecretBytes baseCfg
@@ -278,12 +293,14 @@ instance ToJSON SecurityConfig where
       , "max_proxy_hops" .= secMaxProxyHops sc
       , "max_inflight_requests" .= secMaxInFlightRequests sc
       , "max_tcp_connections" .= secMaxTcpConnections sc
+      , "max_tcp_connections_per_ip" .= secMaxTcpConnectionsPerIp sc
       , "stream_read_timeout_ms" .= secStreamReadTimeoutMs sc
       , "stream_write_timeout_ms" .= secStreamWriteTimeoutMs sc
       , "tls_handshake_timeout_ms" .= secTlsHandshakeTimeoutMs sc
       , "max_avps_per_packet" .= secMaxAvpsPerPacket sc
       , "max_client_pps" .= secMaxClientPps sc
       , "client_burst" .= secClientBurst sc
+      , "auth_fail_max_per_min" .= secAuthFailMaxPerMin sc
       , "require_message_authenticator_all" .= secRequireMessageAuthenticatorAll sc
       , "disable_udp" .= secDisableUdp sc
       , "min_udp_secret_bytes" .= secMinUdpSecretBytes sc
