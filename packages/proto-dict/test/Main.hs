@@ -3,6 +3,7 @@
 
 module Main (main) where
 
+import Data.ByteString qualified as BS
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text qualified as T
@@ -13,7 +14,7 @@ import Hedgehog.Range qualified as Range
 import Language.Haskell.TH.Syntax (Lift (..), addDependentFile, runIO)
 import Network.ProtoDict
 import System.FilePath ((</>))
-import System.IO.Temp (withSystemTempDirectory)
+import System.IO.Temp (withSystemTempDirectory, withTempDirectory)
 import Test.Tasty
 import Test.Tasty.Hedgehog (testProperty)
 import Test.Tasty.HUnit
@@ -203,6 +204,73 @@ unitTests =
           compileDeclarations "d2" ds
         let merged = mergeDictionaries d1 d2
         (adType <$> lookupStandardAttr 10 merged) @?= Just DtInteger
+    , testCase "Issue #128: rejects $INCLUDE path traversal, absolute paths, diamond-include bombs, depth overflow, and invalid UTF-8" $
+        withSystemTempDirectory "protodict-128" $ \base -> do
+          let secretFile = base </> "outside.dict"
+          TIO.writeFile secretFile "ATTRIBUTE Leaked 99 string\n"
+          -- 1. Relative ../ traversal to an existing file outside root is rejected for both $INCLUDE and $INCLUDE-
+          withTempDirectory base "sub" $ \inDir -> do
+            let mainTrav = inDir </> "trav.dict"
+                mainOptTrav = inDir </> "opttrav.dict"
+                mainAbs = inDir </> "abs.dict"
+                mainOptAbs = inDir </> "optabs.dict"
+            TIO.writeFile mainTrav ("$INCLUDE ../outside.dict\n")
+            resTrav <- loadDictionary mainTrav
+            case resTrav of
+              Left (DictIncludeDisallowed _ _ _) -> pure ()
+              other -> assertFailure ("Expected DictIncludeDisallowed for ../ traversal, got: " <> show other)
+
+            TIO.writeFile mainOptTrav ("$INCLUDE- ../outside.dict\nATTRIBUTE Ok 1 string\n")
+            resOptTrav <- loadDictionary mainOptTrav
+            case resOptTrav of
+              Left (DictIncludeDisallowed _ _ _) -> pure ()
+              other -> assertFailure ("Expected DictIncludeDisallowed for $INCLUDE- ../ traversal, got: " <> show other)
+
+            -- 2. Absolute $INCLUDE rejected by default, permitted only when loAllowAbsoluteIncludes=True
+            TIO.writeFile mainAbs ("$INCLUDE " <> T.pack secretFile <> "\n")
+            resAbs <- loadDictionary mainAbs
+            case resAbs of
+              Left (DictIncludeDisallowed _ _ _) -> pure ()
+              other -> assertFailure ("Expected DictIncludeDisallowed for absolute $INCLUDE, got: " <> show other)
+
+            TIO.writeFile mainOptAbs ("$INCLUDE- " <> T.pack secretFile <> "\n")
+            resOptAbs <- loadDictionary mainOptAbs
+            case resOptAbs of
+              Left (DictIncludeDisallowed _ _ _) -> pure ()
+              other -> assertFailure ("Expected DictIncludeDisallowed for absolute $INCLUDE-, got: " <> show other)
+
+            resAbsAllowed <- loadDictionaryWithOptions (defaultLoadOptions {loAllowAbsoluteIncludes = True}) [] mainAbs
+            loadedAbs <- either (assertFailure . show) pure resAbsAllowed
+            (adName <$> lookupStandardAttr 99 (ldDictionary loadedAbs)) @?= Just "Leaked"
+
+            -- 3. Diamond-include DAG (10 layers -> 2^10 = 1024+ loads) caught by loMaxFiles budget
+            let mkLayer :: Int -> FilePath
+                mkLayer i = inDir </> ("d" <> show i <> ".dict")
+            TIO.writeFile (mkLayer 10) "ATTRIBUTE Leaf 10 string\n"
+            mapM_
+              ( \i ->
+                  let nxt = "d" <> T.pack (show (i + 1)) <> ".dict"
+                   in TIO.writeFile (mkLayer i) ("$INCLUDE " <> nxt <> "\n$INCLUDE " <> nxt <> "\n")
+              )
+              [0 .. 9]
+            resDiamond <- loadDictionaryWithOptions (defaultLoadOptions {loMaxFiles = 32}) [] (mkLayer 0)
+            case resDiamond of
+              Left (DictIncludeLimitExceeded _ _) -> pure ()
+              other -> assertFailure ("Expected DictIncludeLimitExceeded for diamond bomb, got: " <> show other)
+
+            -- 4. Nesting depth limit caught by loMaxIncludeDepth
+            resDepth <- loadDictionaryWithOptions (defaultLoadOptions {loMaxIncludeDepth = 3}) [] (mkLayer 0)
+            case resDepth of
+              Left (DictIncludeLimitExceeded _ _) -> pure ()
+              other -> assertFailure ("Expected DictIncludeLimitExceeded for depth limit, got: " <> show other)
+
+            -- 5. Invalid UTF-8 file returns DictUtf8Error cleanly instead of crashing
+            let badUtf8 = inDir </> "badutf8.dict"
+            BS.writeFile badUtf8 (BS.pack [0xff, 0xfe, 0x0a])
+            resUtf8 <- loadDictionary badUtf8
+            case resUtf8 of
+              Left (DictUtf8Error _ _) -> pure ()
+              other -> assertFailure ("Expected DictUtf8Error for invalid UTF-8 file, got: " <> show other)
     ]
 
 propertyTests :: TestTree

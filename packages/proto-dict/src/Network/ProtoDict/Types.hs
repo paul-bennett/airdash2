@@ -318,6 +318,14 @@ data DictError
   -- ^ One or more @BEGIN-VENDOR@ or @BEGIN-TLV@ blocks were not closed before EOF.
   | DictInvalidOid !FilePath !Text !OidPath
   -- ^ Attribute declaration carried an empty or malformed OID path.
+  | DictIncludeDisallowed !FilePath !FilePath !String
+  -- ^ @$INCLUDE@ directive was rejected (e.g., absolute path or root-directory escape): @(includer, target, reason)@.
+  | DictIncludeLimitExceeded !FilePath !String
+  -- ^ @$INCLUDE@ nesting depth or total file-load budget was exceeded: @(file, reason)@.
+  | DictIoError !FilePath !String
+  -- ^ Filesystem I/O failure while reading a dictionary file.
+  | DictUtf8Error !FilePath !String
+  -- ^ Dictionary file contained invalid UTF-8 bytes.
   deriving stock (Eq, Show)
 
 -- NOINLINE runtime helpers for fast, low-memory TH lifting under -O2.
