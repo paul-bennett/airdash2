@@ -4793,6 +4793,87 @@ liveIntegrationTests dict =
         assertBool "PredAttrEquals matches canonical IPv6" (evalPredicate dict sampleContext ipv6Pkt (PredAttrEquals "Framed-IPv6-Address" "2001:db8::1"))
         assertBool "PredAttrEquals matches expanded IPv6 equivalent" (evalPredicate dict sampleContext ipv6Pkt (PredAttrEquals "Framed-IPv6-Address" "2001:0db8:0000:0000:0000:0000:0000:0001"))
         assertBool "PredAttrEquals rejects non-matching IPv6" (not (evalPredicate dict sampleContext ipv6Pkt (PredAttrEquals "Framed-IPv6-Address" "2001:db8::2")))
+    , testCase "Issue #119: RadSec omits RFC 6066 literal IPv4/IPv6 SNI and validates X.509 IP SANs over 127.0.0.1 and ::1" $ do
+        -- 1. Pure literal-IP detection and TLS.ClientParams SNI behavior
+        parseLiteralIpBytes "127.0.0.1" @?= Just (BS.pack [127, 0, 0, 1])
+        parseLiteralIpBytes "::1" @?= Just (BS.replicate 15 0 <> BS.singleton 1)
+        parseLiteralIpBytes "[::1]" @?= Just (BS.replicate 15 0 <> BS.singleton 1)
+        parseLiteralIpBytes "radsec.example.com" @?= Nothing
+
+        Right pV4 <- buildClientTlsParams "127.0.0.1" 2083 Nothing
+        TLS.clientUseServerNameIndication pV4 @?= False
+        fst (TLS.clientServerIdentification pV4) @?= ""
+
+        Right pV6 <- buildClientTlsParams "::1" 2083 Nothing
+        TLS.clientUseServerNameIndication pV6 @?= False
+        fst (TLS.clientServerIdentification pV6) @?= ""
+
+        Right pDns <- buildClientTlsParams "::1" 2083 (Just (TlsConfig Nothing Nothing Nothing False False (Just "radsec.example.com")))
+        TLS.clientUseServerNameIndication pDns @?= True
+        fst (TLS.clientServerIdentification pDns) @?= "radsec.example.com"
+
+        -- 2. Live loopback RadSec over 127.0.0.1 and ::1 with IP SAN vs mismatched IP SAN vs explicit server_name
+        withSystemTempDirectory "airdash-119" $ \dir -> do
+          let caKey = dir </> "ca.key"
+              caCert = dir </> "ca.crt"
+              srvGoodKey = dir </> "srv-good.key"
+              srvGoodCsr = dir </> "srv-good.csr"
+              srvGoodCert = dir </> "srv-good.crt"
+              srvGoodExt = dir </> "srv-good.ext"
+              srvBadKey = dir </> "srv-bad.key"
+              srvBadCsr = dir </> "srv-bad.csr"
+              srvBadCert = dir </> "srv-bad.crt"
+              srvBadExt = dir </> "srv-bad.ext"
+          callProcess "openssl" ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", caKey, "-out", caCert, "-days", "1", "-subj", "/CN=test-ca-119"]
+          writeFile srvGoodExt "subjectAltName=IP:127.0.0.1,IP:::1,DNS:radsec.test\n"
+          callProcess "openssl" ["req", "-newkey", "rsa:2048", "-nodes", "-keyout", srvGoodKey, "-out", srvGoodCsr, "-subj", "/CN=radsec.test"]
+          callProcess "openssl" ["x509", "-req", "-in", srvGoodCsr, "-CA", caCert, "-CAkey", caKey, "-CAcreateserial", "-out", srvGoodCert, "-days", "1", "-extfile", srvGoodExt]
+          writeFile srvBadExt "subjectAltName=IP:192.0.2.99\n"
+          callProcess "openssl" ["req", "-newkey", "rsa:2048", "-nodes", "-keyout", srvBadKey, "-out", srvBadCsr, "-subj", "/CN=wrong.test"]
+          callProcess "openssl" ["x509", "-req", "-in", srvBadCsr, "-CA", caCert, "-CAkey", caKey, "-CAcreateserial", "-out", srvBadCert, "-days", "1", "-extfile", srvBadExt]
+
+          let radsecSec = SharedSecret "radsec"
+              runOneRadSec host certPath keyPath mSni = do
+                let srvTls = TlsConfig (Just certPath) (Just keyPath) Nothing False False Nothing
+                eLst <- startRadSecListener host 0 srvTls $ \_ raw ->
+                  case decodePacket raw of
+                    Right req -> pure (Just (encodePacket (mockReplyFor dict radsecSec False "ip-san-ok" req)))
+                    Left _ -> pure Nothing
+                (port, sock, worker) <- either (assertFailure . T.unpack) pure eLst
+                flip finally (Sock.close sock >> cancel worker) $ do
+                  let tgt =
+                        ClientTarget
+                          { ctHost = host
+                          , ctPort = port
+                          , ctSecret = radsecSec
+                          , ctTransport = TransportRadSec
+                          , ctTls = Just (TlsConfig Nothing Nothing (Just caCert) False False mSni)
+                          }
+                  sendClientRequest dict tgt (singleShotPolicy 2000) Nothing False AccessRequest [("User-Name", "alice")] (\_ _ -> pure ())
+
+          -- 2a. IPv4 literal 127.0.0.1 with matching IP SAN succeeds without server_name
+          eV4Ok <- runOneRadSec "127.0.0.1" srvGoodCert srvGoodKey Nothing
+          case eV4Ok of
+            Right r -> pktCode (cerResponse r) @?= AccessAccept
+            Left err -> assertFailure ("Expected IPv4 IP SAN verification to succeed, got: " <> T.unpack err)
+
+          -- 2b. IPv4 literal 127.0.0.1 with mismatched IP SAN MUST fail
+          eV4Bad <- runOneRadSec "127.0.0.1" srvBadCert srvBadKey Nothing
+          assertBool "Mismatched IPv4 IP SAN must be rejected" (either (const True) (const False) eV4Bad)
+
+          -- 2c. IPv6 literal ::1 with matching IP SAN, mismatched IP SAN, and explicit DNS server_name
+          eV6Ok <- runOneRadSec "::1" srvGoodCert srvGoodKey Nothing
+          case eV6Ok of
+            Right r -> pktCode (cerResponse r) @?= AccessAccept
+            Left err -> assertFailure ("Expected IPv6 ::1 IP SAN verification to succeed, got: " <> T.unpack err)
+
+          eV6Bad <- runOneRadSec "::1" srvBadCert srvBadKey Nothing
+          assertBool "Mismatched IPv6 ::1 IP SAN must be rejected" (either (const True) (const False) eV6Bad)
+
+          eV6Sni <- runOneRadSec "::1" srvGoodCert srvGoodKey (Just "radsec.test")
+          case eV6Sni of
+            Right r -> pktCode (cerResponse r) @?= AccessAccept
+            Left err -> assertFailure ("Expected IPv6 ::1 with explicit DNS server_name to succeed, got: " <> T.unpack err)
     ]
   where
     sendUdpOnceMaybe _ port wire =

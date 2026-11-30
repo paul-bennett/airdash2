@@ -13,6 +13,8 @@
 module Airdash.Transport.RadSec
   ( buildServerTlsParams
   , buildClientTlsParams
+  , parseLiteralIpBytes
+  , certMatchesIpSan
   , loadSystemCaStore
   , buildTlsManagerSettings
   , newTlsHttpManager
@@ -33,7 +35,9 @@ import Control.Concurrent.Async (Async, async)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Exception (IOException, SomeException, bracketOnError, catch, finally, mask_, onException, try)
 import Control.Monad (unless)
+import Data.Bits (shiftR)
 import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
 import Data.Default (def)
 import Data.IORef (atomicModifyIORef', newIORef)
@@ -44,6 +48,7 @@ import Data.X509.CertificateStore (CertificateStore, readCertificateStore)
 import Data.X509.Validation qualified as X509V
 import Network.HTTP.Client (Manager, ManagerSettings (..), defaultManagerSettings, newManager)
 import Network.HTTP.Client.Internal (makeConnection)
+import Network.Radius'.Types (IPv4 (..), IPv6 (..), parseIPv4, parseIPv6)
 import Network.Socket (AddrInfo (..), Socket, SocketType (..))
 import Network.Socket qualified as Sock
 import Network.TLS qualified as TLS
@@ -185,13 +190,89 @@ buildServerTlsParams cfg =
                   pure (Right params)
     _ -> pure (Left "RadSec listener requires tls.cert_file and tls.key_file")
 
+-- | Parse a literal IPv4 or IPv6 host string (including optional bracketed IPv6
+-- literals such as @"[::1]"@) into its raw 4-byte or 16-byte network-order
+-- octets matching X.509 'X509.AltNameIP'. Returns @Nothing@ for DNS hostnames.
+parseLiteralIpBytes :: String -> Maybe ByteString
+parseLiteralIpBytes rawHost =
+  let txt = T.strip (T.pack rawHost)
+   in case parseIPv4 txt of
+        Just (IPv4 w) ->
+          Just $
+            BS.pack
+              [ fromIntegral (shiftR w 24)
+              , fromIntegral (shiftR w 16)
+              , fromIntegral (shiftR w 8)
+              , fromIntegral w
+              ]
+        Nothing ->
+          case parseIPv6 txt of
+            Just (IPv6 bs) -> Just bs
+            Nothing -> Nothing
+
+-- | Check whether an X.509 certificate's @SubjectAlternativeName@ extension
+-- contains an @iPAddress@ ('X509.AltNameIP') entry matching the raw 4-byte
+-- IPv4 or 16-byte IPv6 network-order address octets.
+certMatchesIpSan :: ByteString -> X509.Certificate -> Bool
+certMatchesIpSan expectedIp cert =
+  case X509.extensionGetE (X509.certExtensions cert) :: Maybe (Either String X509.ExtSubjectAltName) of
+    Just (Right (X509.ExtSubjectAltName names)) ->
+      any
+        ( \case
+            X509.AltNameIP bs -> bs == expectedIp
+            _ -> False
+        )
+        names
+    _ -> False
+
+validateServerCertificateForIp ::
+  String ->
+  ByteString ->
+  CertificateStore ->
+  X509V.ValidationCache ->
+  X509V.ServiceID ->
+  X509.CertificateChain ->
+  IO [X509V.FailedReason]
+validateServerCertificateForIp host ipBytes store cache _sid chain@(X509.CertificateChain certs) = do
+  let checks =
+        X509V.defaultChecks
+          { X509V.checkFQHN = False
+          }
+  reasons <-
+    X509V.validate
+      X509.HashSHA256
+      X509V.defaultHooks
+      checks
+      store
+      cache
+      ("", "")
+      chain
+  let ipReasons =
+        case certs of
+          [] -> [X509V.EmptyChain]
+          (signedLeaf : _) ->
+            if certMatchesIpSan ipBytes (X509.getCertificate signedLeaf)
+              then []
+              else [X509V.NameMismatch host]
+  pure (reasons <> ipReasons)
+
 -- | Build TLS 1.2/1.3 'TLS.ClientParams' using optional client credentials (mTLS),
 -- custom CA store (falling back to 'loadSystemCaStore' when @ca_file@ is omitted),
 -- SNI override, and verification settings.
+--
+-- Per RFC 6066 §3, literal IPv4/IPv6 addresses are never sent in the TLS SNI
+-- extension; when connecting by literal IP without an explicit DNS @server_name@,
+-- peer certificates are verified against their X.509 @iPAddress@ SAN instead.
 buildClientTlsParams :: String -> Int -> Maybe TlsConfig -> IO (Either Text TLS.ClientParams)
 buildClientTlsParams host _port mCfg = do
   let cfg = maybe (TlsConfig Nothing Nothing Nothing False False Nothing) id mCfg
-      sni = maybe host id (tlsServerName cfg)
+      mExplicitSni = tlsServerName cfg
+      targetName = maybe host id mExplicitSni
+      mLiteralIp = parseLiteralIpBytes targetName
+      (sni, useSni) =
+        case mLiteralIp of
+          Just _ -> ("", False)
+          Nothing -> (targetName, not (null targetName))
   eCred <-
     case (tlsCertFile cfg, tlsKeyFile cfg) of
       (Just certPath, Just keyPath) ->
@@ -214,7 +295,10 @@ buildClientTlsParams host _port mCfg = do
                 if tlsInsecureSkipVerify cfg
                   then pure mempty
                   else loadSystemCaStore
-          let baseParams = TLS.defaultParamsClient sni ""
+          let baseParams =
+                (TLS.defaultParamsClient sni "")
+                  { TLS.clientUseServerNameIndication = useSni
+                  }
               shared =
                 (TLS.clientShared baseParams)
                   { TLS.sharedCAStore = caStore
@@ -225,12 +309,15 @@ buildClientTlsParams host _port mCfg = do
                   { TLS.supportedCiphers = TLSCipher.ciphersuite_strong
                   , TLS.supportedVersions = [TLS.TLS13, TLS.TLS12]
                   }
+              serverCertHook =
+                if tlsInsecureSkipVerify cfg
+                  then \_ _ _ _ -> pure []
+                  else case mLiteralIp of
+                    Just ipBytes -> validateServerCertificateForIp targetName ipBytes
+                    Nothing -> TLS.onServerCertificate (TLS.clientHooks baseParams)
               hooks =
                 (TLS.clientHooks baseParams)
-                  { TLS.onServerCertificate =
-                      if tlsInsecureSkipVerify cfg
-                        then \_ _ _ _ -> pure []
-                        else TLS.onServerCertificate (TLS.clientHooks baseParams)
+                  { TLS.onServerCertificate = serverCertHook
                   , TLS.onCertificateRequest = \_ -> pure clientCred
                   }
           pure $
