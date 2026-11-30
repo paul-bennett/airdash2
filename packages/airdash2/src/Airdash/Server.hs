@@ -40,7 +40,7 @@ module Airdash.Server
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, async, cancel)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, writeTVar)
-import Control.Exception (SomeException, catch, finally, onException)
+import Control.Exception (IOException, SomeException, catch, finally, mask, onException, try)
 import Control.Monad (when)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -451,11 +451,15 @@ startOneListener store dedup muxRt reg tel inFlightVar rateLimiter runner lc =
             }
    in case lcTransport lc of
         TransportUDP -> do
-          (p, s, w) <- startUdpListener (lcHost lc) (lcPort lc) handler
-          pure (Right (p, s, w, Nothing))
+          eRes <- try @IOException (startUdpListener (lcHost lc) (lcPort lc) handler)
+          pure $ case eRes of
+            Left ex -> Left ("UDP listener " <> lcName lc <> " failed to start: " <> T.pack (show ex))
+            Right (p, s, w) -> Right (p, s, w, Nothing)
         TransportTCP -> do
-          (p, s, w) <- startTcpListenerWithLimits (lcHost lc) (lcPort lc) getLimits handler
-          pure (Right (p, s, w, Nothing))
+          eRes <- try @IOException (startTcpListenerWithLimits (lcHost lc) (lcPort lc) getLimits handler)
+          pure $ case eRes of
+            Left ex -> Left ("TCP listener " <> lcName lc <> " failed to start: " <> T.pack (show ex))
+            Right (p, s, w) -> Right (p, s, w, Nothing)
         TransportRadSec ->
           case lcTls lc of
             Nothing -> pure (Left ("RadSec listener " <> lcName lc <> " missing tls configuration"))
@@ -465,7 +469,9 @@ startOneListener store dedup muxRt reg tel inFlightVar rateLimiter runner lc =
                 Left err -> pure (Left err)
                 Right initParams -> do
                   tlsVar <- newTVarIO initParams
-                  eStarted <- startRadSecListenerDynamic (lcHost lc) (lcPort lc) tlsVar getLimits handler
+                  eStarted <-
+                    startRadSecListenerDynamic (lcHost lc) (lcPort lc) tlsVar getLimits handler
+                      `catch` (\(ex :: IOException) -> pure (Left ("RadSec listener " <> lcName lc <> " failed to start: " <> T.pack (show ex))))
                   pure (fmap (\(p, s, w) -> (p, s, w, Just tlsVar)) eStarted)
 
 allowClientPacket :: RateLimiter -> SecurityConfig -> ClientId -> Word64 -> IO Bool
@@ -520,27 +526,26 @@ handleRawPacket ::
 handleRawPacket store dedup muxRt reg tel inFlightVar rateLimiter runner transport role peer raw = do
   rcfg <- readConfigStore store
   let maxInFlight = secMaxInFlightRequests (cfgSecurity (rcfgRaw rcfg))
-  (allowed, didAcquire) <-
-    if maxInFlight <= 0
-      then pure (True, False)
-      else atomically $ do
-        cur <- readTVar inFlightVar
-        if cur >= maxInFlight
-          then pure (False, False)
-          else do
-            writeTVar inFlightVar (cur + 1)
-            pure (True, True)
-  if not allowed
-    then do
-      recordCounter tel "airdash.packets.overloaded" 1 []
-      recordCounter tel "airdash.packets.dropped" 1 [("client", "unknown"), ("code", "unknown"), ("reason", "overloaded")]
-      pure Nothing
-    else do
-      recordUpDownCounter tel "airdash.server.inflight_requests" 1 []
-      handleRawPacketBody rcfg dedup muxRt reg tel rateLimiter runner transport role peer raw
-        `finally` do
-          recordUpDownCounter tel "airdash.server.inflight_requests" (-1) []
-          when didAcquire (atomically (modifyTVar' inFlightVar (\n -> max 0 (n - 1))))
+  mask $ \restore -> do
+    allowed <- atomically $ do
+      cur <- readTVar inFlightVar
+      if maxInFlight > 0 && cur >= maxInFlight
+        then pure False
+        else do
+          writeTVar inFlightVar (cur + 1)
+          pure True
+    if not allowed
+      then restore $ do
+        recordCounter tel "airdash.packets.overloaded" 1 []
+        recordCounter tel "airdash.packets.dropped" 1 [("client", "unknown"), ("code", "unknown"), ("reason", "overloaded")]
+        pure Nothing
+      else
+        ( do
+            recordUpDownCounter tel "airdash.server.inflight_requests" 1 []
+            restore (handleRawPacketBody rcfg dedup muxRt reg tel rateLimiter runner transport role peer raw)
+              `finally` recordUpDownCounter tel "airdash.server.inflight_requests" (-1) []
+        )
+          `finally` atomically (modifyTVar' inFlightVar (\n -> max 0 (n - 1)))
 
 handleRawPacketBody ::
   RuntimeConfig ->

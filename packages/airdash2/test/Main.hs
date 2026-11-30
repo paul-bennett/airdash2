@@ -3,11 +3,11 @@
 
 module Main (main) where
 
-import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (Async, async, cancel, mapConcurrently)
+import Control.Concurrent (newEmptyMVar, putMVar, readMVar, takeMVar, threadDelay, tryPutMVar)
+import Control.Concurrent.Async (Async, async, cancel, mapConcurrently, wait, withAsync)
 import Control.Concurrent.STM
 import Control.Exception (SomeException, bracket, catch, finally, onException, try)
-import Control.Monad (unless, when)
+import Control.Monad (forever, unless, when)
 import Data.Aeson qualified as Aeson
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -23,6 +23,7 @@ import Data.Time (UTCTime (..), fromGregorian, getCurrentTime)
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import Data.Word (Word32)
 import Data.X509 qualified as X509
+import GHC.Clock (getMonotonicTimeNSec)
 import Hedgehog
 import Hedgehog.Gen qualified as Gen
 import Hedgehog.Range qualified as Range
@@ -57,6 +58,7 @@ import Airdash.Telemetry.Types
 import Airdash.Transport
 import Airdash.Transport.RadSec
 import Airdash.Transport.Stream
+import Airdash.Transport.TCP (startTcpListenerWithLimits)
 import Airdash.Transport.UDP (sockAddrToPeer)
 import Airdash.Types
 
@@ -3953,6 +3955,159 @@ liveIntegrationTests dict =
         assertBool "::/0 rejects IPv4" (not (addressMatches "::/0" "192.0.2.1"))
         assertBool "* matches IPv4" (addressMatches "*" "192.0.2.1")
         assertBool "* matches IPv6" (addressMatches "*" "2001:db8::1")
+    , testCase "Issue #132: closes dead pool slots, enforces atomic pool cap & generation on retire/close, bounds dial/handshake timeouts, catches EADDRINUSE, and tracks activeConns across reload" $ do
+        -- 1. Dead stream slot reader EOF immediately triggers bsClose (no FD/thread leak)
+        eofCloseCount <- newTVarIO (0 :: Int)
+        eofPool <- newStreamClientPool 2 $ do
+          pure $
+            Right
+              ByteStream
+                { bsReadExact = \_ -> pure (Left "EOF")
+                , bsWriteAll = \_ -> pure ()
+                , bsClose = atomically (modifyTVar' eofCloseCount (+ 1))
+                , bsPeer = "mock-eof"
+                }
+        let mkDummyPkt pid =
+              pure (Packet AccessRequest pid (Authenticator (BS.replicate 16 0x11)) [])
+        _ <- sendViaStreamPool eofPool 200 mkDummyPkt
+        waitUntil 1000 ((>= 1) <$> readTVarIO eofCloseCount)
+        eofCloses <- readTVarIO eofCloseCount
+        assertEqual "dead stream slot must call bsClose exactly once" 1 eofCloses
+        closeStreamClientPool eofPool
+
+        -- 2. TOCTOU pool-cap enforcement: 8 concurrent callers with maxSlots=1 must never exceed 1 dial
+        dialCount <- newTVarIO (0 :: Int)
+        dialGate <- newEmptyMVar
+        capPool <- newStreamClientPool 1 $ do
+          atomically (modifyTVar' dialCount (+ 1))
+          readMVar dialGate
+          pure (Left "mock dial failed")
+        callers <- traverse (\_ -> async (sendViaStreamPool capPool 500 mkDummyPkt)) ([1 .. 8] :: [Int])
+        waitUntil 1000 ((>= 1) <$> readTVarIO dialCount)
+        threadDelay 40_000
+        dialsDuringFlight <- readTVarIO dialCount
+        assertEqual "concurrent callers must not overshoot maxSlots=1" 1 dialsDuringFlight
+        putMVar dialGate ()
+        _ <- traverse wait callers
+        closeStreamClientPool capPool
+
+        -- 3. Stale-slot rejection on closeStreamClientPool during in-flight dial
+        staleStarted <- newEmptyMVar
+        staleRelease <- newEmptyMVar
+        staleClosed <- newTVarIO (0 :: Int)
+        stalePool <- newStreamClientPool 1 $ do
+          _ <- tryPutMVar staleStarted ()
+          readMVar staleRelease
+          pure $
+            Right
+              ByteStream
+                { bsReadExact = \_ -> threadDelay 5_000_000 >> pure (Left "EOF")
+                , bsWriteAll = \_ -> pure ()
+                , bsClose = atomically (modifyTVar' staleClosed (+ 1))
+                , bsPeer = "mock-stale"
+                }
+        aStale <- async (sendViaStreamPool stalePool 1000 mkDummyPkt)
+        takeMVar staleStarted
+        closeStreamClientPool stalePool
+        putMVar staleRelease ()
+        eStaleRes <- wait aStale
+        case eStaleRes of
+          Left _ -> pure ()
+          Right p -> assertFailure ("Expected stale dial after close to fail, got: " <> show p)
+        waitUntil 1000 ((>= 1) <$> readTVarIO staleClosed)
+        staleCloses <- readTVarIO staleClosed
+        assertEqual "stale dialed slot must be closed immediately" 1 staleCloses
+        staleCount <- streamPoolSlotCount stalePool
+        assertEqual "closed pool must have 0 slots" 0 staleCount
+
+        -- 4. Client RadSec handshake timeout bounds stalled TLS peer
+        let tcpHints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Stream}
+        aiSink <- resolveAddrOne tcpHints "127.0.0.1" "0"
+        bracket (Sock.openSocket aiSink) Sock.close $ \sinkSock -> do
+          Sock.setSocketOption sinkSock Sock.ReuseAddr 1
+          Sock.bind sinkSock (addrAddress aiSink)
+          Sock.listen sinkSock 16
+          sinkPort <- fromIntegral <$> Sock.socketPort sinkSock
+          acceptedRef <- newTVarIO ([] :: [Socket])
+          withAsync
+            ( forever $ do
+                (cs, _) <- Sock.accept sinkSock
+                atomically (modifyTVar' acceptedRef (cs :))
+            )
+            $ \_ -> do
+              let target =
+                    ClientTarget
+                      { ctHost = "127.0.0.1"
+                      , ctPort = sinkPort
+                      , ctSecret = SharedSecret "radsec"
+                      , ctTransport = TransportRadSec
+                      , ctTls = Just (TlsConfig Nothing Nothing Nothing False True Nothing)
+                      }
+              t0 <- getMonotonicTimeNSec
+              eTimed <- sendClientRequest dict target (singleShotPolicy 200) Nothing False AccessRequest [] (\_ _ -> pure ())
+              t1 <- getMonotonicTimeNSec
+              let elapsedMs = fromIntegral (t1 - t0) / (1_000_000 :: Double)
+              case eTimed of
+                Left _ -> pure ()
+                Right r -> assertFailure ("Expected stalled RadSec handshake to time out, got: " <> show r)
+              assertBool ("Stalled RadSec handshake should time out promptly (<1500ms), took " <> show elapsedMs) (elapsedMs < 1500)
+              conns <- readTVarIO acceptedRef
+              mapM_ (\s -> Sock.close s `catch` (\(_ :: SomeException) -> pure ())) conns
+
+        -- 5. EADDRINUSE on 2nd listener returns Left cleanly without throwing IOException
+        bracket (Sock.openSocket aiSink) Sock.close $ \busySock -> do
+          Sock.setSocketOption busySock Sock.ReuseAddr 1
+          Sock.bind busySock (addrAddress aiSink)
+          Sock.listen busySock 8
+          busyPort <- fromIntegral <$> Sock.socketPort busySock
+          let cfgBusy =
+                AirdashConfig
+                  { cfgDictionaries = []
+                  , cfgListeners =
+                      [ ListenerConfig "udp-ok" "127.0.0.1" 0 TransportUDP RoleAuth Nothing
+                      , ListenerConfig "tcp-busy" "127.0.0.1" busyPort TransportTCP RoleAuth Nothing
+                      ]
+                  , cfgClients = [ClientDef (ClientId "c1") "c1" "127.0.0.1/32" (SharedSecret "testing123")]
+                  , cfgUpstreams = []
+                  , cfgBackends = []
+                  , cfgRoutes = []
+                  , cfgDedup = DedupConfig 4 5 64
+                  , cfgStatePin = StatePinConfig 4 60 64
+                  , cfgSecurity = defaultSecurityConfig
+                  , cfgTelemetry = defaultTelemetryConfig
+                  }
+          eSrv <- startServer cfgBusy Nothing
+          case eSrv of
+            Left err -> assertBool ("Expected bind failure message, got: " <> T.unpack err) ("failed to start" `T.isInfixOf` err)
+            Right h -> stopServer h >> assertFailure "Expected startServer to fail cleanly on EADDRINUSE"
+
+        -- 6. Reloading max_tcp_connections from 0 (unlimited) to 1 counts pre-existing connections
+        maxConnsVar <- newTVarIO (0 :: Int)
+        rejectedVar <- newTVarIO ([] :: [Text])
+        let dynLimits = do
+              mc <- readTVarIO maxConnsVar
+              pure
+                defaultStreamListenerLimits
+                  { sllMaxConnections = mc
+                  , sllReadTimeoutMs = 5000
+                  , sllOnConnRejected = \r -> atomically (modifyTVar' rejectedVar (<> [r]))
+                  }
+        (tcpPort, tcpSock, tcpWorker) <- startTcpListenerWithLimits "127.0.0.1" 0 dynLimits (\_ _ -> pure Nothing)
+        bracket
+          (pure ())
+          (\_ -> Sock.close tcpSock >> cancel tcpWorker)
+          $ \_ -> do
+            aiClient <- resolveAddrOne (Sock.defaultHints {addrSocketType = Stream}) "127.0.0.1" (show tcpPort)
+            bracket (Sock.openSocket aiClient) Sock.close $ \c1 -> do
+              Sock.connect c1 (addrAddress aiClient)
+              threadDelay 50_000
+              -- Now tighten limit from 0 -> 1 while c1 is already open
+              atomically (writeTVar maxConnsVar 1)
+              bracket (Sock.openSocket aiClient) Sock.close $ \c2 -> do
+                Sock.connect c2 (addrAddress aiClient)
+                waitUntil 1000 (("max_connections" `elem`) <$> readTVarIO rejectedVar)
+                rejs <- readTVarIO rejectedVar
+                assertBool ("Expected 2nd connection rejected after 0->1 reload, got: " <> show rejs) ("max_connections" `elem` rejs)
     ]
   where
     sendUdpOnceMaybe _ port wire =

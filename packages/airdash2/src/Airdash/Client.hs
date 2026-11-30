@@ -30,7 +30,7 @@ module Airdash.Client
   , sendClientRequest
   ) where
 
-import Control.Exception (SomeException, bracket, catch, try)
+import Control.Exception (SomeException, bracket, bracketOnError, catch, try)
 import Data.Aeson (encode, object, (.=))
 import Data.Bits ((.|.))
 import Data.ByteString (ByteString)
@@ -51,7 +51,7 @@ import System.Timeout (timeout)
 import Text.Printf (printf)
 import Text.Read (readMaybe)
 import Airdash.Retransmit
-import Airdash.Transport.RadSec (buildClientTlsParams, connectRadSec)
+import Airdash.Transport.RadSec (buildClientTlsParams, connectRadSecWithTimeout)
 import Airdash.Transport.Stream (ByteStream (..), recvFramedRadius, sendFramedRadius, socketToByteStream)
 import Airdash.Types (TlsConfig (..), TransportKind (..))
 
@@ -453,37 +453,57 @@ recvMatchingUdp sock expectedId deadlineNs = go
                 _ -> go
 
 openTcpStream :: ClientTarget -> IO (Either Text ByteStream)
-openTcpStream target = do
+openTcpStream = openTcpStreamWithTimeout 10000
+
+openTcpStreamWithTimeout :: Int -> ClientTarget -> IO (Either Text ByteStream)
+openTcpStreamWithTimeout connectTimeoutMs target = do
   let hints = Sock.defaultHints {addrSocketType = Stream}
+      closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
   eRes <- try $ do
     addrs <- Sock.getAddrInfo (Just hints) (Just (ctHost target)) (Just (show (ctPort target)))
     case addrs of
       [] -> ioError (userError ("No address resolved for " <> ctHost target))
-      (ai : _) -> do
-        sock <- Sock.openSocket ai
-        Sock.setSocketOption sock Sock.NoDelay 1 `catch` (\(_ :: SomeException) -> pure ())
-        Sock.connect sock (addrAddress ai)
-        socketToByteStream sock (T.pack (ctHost target))
+      (ai : _) ->
+        bracketOnError (Sock.openSocket ai) closeQuietly $ \sock -> do
+          Sock.setSocketOption sock Sock.NoDelay 1 `catch` (\(_ :: SomeException) -> pure ())
+          if connectTimeoutMs <= 0
+            then Sock.connect sock (addrAddress ai)
+            else do
+              mConn <- timeout (connectTimeoutMs * 1000) (Sock.connect sock (addrAddress ai))
+              case mConn of
+                Just () -> pure ()
+                Nothing -> ioError (userError "TCP connect timed out")
+          socketToByteStream sock (T.pack (ctHost target))
   pure $ case eRes of
     Left (ex :: SomeException) -> Left ("TCP connect failed: " <> T.pack (show ex))
     Right bs -> Right bs
 
 openRadSecStream :: ClientTarget -> IO (Either Text ByteStream)
-openRadSecStream target = do
+openRadSecStream = openRadSecStreamWithTimeout 10000
+
+openRadSecStreamWithTimeout :: Int -> ClientTarget -> IO (Either Text ByteStream)
+openRadSecStreamWithTimeout connectTimeoutMs target = do
   eParams <- buildClientTlsParams (ctHost target) (ctPort target) (ctTls target)
   case eParams of
     Left err -> pure (Left err)
     Right tlsParams -> do
       let hints = Sock.defaultHints {addrSocketType = Stream}
+          closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
       eRes <- try $ do
         addrs <- Sock.getAddrInfo (Just hints) (Just (ctHost target)) (Just (show (ctPort target)))
         case addrs of
           [] -> ioError (userError ("No address resolved for " <> ctHost target))
-          (ai : _) -> do
-            sock <- Sock.openSocket ai
-            Sock.setSocketOption sock Sock.NoDelay 1 `catch` (\(_ :: SomeException) -> pure ())
-            Sock.connect sock (addrAddress ai)
-            connectRadSec tlsParams sock (T.pack (ctHost target))
+          (ai : _) ->
+            bracketOnError (Sock.openSocket ai) closeQuietly $ \sock -> do
+              Sock.setSocketOption sock Sock.NoDelay 1 `catch` (\(_ :: SomeException) -> pure ())
+              if connectTimeoutMs <= 0
+                then Sock.connect sock (addrAddress ai)
+                else do
+                  mConn <- timeout (connectTimeoutMs * 1000) (Sock.connect sock (addrAddress ai))
+                  case mConn of
+                    Just () -> pure ()
+                    Nothing -> ioError (userError "RadSec TCP connect timed out")
+              connectRadSecWithTimeout connectTimeoutMs tlsParams sock (T.pack (ctHost target))
       pure $ case eRes of
         Left (ex :: SomeException) -> Left ("RadSec connect failed: " <> T.pack (show ex))
         Right bs -> Right bs
@@ -520,12 +540,12 @@ sendStreamClient target policy reqPkt onAttempt openFn = do
                 Left err -> loop startNs (attempt + 1) plannedMs (Just err)
 
     tryOnce waitMs = do
-      eConn <- openFn target
-      case eConn of
-        Left err -> pure (Left err)
-        Right bs ->
-          bracket (pure bs) (\s -> bsClose s `catch` (\(_ :: SomeException) -> pure ())) $ \s -> do
-            mRes <- timeout (waitMs * 1000) $ do
+      mRes <- timeout (max 50 waitMs * 1000) $ do
+        eConn <- openFn target
+        case eConn of
+          Left err -> pure (Left err)
+          Right bs ->
+            bracket (pure bs) (\s -> bsClose s `catch` (\(_ :: SomeException) -> pure ())) $ \s -> do
               sendFramedRadius s wire
               eRaw <- recvFramedRadius s
               case eRaw of
@@ -534,9 +554,9 @@ sendStreamClient target policy reqPkt onAttempt openFn = do
                   case decodePacket raw of
                     Left err -> pure (Left ("Invalid RADIUS response: " <> T.pack (show err)))
                     Right pkt -> pure (Right pkt)
-            pure $ case mRes of
-              Nothing -> Left "Stream response timed out"
-              Just res -> res
+      pure $ case mRes of
+        Nothing -> Left "Stream request timed out"
+        Just res -> res
 
 -- | Pretty-print a RADIUS response packet, verification status, RTT, and decoded AVPs.
 formatResponseText ::

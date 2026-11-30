@@ -46,9 +46,11 @@ module Airdash.Transport.Stream
   , streamPoolSlotCount
   ) where
 
-import Control.Concurrent.Async (Async, async, cancel, withAsync)
+import Control.Concurrent (myThreadId)
+import Control.Concurrent.Async (Async, async, asyncWithUnmask, asyncThreadId, cancel, withAsync)
 import Control.Concurrent.STM
-import Control.Exception (SomeException, bracket, catch, finally, try)
+import Control.Exception (SomeException, bracket, catch, finally, mask, mask_, onException, try)
+import Control.Monad (unless)
 import Data.Bits (clearBit, countTrailingZeros, setBit)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -119,13 +121,17 @@ mkBufferedByteStream recvChunk sendBytes closeAct peer = do
       , bsPeer = peer
       }
 
--- | Wrap a connected TCP 'Socket' as a buffered 't:ByteStream'.
+-- | Wrap a connected TCP 'Socket' as a buffered 't:ByteStream' with idempotent close.
 socketToByteStream :: Socket -> Text -> IO ByteStream
-socketToByteStream sock peer =
+socketToByteStream sock peer = do
+  closedRef <- newIORef False
+  let closeOnce = do
+        already <- atomicModifyIORef' closedRef (\c -> (True, c))
+        unless already (Sock.close sock `catch` (\(_ :: SomeException) -> pure ()))
   mkBufferedByteStream
     (SB.recv sock 4096)
     (SB.sendAll sock)
-    (Sock.close sock `catch` (\(_ :: SomeException) -> pure ()))
+    closeOnce
     peer
 
 -- | Read one exact length-framed RADIUS packet per RFC 6613 §2.5 / RFC 6614 §3.4.
@@ -181,38 +187,52 @@ defaultStreamListenerLimits =
 data ConnRegistry = ConnRegistry
   { crNextId :: !(TVar Int)
   , crActive :: !(TVar (IntMap (Socket, Async ())))
+  , crClosed :: !(TVar Bool)
   }
 
 -- | Create an empty 't:ConnRegistry' for tracking accepted stream connections.
 newConnRegistry :: IO ConnRegistry
-newConnRegistry = ConnRegistry <$> newTVarIO 0 <*> newTVarIO IntMap.empty
+newConnRegistry = ConnRegistry <$> newTVarIO 0 <*> newTVarIO IntMap.empty <*> newTVarIO False
 
 -- | Spawn an async connection handler registered in 't:ConnRegistry', ensuring the
--- socket is always closed and deregistered when the handler terminates.
+-- socket is always closed and deregistered when the handler terminates, even under
+-- asynchronous exceptions or concurrent registry shutdown.
 spawnTrackedConn :: ConnRegistry -> Socket -> IO () -> IO ()
-spawnTrackedConn reg sock action = do
+spawnTrackedConn reg sock action = mask_ $ do
   cid <- atomically $ do
     i <- readTVar (crNextId reg)
     writeTVar (crNextId reg) (i + 1)
     pure i
   doneVar <- newTVarIO False
   a <-
-    async $
-      action `finally` do
+    asyncWithUnmask $ \restore ->
+      restore action `finally` do
         atomically $ do
           writeTVar doneVar True
           modifyTVar' (crActive reg) (IntMap.delete cid)
         Sock.close sock `catch` (\(_ :: SomeException) -> pure ())
-  atomically $ do
+  shouldCancel <- atomically $ do
     finished <- readTVar doneVar
+    closed <- readTVar (crClosed reg)
     if finished
-      then pure ()
-      else modifyTVar' (crActive reg) (IntMap.insert cid (sock, a))
+      then pure False
+      else
+        if closed
+          then pure True
+          else do
+            modifyTVar' (crActive reg) (IntMap.insert cid (sock, a))
+            pure False
+  if shouldCancel
+    then do
+      Sock.close sock `catch` (\(_ :: SomeException) -> pure ())
+      cancel a `catch` (\(_ :: SomeException) -> pure ())
+    else pure ()
 
 -- | Close all tracked peer sockets and cancel their handler asyncs during listener shutdown.
 closeAllTrackedConns :: ConnRegistry -> IO ()
 closeAllTrackedConns reg = do
   conns <- atomically $ do
+    writeTVar (crClosed reg) True
     m <- readTVar (crActive reg)
     writeTVar (crActive reg) IntMap.empty
     pure (IntMap.elems m)
@@ -315,59 +335,68 @@ runStreamServerLoopWithTimeouts readTimeoutMs writeTimeoutMs stream handlePacket
           case ePkt of
             Left _ -> pure ()
             Right raw -> do
-              admitted <- waitForSlot inFlightVar stalledVar
-              if not admitted
-                then pure ()
-                else do
-                  hid <- atomically $ do
-                    i <- readTVar nextHandlerId
-                    writeTVar nextHandlerId (i + 1)
-                    pure i
-                  doneVar <- newTVarIO False
-                  a <-
-                    async $
-                      ( do
-                          mReply <- handlePacket raw `catch` (\(_ :: SomeException) -> pure Nothing)
-                          case mReply of
-                            Nothing -> pure ()
-                            Just replyBytes -> do
-                              enqueued <- atomically $ do
-                                isStalled <- readTVar stalledVar
-                                if isStalled
-                                  then pure False
-                                  else do
-                                    full <- isFullTBQueue writeQ
-                                    if full
-                                      then do
-                                        writeTVar stalledVar True
-                                        pure False
-                                      else do
-                                        writeTBQueue writeQ replyBytes
-                                        pure True
-                              if enqueued
-                                then pure ()
-                                else bsClose stream `catch` (\(_ :: SomeException) -> pure ())
-                      )
-                        `finally` atomically
-                          ( do
-                              writeTVar doneVar True
-                              modifyTVar' handlersVar (IntMap.delete hid)
-                              modifyTVar' inFlightVar (\c -> max 0 (c - 1))
-                          )
-                  shouldCancel <- atomically $ do
-                    finished <- readTVar doneVar
-                    isStalled <- readTVar stalledVar
-                    if finished
-                      then pure False
-                      else
-                        if isStalled
-                          then pure True
-                          else do
-                            modifyTVar' handlersVar (IntMap.insert hid a)
-                            pure False
-                  if shouldCancel
-                    then cancel a `catch` (\(_ :: SomeException) -> pure ())
-                    else readerLoop writeQ inFlightVar stalledVar nextHandlerId handlersVar
+              mSpawned <- mask $ \restore -> do
+                admitted <- restore (waitForSlot inFlightVar stalledVar)
+                if not admitted
+                  then pure Nothing
+                  else
+                    ( do
+                        hid <- atomically $ do
+                          i <- readTVar nextHandlerId
+                          writeTVar nextHandlerId (i + 1)
+                          pure i
+                        doneVar <- newTVarIO False
+                        a <-
+                          asyncWithUnmask $ \restoreChild ->
+                            ( restoreChild $ do
+                                mReply <- handlePacket raw `catch` (\(_ :: SomeException) -> pure Nothing)
+                                case mReply of
+                                  Nothing -> pure ()
+                                  Just replyBytes -> do
+                                    enqueued <- atomically $ do
+                                      isStalled <- readTVar stalledVar
+                                      if isStalled
+                                        then pure False
+                                        else do
+                                          full <- isFullTBQueue writeQ
+                                          if full
+                                            then do
+                                              writeTVar stalledVar True
+                                              pure False
+                                            else do
+                                              writeTBQueue writeQ replyBytes
+                                              pure True
+                                    if enqueued
+                                      then pure ()
+                                      else bsClose stream `catch` (\(_ :: SomeException) -> pure ())
+                            )
+                              `finally` atomically
+                                ( do
+                                    writeTVar doneVar True
+                                    modifyTVar' handlersVar (IntMap.delete hid)
+                                    modifyTVar' inFlightVar (\c -> max 0 (c - 1))
+                                )
+                        shouldCancel <- atomically $ do
+                          finished <- readTVar doneVar
+                          isStalled <- readTVar stalledVar
+                          if finished
+                            then pure False
+                            else
+                              if isStalled
+                                then pure True
+                                else do
+                                  modifyTVar' handlersVar (IntMap.insert hid a)
+                                  pure False
+                        if shouldCancel
+                          then do
+                            cancel a `catch` (\(_ :: SomeException) -> pure ())
+                            pure Nothing
+                          else pure (Just ())
+                    )
+                      `onException` atomically (modifyTVar' inFlightVar (\c -> max 0 (c - 1)))
+              case mSpawned of
+                Nothing -> pure ()
+                Just () -> readerLoop writeQ inFlightVar stalledVar nextHandlerId handlersVar
 
 -- O(1) 256-slot Packet ID bitmask allocator (bit=1 free, bit=0 in-use)
 
@@ -423,6 +452,9 @@ data StreamClientPool = StreamClientPool
   { scpOpenStream :: IO (Either Text ByteStream)
   , scpMaxSlots :: !Int
   , scpSlots :: !(TVar [StreamSlot])
+  , scpPendingDials :: !(TVar Int)
+  , scpGeneration :: !(TVar Word64)
+  , scpClosed :: !(TVar Bool)
   , scpOnDrop :: !(Text -> IO ())
   }
 
@@ -436,11 +468,17 @@ newStreamClientPool maxSlots openAct =
 newStreamClientPoolWithDropHook :: Int -> (Text -> IO ()) -> IO (Either Text ByteStream) -> IO StreamClientPool
 newStreamClientPoolWithDropHook maxSlots onDrop openAct = do
   slotsVar <- newTVarIO []
+  pendingVar <- newTVarIO 0
+  genVar <- newTVarIO 0
+  closedVar <- newTVarIO False
   pure
     StreamClientPool
       { scpOpenStream = openAct
       , scpMaxSlots = max 1 maxSlots
       , scpSlots = slotsVar
+      , scpPendingDials = pendingVar
+      , scpGeneration = genVar
+      , scpClosed = closedVar
       , scpOnDrop = onDrop
       }
 
@@ -448,6 +486,8 @@ newStreamClientPoolWithDropHook maxSlots onDrop openAct = do
 closeStreamClientPool :: StreamClientPool -> IO ()
 closeStreamClientPool pool = do
   slots <- atomically $ do
+    writeTVar (scpClosed pool) True
+    modifyTVar' (scpGeneration pool) (+ 1)
     ss <- readTVar (scpSlots pool)
     writeTVar (scpSlots pool) []
     pure ss
@@ -460,6 +500,7 @@ closeStreamClientPool pool = do
 retireStreamPoolSlots :: StreamClientPool -> IO ()
 retireStreamPoolSlots pool = do
   slots <- atomically $ do
+    modifyTVar' (scpGeneration pool) (+ 1)
     ss <- readTVar (scpSlots pool)
     writeTVar (scpSlots pool) []
     pure ss
@@ -487,8 +528,11 @@ closeStreamSlot :: StreamSlot -> IO ()
 closeStreamSlot slot = do
   atomically $ writeTVar (ssAlive slot) False
   failAllPending slot "stream slot closed"
-  mapM_ cancel (ssWorkers slot)
   ssClose slot `catch` (\(_ :: SomeException) -> pure ())
+  selfTid <- myThreadId
+  mapM_
+    (\w -> unless (asyncThreadId w == selfTid) (cancel w `catch` (\(_ :: SomeException) -> pure ())))
+    (ssWorkers slot)
 
 failAllPending :: StreamSlot -> Text -> IO ()
 failAllPending slot reason = do
@@ -510,24 +554,32 @@ sendViaStreamPool ::
   (PacketId -> IO Packet) ->
   IO (Either Text Packet)
 sendViaStreamPool pool timeoutMs buildPkt = do
-  eLease <- acquireSlotAndId pool
+  let boundedMs = max 50 timeoutMs
+  eLease <- acquireSlotAndIdWithTimeout pool boundedMs 1
   case eLease of
     Left err -> pure (Left err)
     Right (slot, pid, respVar) ->
       bracket (pure ()) (\_ -> releaseSlotId slot pid) $ \_ -> do
         pkt <- buildPkt pid
         let wire = encodePacket pkt
-        eSend <- try $ do
-          ok <- readTVarIO (ssAlive slot)
-          if ok
-            then atomically (writeTBQueue (ssWriteQ slot) wire)
-            else ioError (userError "stream slot disconnected")
-        case eSend of
-          Left (ex :: SomeException) -> do
-            markSlotDead pool slot ("Stream send failed: " <> T.pack (show ex))
-            pure (Left ("Stream send failed: " <> T.pack (show ex)))
-          Right () -> do
-            mResp <- timeout (max 50 timeoutMs * 1000) (atomically (takeTMVar respVar))
+        mQueued <-
+          timeout (boundedMs * 1000) $
+            atomically $ do
+              ok <- readTVar (ssAlive slot)
+              if not ok
+                then pure False
+                else do
+                  writeTBQueue (ssWriteQ slot) wire
+                  pure True
+        case mQueued of
+          Nothing -> do
+            markSlotDead pool slot "Stream write queue timed out"
+            pure (Left "Stream send timed out (write queue full)")
+          Just False -> do
+            markSlotDead pool slot "stream slot disconnected"
+            pure (Left "Stream send failed: stream slot disconnected")
+          Just True -> do
+            mResp <- timeout (boundedMs * 1000) (atomically (takeTMVar respVar))
             case mResp of
               Nothing -> pure (Left "Stream upstream timed out")
               Just res -> pure res
@@ -564,33 +616,95 @@ sendViaStreamPoolWithRetransmit pool policy onAttempt buildPkt = do
                 Right pkt -> pure (Right (pkt, attempt - 1))
                 Left err -> loop startNs (attempt + 1) plannedMs (Just err)
 
-acquireSlotAndId ::
+data StreamAcquireStep
+  = StreamAcquired !(StreamSlot, PacketId, TMVar (Either Text Packet)) ![StreamSlot]
+  | StreamPoolClosed ![StreamSlot]
+  | StreamPoolExhausted ![StreamSlot]
+  | StreamShouldDial !Word64 ![StreamSlot]
+
+acquireSlotAndIdWithTimeout ::
   StreamClientPool ->
+  Int ->
+  Int ->
   IO (Either Text (StreamSlot, PacketId, TMVar (Either Text Packet)))
-acquireSlotAndId pool = do
-  mExisting <- atomically $ readTVar (scpSlots pool) >>= tryAllocExisting
-  case mExisting of
-    Just lease -> pure (Right lease)
-    Nothing -> do
-      aliveCount <- atomically $ do
-        ss <- readTVar (scpSlots pool)
-        alive <- filterMAlive ss
-        writeTVar (scpSlots pool) alive
-        pure (length alive)
-      if aliveCount >= scpMaxSlots pool
-        then pure (Left ("Stream pool exhausted (max=" <> T.pack (show (scpMaxSlots pool)) <> ")"))
-        else do
-          eStream <- scpOpenStream pool
-          case eStream of
-            Left err -> pure (Left err)
-            Right bs -> do
-              slot <- buildStreamSlot bs (scpOnDrop pool)
-              mLease <- atomically $ do
-                modifyTVar' (scpSlots pool) (<> [slot])
-                tryAllocOne slot
-              case mLease of
-                Just lease -> pure (Right lease)
-                Nothing -> pure (Left "Failed to allocate ID on new stream slot")
+acquireSlotAndIdWithTimeout pool dialTimeoutMs retriesLeft = mask $ \restore -> do
+  step <- atomically $ do
+    closed <- readTVar (scpClosed pool)
+    ss <- readTVar (scpSlots pool)
+    (alive, dead) <- partitionMAlive ss
+    writeTVar (scpSlots pool) alive
+    if closed
+      then pure (StreamPoolClosed dead)
+      else do
+        mExisting <- tryAllocExisting alive
+        case mExisting of
+          Just lease -> pure (StreamAcquired lease dead)
+          Nothing -> do
+            pending <- readTVar (scpPendingDials pool)
+            if length alive + pending >= scpMaxSlots pool
+              then pure (StreamPoolExhausted dead)
+              else do
+                writeTVar (scpPendingDials pool) (pending + 1)
+                gen <- readTVar (scpGeneration pool)
+                pure (StreamShouldDial gen dead)
+  case step of
+    StreamAcquired lease dead -> do
+      mapM_ closeStreamSlot dead
+      pure (Right lease)
+    StreamPoolClosed dead -> do
+      mapM_ closeStreamSlot dead
+      pure (Left "Stream pool closed")
+    StreamPoolExhausted dead -> do
+      mapM_ closeStreamSlot dead
+      pure (Left ("Stream pool exhausted (max=" <> T.pack (show (scpMaxSlots pool)) <> ")"))
+    StreamShouldDial gen dead -> do
+      mapM_ closeStreamSlot dead
+      eDialOutcome <-
+        ( do
+            eStreamRes <-
+              try @SomeException $
+                timeout (max 50 dialTimeoutMs * 1000) (restore (scpOpenStream pool))
+            case eStreamRes of
+              Left ex -> pure (Left ("Stream dial failed: " <> T.pack (show ex)))
+              Right Nothing -> pure (Left "Stream dial timed out")
+              Right (Just (Left err)) -> pure (Left err)
+              Right (Just (Right bs)) -> do
+                slot <- buildStreamSlot bs (scpOnDrop pool)
+                mInsert <- atomically $ do
+                  closed <- readTVar (scpClosed pool)
+                  curGen <- readTVar (scpGeneration pool)
+                  if closed
+                    then pure (Left True)
+                    else
+                      if curGen /= gen
+                        then pure (Left False)
+                        else do
+                          modifyTVar' (scpSlots pool) (<> [slot])
+                          mLease <- tryAllocOne slot
+                          pure (Right mLease)
+                case mInsert of
+                  Right (Just lease) -> pure (Right (Just lease))
+                  Right Nothing -> do
+                    closeStreamSlot slot
+                    pure (Left "Failed to allocate ID on new stream slot")
+                  Left True -> do
+                    closeStreamSlot slot
+                    pure (Left "Stream pool closed during dial")
+                  Left False -> do
+                    closeStreamSlot slot
+                    pure (Right Nothing)
+          )
+          `finally` atomically (modifyTVar' (scpPendingDials pool) (\n -> max 0 (n - 1)))
+      case eDialOutcome of
+        Left err -> pure (Left err)
+        Right (Just lease) -> pure (Right lease)
+        Right Nothing ->
+          if retriesLeft > 0
+            then restore (acquireSlotAndIdWithTimeout pool dialTimeoutMs (retriesLeft - 1))
+            else pure (Left "Stream pool rotated during dial")
+
+defaultUpstreamSlotWriteTimeoutMs :: Int
+defaultUpstreamSlotWriteTimeoutMs = 10000
 
 buildStreamSlot :: ByteStream -> (Text -> IO ()) -> IO StreamSlot
 buildStreamSlot bs onDrop = do
@@ -598,38 +712,63 @@ buildStreamSlot bs onDrop = do
   pendVar <- newTVarIO IntMap.empty
   aliveVar <- newTVarIO True
   writeQ <- newTBQueueIO 1024
-  writer <- async (writerLoop bs writeQ aliveVar)
-  reader <- async (readerLoop bs pendVar aliveVar)
+  closedRef <- newIORef False
+  let closeOnce = do
+        already <- atomicModifyIORef' closedRef (\c -> (True, c))
+        unless already (bsClose bs `catch` (\(_ :: SomeException) -> pure ()))
+  writer <- async (writerLoop bs writeQ pendVar aliveVar closeOnce)
+  reader <- async (readerLoop bs pendVar aliveVar closeOnce)
   pure
     StreamSlot
       { ssFreeIds = freeVar
       , ssPending = pendVar
       , ssAlive = aliveVar
       , ssWriteQ = writeQ
-      , ssClose = bsClose bs
+      , ssClose = closeOnce
       , ssWorkers = [writer, reader]
       }
   where
-    writerLoop s q alive =
-      go `catch` (\(_ :: SomeException) -> atomically (writeTVar alive False))
+    failPendingWith pend reason = do
+      ws <- atomically $ do
+        m <- readTVar pend
+        writeTVar pend IntMap.empty
+        pure (IntMap.elems m)
+      mapM_ (\mv -> atomically (voidTryPut mv (Left reason))) ws
+
+    writerLoop s q pend alive closeOnce =
+      (go `catch` (\(_ :: SomeException) -> pure ()))
+        `finally` do
+          atomically (writeTVar alive False)
+          failPendingWith pend "Stream writer closed"
+          closeOnce
       where
         go = do
-          chunk <- atomically (readTBQueue q)
-          sendFramedRadius s chunk
-          go
+          mChunk <- atomically $ do
+            ok <- readTVar alive
+            if not ok
+              then pure Nothing
+              else Just <$> readTBQueue q
+          case mChunk of
+            Nothing -> pure ()
+            Just chunk -> do
+              mSent <- timeout (defaultUpstreamSlotWriteTimeoutMs * 1000) (sendFramedRadius s chunk)
+              case mSent of
+                Nothing -> pure ()
+                Just () -> go
 
-    readerLoop s pend alive = go
+    readerLoop s pend alive closeOnce =
+      go
+        `finally` do
+          atomically (writeTVar alive False)
+          failPendingWith pend "Stream reader closed"
+          closeOnce
       where
         go = do
           eRaw <- recvFramedRadius s `catch` (\(ex :: SomeException) -> pure (Left (T.pack (show ex))))
           case eRaw of
             Left err -> do
-              atomically $ writeTVar alive False
-              ws <- atomically $ do
-                m <- readTVar pend
-                writeTVar pend IntMap.empty
-                pure (IntMap.elems m)
-              mapM_ (\mv -> atomically (voidTryPut mv (Left ("Stream closed: " <> err)))) ws
+              atomically (writeTVar alive False)
+              failPendingWith pend ("Stream closed: " <> err)
             Right raw -> do
               case decodePacket raw of
                 Right pkt -> do
@@ -641,12 +780,12 @@ buildStreamSlot bs onDrop = do
                   onDrop "malformed" `catch` (\(_ :: SomeException) -> pure ())
               go
 
-filterMAlive :: [StreamSlot] -> STM [StreamSlot]
-filterMAlive [] = pure []
-filterMAlive (s : ss) = do
+partitionMAlive :: [StreamSlot] -> STM ([StreamSlot], [StreamSlot])
+partitionMAlive [] = pure ([], [])
+partitionMAlive (s : ss) = do
   ok <- readTVar (ssAlive s)
-  rest <- filterMAlive ss
-  pure (if ok then s : rest else rest)
+  (alive, dead) <- partitionMAlive ss
+  pure (if ok then (s : alive, dead) else (alive, s : dead))
 
 tryAllocExisting :: [StreamSlot] -> STM (Maybe (StreamSlot, PacketId, TMVar (Either Text Packet)))
 tryAllocExisting [] = pure Nothing
@@ -660,8 +799,8 @@ tryAllocExisting (s : ss) = do
 
 tryAllocOne :: StreamSlot -> STM (Maybe (StreamSlot, PacketId, TMVar (Either Text Packet)))
 tryAllocOne slot = do
-  mask <- readTVar (ssFreeIds slot)
-  case allocIdFromMask mask of
+  maskVal <- readTVar (ssFreeIds slot)
+  case allocIdFromMask maskVal of
     Nothing -> pure Nothing
     Just (pid, mask') -> do
       mv <- newEmptyTMVar
@@ -680,7 +819,9 @@ markSlotDead pool slot reason = do
   atomically $ writeTVar (ssAlive slot) False
   failAllPending slot reason
   closeStreamSlot slot
-  atomically $ do
+  dead <- atomically $ do
     ss <- readTVar (scpSlots pool)
-    alive <- filterMAlive ss
+    (alive, deadSlots) <- partitionMAlive ss
     writeTVar (scpSlots pool) alive
+    pure deadSlots
+  mapM_ closeStreamSlot dead
