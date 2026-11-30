@@ -188,6 +188,8 @@ data SecurityConfig = SecurityConfig
   -- ^ Maximum concurrent TCP / RadSec client connections per listener (@0@ = unlimited; default @512@).
   , secStreamReadTimeoutMs :: !Int
   -- ^ Slowloris / idle frame read timeout in milliseconds for TCP and RadSec connections (@0@ = disabled; default @30000@).
+  , secStreamWriteTimeoutMs :: !Int
+  -- ^ Slow-reader frame write timeout in milliseconds for TCP and RadSec connections (@0@ = disabled; default @10000@).
   , secTlsHandshakeTimeoutMs :: !Int
   -- ^ Maximum time in milliseconds allowed to complete a RadSec TLS handshake (@0@ = disabled; default @10000@).
   , secMaxAvpsPerPacket :: !Int
@@ -220,6 +222,7 @@ defaultSecurityConfig =
     , secMaxInFlightRequests = 2048
     , secMaxTcpConnections = 512
     , secStreamReadTimeoutMs = 30000
+    , secStreamWriteTimeoutMs = 10000
     , secTlsHandshakeTimeoutMs = 10000
     , secMaxAvpsPerPacket = 256
     , secMaxClientPps = 0
@@ -255,6 +258,7 @@ instance FromJSON SecurityConfig where
       <*> o .:? "max_inflight_requests" .!= secMaxInFlightRequests baseCfg
       <*> o .:? "max_tcp_connections" .!= secMaxTcpConnections baseCfg
       <*> o .:? "stream_read_timeout_ms" .!= secStreamReadTimeoutMs baseCfg
+      <*> o .:? "stream_write_timeout_ms" .!= secStreamWriteTimeoutMs baseCfg
       <*> o .:? "tls_handshake_timeout_ms" .!= secTlsHandshakeTimeoutMs baseCfg
       <*> o .:? "max_avps_per_packet" .!= secMaxAvpsPerPacket baseCfg
       <*> o .:? "max_client_pps" .!= secMaxClientPps baseCfg
@@ -275,6 +279,7 @@ instance ToJSON SecurityConfig where
       , "max_inflight_requests" .= secMaxInFlightRequests sc
       , "max_tcp_connections" .= secMaxTcpConnections sc
       , "stream_read_timeout_ms" .= secStreamReadTimeoutMs sc
+      , "stream_write_timeout_ms" .= secStreamWriteTimeoutMs sc
       , "tls_handshake_timeout_ms" .= secTlsHandshakeTimeoutMs sc
       , "max_avps_per_packet" .= secMaxAvpsPerPacket sc
       , "max_client_pps" .= secMaxClientPps sc

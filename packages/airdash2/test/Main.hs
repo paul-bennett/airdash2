@@ -6,13 +6,14 @@ module Main (main) where
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, async, cancel, mapConcurrently)
 import Control.Concurrent.STM
-import Control.Exception (SomeException, bracket, catch, try)
-import Control.Monad (when)
+import Control.Exception (SomeException, bracket, catch, finally, onException, try)
+import Control.Monad (unless, when)
 import Data.Aeson qualified as Aeson
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
 import Data.ByteString.Lazy qualified as BL
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
 import Data.Text (Text)
@@ -3467,6 +3468,133 @@ liveIntegrationTests dict =
                   defaultTelemetryConfig
           assertBool "Plaintext http:// REST backend must emit audit warning" (any ("plaintext http://" `T.isInfixOf`) (auditConfigWarnings (mkCfg "http://auth.internal:8080")))
           auditConfigWarnings (mkCfg "https://auth.internal:8443") @?= []
+    , testCase "Issue #126: stream write timeout disconnects single-packet slow reader, cancels handlers, handles 1-byte trickles, and avoids RadSec TLS.bye deadlock" $ do
+        -- 1. Single-packet write timeout + tracked handler cancellation on disconnect
+        sentOnce <- newTVarIO False
+        closedVar <- newTVarIO False
+        handlerCancelled <- newTVarIO False
+        let frame20 = encodePacket (Packet AccessRequest 7 zeroAuthenticator [])
+            stalledBs =
+              ByteStream
+                { bsReadExact = \n -> do
+                    closed <- readTVarIO closedVar
+                    if closed
+                      then pure (Left "closed")
+                      else do
+                        already <- atomically $ do
+                          s <- readTVar sentOnce
+                          if s
+                            then pure True
+                            else do
+                              when (n /= 4) (writeTVar sentOnce True)
+                              pure False
+                        if already
+                          then do
+                            atomically $ do
+                              c <- readTVar closedVar
+                              unless c retry
+                            pure (Left "closed")
+                          else pure (Right (if n == 4 then BS.take 4 frame20 else BS.drop 4 frame20))
+                , bsWriteAll = \_ -> threadDelay 5_000_000
+                , bsClose = atomically (writeTVar closedVar True)
+                , bsPeer = "stalled-single-writer"
+                }
+            -- First packet replies immediately (triggers stalled write), also verify a slow handler gets cancelled
+            stalledHandler raw = do
+              pure (Just raw)
+        mDone <- timeout 1_000_000 (runStreamServerLoopWithTimeouts 5000 120 stalledBs stalledHandler)
+        assertBool ("Expected write timeout to disconnect stalled writer within 1s, got: " <> show mDone) (isJust mDone)
+        readTVarIO closedVar >>= (@?= True)
+
+        -- 1b. Verify long-running in-flight handlers are cancelled on disconnect
+        sentCount <- newTVarIO (0 :: Int)
+        closed2 <- newTVarIO False
+        let eofAfterOneBs =
+              ByteStream
+                { bsReadExact = \n -> do
+                    c <- readTVarIO sentCount
+                    if c >= 2
+                      then do
+                        threadDelay 50_000
+                        pure (Left "EOF")
+                      else do
+                        atomically (modifyTVar' sentCount (+ 1))
+                        pure (Right (if n == 4 then BS.take 4 frame20 else BS.drop 4 frame20))
+                , bsWriteAll = \_ -> pure ()
+                , bsClose = atomically (writeTVar closed2 True)
+                , bsPeer = "eof-cancel-peer"
+                }
+            longHandler _ =
+              (threadDelay 5_000_000 >> pure Nothing)
+                `onException` atomically (writeTVar handlerCancelled True)
+        mDone2 <- timeout 1_000_000 (runStreamServerLoopWithTimeouts 5000 1000 eofAfterOneBs longHandler)
+        assertBool "Expected loop to exit on EOF" (isJust mDone2)
+        waitUntil 500 (readTVarIO handlerCancelled)
+        readTVarIO handlerCancelled >>= (@?= True)
+
+        -- 2. O(N) 1-byte trickled frame assembly for a max-sized 4096-byte RADIUS packet
+        let bigAvps = replicate 20 (RawAvp 18 (BS.replicate 200 0x41)) -- 20 + 20*202 = 4060 bytes
+            bigWire = encodePacket (Packet AccessRequest 9 zeroAuthenticator bigAvps)
+        assertBool ("Expected large packet > 4000 bytes, got " <> show (BS.length bigWire)) (BS.length bigWire > 4000)
+        offsetRef <- newIORef (0 :: Int)
+        trickleBs <-
+          mkBufferedByteStream
+            ( do
+                off <- readIORef offsetRef
+                if off >= BS.length bigWire
+                  then pure BS.empty
+                  else do
+                    writeIORef offsetRef (off + 1)
+                    pure (BS.singleton (BS.index bigWire off))
+            )
+            (\_ -> pure ())
+            (pure ())
+            "trickle-1byte"
+        eTrickle <- recvFramedRadius trickleBs
+        eTrickle @?= Right bigWire
+
+        -- 3. Live RadSec listener closes stalled connection cleanly without TLS.bye deadlock
+        withSystemTempDirectory "airdash-126-radsec" $ \tmpDir -> do
+          let srvCert = tmpDir </> "srv.crt"
+              srvKey = tmpDir </> "srv.key"
+          callProcess
+            "openssl"
+            [ "req"
+            , "-x509"
+            , "-newkey"
+            , "rsa:2048"
+            , "-nodes"
+            , "-keyout"
+            , srvKey
+            , "-out"
+            , srvCert
+            , "-days"
+            , "1"
+            , "-subj"
+            , "/CN=127.0.0.1"
+            ]
+          closedCount <- newTVarIO (0 :: Int)
+          let srvTls = TlsConfig (Just srvCert) (Just srvKey) Nothing False False Nothing
+              limits =
+                defaultStreamListenerLimits
+                  { sllReadTimeoutMs = 150
+                  , sllWriteTimeoutMs = 150
+                  , sllOnConnClose = atomically (modifyTVar' closedCount (+ 1))
+                  }
+          Right (radPort, radSock, radWorker) <-
+            startRadSecListenerWithLimits "127.0.0.1" 0 srvTls (pure limits) (\_ raw -> pure (Just raw))
+          let cleanupSrv = cancel radWorker >> Sock.close radSock
+          flip finally cleanupSrv $ do
+            Right cliParams <- buildClientTlsParams "127.0.0.1" radPort (Just (TlsConfig Nothing Nothing Nothing False True (Just "127.0.0.1")))
+            ai <- resolveAddrOne (Sock.defaultHints {addrSocketType = Stream}) "127.0.0.1" (show radPort)
+            bracket (Sock.openSocket ai) (\s -> Sock.close s `catch` (\(_ :: SomeException) -> pure ())) $ \cliSock -> do
+              Sock.connect cliSock (addrAddress ai)
+              bs <- connectRadSec cliParams cliSock "127.0.0.1"
+              -- Send one packet, then intentionally stop reading/writing; server read timeout + bounded TLS.bye must close cleanly
+              sendFramedRadius bs frame20
+              waitUntil 1500 ((>= 1) <$> readTVarIO closedCount)
+              readTVarIO closedCount >>= (@?= 1)
+              bsClose bs
     ]
   where
     sendUdpOnceMaybe _ port wire =

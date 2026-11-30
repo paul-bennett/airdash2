@@ -31,10 +31,11 @@ import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, async)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Exception (IOException, SomeException, bracketOnError, catch, finally, try)
-import Control.Monad (when)
+import Control.Monad (unless, when)
 import Data.ByteString (ByteString)
 import Data.ByteString.Lazy qualified as BL
 import Data.Default (def)
+import Data.IORef (atomicModifyIORef', newIORef)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.X509 qualified as X509
@@ -240,10 +241,14 @@ buildTlsManagerSettings mTls =
             Sock.connect sock (addrAddress ai)
             ctx <- TLS.contextNew sock tlsParams
             TLS.handshake ctx
-            let closeConn = do
-                  _ <- timeout 250_000 (TLS.bye ctx `catch` (\(_ :: SomeException) -> pure ()))
-                  TLS.contextClose ctx `catch` (\(_ :: SomeException) -> pure ())
-                  Sock.close sock `catch` (\(_ :: SomeException) -> pure ())
+            let closeConn =
+                  ( do
+                      _ <- timeout 150_000 (TLS.bye ctx `catch` (\(_ :: SomeException) -> pure ()))
+                      pure ()
+                  )
+                    `finally` ( (TLS.contextClose ctx `catch` (\(_ :: SomeException) -> pure ()))
+                                  `finally` (Sock.close sock `catch` (\(_ :: SomeException) -> pure ()))
+                              )
             makeConnection
               (TLS.recvData ctx)
               (\bs -> TLS.sendData ctx (BL.fromStrict bs))
@@ -282,14 +287,22 @@ connectRadSec params sock peer = do
   tlsToByteStream ctx sock peer
 
 tlsToByteStream :: TLS.Context -> Socket -> Text -> IO ByteStream
-tlsToByteStream ctx sock peer =
+tlsToByteStream ctx sock peer = do
+  closedRef <- newIORef False
+  let closeStream = do
+        alreadyClosed <- atomicModifyIORef' closedRef (\c -> (True, c))
+        unless alreadyClosed $
+          ( do
+              _ <- timeout 150_000 (TLS.bye ctx `catch` (\(_ :: SomeException) -> pure ()))
+              pure ()
+          )
+            `finally` ( (TLS.contextClose ctx `catch` (\(_ :: SomeException) -> pure ()))
+                          `finally` (Sock.close sock `catch` (\(_ :: SomeException) -> pure ()))
+                      )
   mkBufferedByteStream
     (TLS.recvData ctx)
     (\bs -> TLS.sendData ctx (BL.fromStrict bs))
-    ( (TLS.bye ctx `catch` (\(_ :: SomeException) -> pure ()))
-        >> (TLS.contextClose ctx `catch` (\(_ :: SomeException) -> pure ()))
-        >> (Sock.close sock `catch` (\(_ :: SomeException) -> pure ()))
-    )
+    closeStream
     peer
 
 -- | Start an RFC 6614 RadSec (TLS over TCP) listener using 'defaultStreamListenerLimits'.
@@ -388,7 +401,7 @@ startRadSecListenerDynamic host port tlsParamsVar getLimits onPacket = do
                             tlsParams
                             connSock
                             (paHost peer <> ":" <> T.pack (show (paPort peer)))
-                        runStreamServerLoopWithTimeout (sllReadTimeoutMs limits) bs (onPacket peer)
+                        runStreamServerLoopWithTimeouts (sllReadTimeoutMs limits) (sllWriteTimeoutMs limits) bs (onPacket peer)
                     )
                       `catch` (\(_ :: SomeException) -> closeQuietly connSock)
                       `finally` do

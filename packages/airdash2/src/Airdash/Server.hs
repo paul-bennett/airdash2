@@ -434,6 +434,7 @@ startOneListener store dedup muxRt reg tel inFlightVar rateLimiter runner lc =
           StreamListenerLimits
             { sllMaxConnections = secMaxTcpConnections sec
             , sllReadTimeoutMs = secStreamReadTimeoutMs sec
+            , sllWriteTimeoutMs = secStreamWriteTimeoutMs sec
             , sllTlsHandshakeTimeoutMs = secTlsHandshakeTimeoutMs sec
             , sllAllowPeer = \peer -> do
                 let ok = isJust (matchClient clients peer (lcTransport lc) (lcRole lc))

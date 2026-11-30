@@ -104,7 +104,7 @@ startTcpListenerWithLimits host port getLimits onPacket = do
                     ( do
                         Sock.setSocketOption connSock Sock.NoDelay 1
                         bs <- socketToByteStream connSock (paHost peer <> ":" <> T.pack (show (paPort peer)))
-                        runStreamServerLoopWithTimeout (sllReadTimeoutMs limits) bs (onPacket peer)
+                        runStreamServerLoopWithTimeouts (sllReadTimeoutMs limits) (sllWriteTimeoutMs limits) bs (onPacket peer)
                     )
                       `catch` (\(_ :: SomeException) -> closeQuietly connSock)
                       `finally` do

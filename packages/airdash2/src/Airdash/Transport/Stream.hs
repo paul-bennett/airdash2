@@ -29,6 +29,7 @@ module Airdash.Transport.Stream
   , closeAllTrackedConns
   , runStreamServerLoop
   , runStreamServerLoopWithTimeout
+  , runStreamServerLoopWithTimeouts
 
     -- * Auto-Scaling Multiplexed Stream Client Pool
   , IdMask256 (..)
@@ -76,7 +77,8 @@ data ByteStream = ByteStream
   }
 
 -- | Build a 't:ByteStream' with an internal leftover buffer so arbitrary-sized
--- TCP/TLS record reads return exact byte slices.
+-- TCP/TLS record reads return exact byte slices in @O(N)@ time and memory even
+-- under 1-byte trickled segments.
 mkBufferedByteStream ::
   IO ByteString ->
   (ByteString -> IO ()) ->
@@ -87,28 +89,28 @@ mkBufferedByteStream recvChunk sendBytes closeAct peer = do
   bufRef <- newIORef BS.empty
   let readExact needed
         | needed <= 0 = pure (Right BS.empty)
-        | otherwise = go BS.empty needed
-      go acc remBytes = do
-        leftover <- readIORef bufRef
-        if BS.length leftover >= remBytes
-          then do
-            let (takePart, restPart) = BS.splitAt remBytes leftover
-            writeIORef bufRef restPart
-            pure (Right (acc <> takePart))
-          else do
-            writeIORef bufRef BS.empty
-            let acc' = acc <> leftover
-                rem' = remBytes - BS.length leftover
-            chunk <- recvChunk
-            if BS.null chunk
-              then pure (Left "EOF")
-              else
-                if BS.length chunk >= rem'
-                  then do
-                    let (takePart, restPart) = BS.splitAt rem' chunk
-                    writeIORef bufRef restPart
-                    pure (Right (acc' <> takePart))
-                  else go (acc' <> chunk) (rem' - BS.length chunk)
+        | otherwise = do
+            leftover <- readIORef bufRef
+            if BS.length leftover >= needed
+              then do
+                let (takePart, restPart) = BS.splitAt needed leftover
+                writeIORef bufRef restPart
+                pure (Right takePart)
+              else do
+                writeIORef bufRef BS.empty
+                let initChunks = if BS.null leftover then [] else [leftover]
+                go initChunks (needed - BS.length leftover)
+      go chunksRev remBytes = do
+        chunk <- recvChunk
+        if BS.null chunk
+          then pure (Left "EOF")
+          else
+            if BS.length chunk >= remBytes
+              then do
+                let (takePart, restPart) = BS.splitAt remBytes chunk
+                writeIORef bufRef restPart
+                pure (Right (BS.concat (reverse (takePart : chunksRev))))
+              else go (chunk : chunksRev) (remBytes - BS.length chunk)
   pure
     ByteStream
       { bsReadExact = readExact
@@ -152,6 +154,7 @@ sendFramedRadius = bsWriteAll
 data StreamListenerLimits = StreamListenerLimits
   { sllMaxConnections :: !Int
   , sllReadTimeoutMs :: !Int
+  , sllWriteTimeoutMs :: !Int
   , sllTlsHandshakeTimeoutMs :: !Int
   , sllAllowPeer :: PeerAddr -> IO Bool
   , sllOnConnOpen :: IO ()
@@ -159,12 +162,13 @@ data StreamListenerLimits = StreamListenerLimits
   , sllOnConnRejected :: Text -> IO ()
   }
 
--- | Default 't:StreamListenerLimits' (512 connections, 30 s frame timeout, 10 s TLS handshake timeout, allow all peers).
+-- | Default 't:StreamListenerLimits' (512 connections, 30 s read timeout, 10 s write timeout, 10 s TLS handshake timeout, allow all peers).
 defaultStreamListenerLimits :: StreamListenerLimits
 defaultStreamListenerLimits =
   StreamListenerLimits
     { sllMaxConnections = 512
     , sllReadTimeoutMs = 30000
+    , sllWriteTimeoutMs = 10000
     , sllTlsHandshakeTimeoutMs = 10000
     , sllAllowPeer = \_ -> pure True
     , sllOnConnOpen = pure ()
@@ -225,29 +229,56 @@ maxStreamInFlightPerConn :: Int
 maxStreamInFlightPerConn = 256
 
 -- | Full-duplex server loop shared by TCP (RFC 6613) and RadSec (RFC 6614) listeners.
--- Uses a 30-second default frame read timeout.
+-- Uses a 30-second default frame read timeout and 10-second write timeout.
 runStreamServerLoop :: ByteStream -> (ByteString -> IO (Maybe ByteString)) -> IO ()
-runStreamServerLoop = runStreamServerLoopWithTimeout 30000
+runStreamServerLoop = runStreamServerLoopWithTimeouts 30000 10000
 
--- | Full-duplex server loop with an explicit per-frame read timeout (in ms; @0@ = disabled).
--- Bounds per-connection in-flight handlers (applying TCP back-pressure above 256),
--- disconnects Slowloris peers on read timeout, and disconnects slow-reading peers
--- if the outbound queue saturates instead of blocking handler threads indefinitely.
+-- | Full-duplex server loop with an explicit per-frame read timeout (in ms; @0@ = disabled),
+-- using the same timeout bound for outbound frame writes.
 runStreamServerLoopWithTimeout :: Int -> ByteStream -> (ByteString -> IO (Maybe ByteString)) -> IO ()
-runStreamServerLoopWithTimeout readTimeoutMs stream handlePacket = do
-  writeQ <- newTBQueueIO 1024
+runStreamServerLoopWithTimeout readTimeoutMs = runStreamServerLoopWithTimeouts readTimeoutMs readTimeoutMs
+
+-- | Full-duplex server loop with explicit per-frame read and write timeouts (in ms; @0@ = disabled).
+-- Bounds per-connection in-flight handlers (applying bounded TCP back-pressure above 256),
+-- caps outbound queueing to 256 frames, disconnects Slowloris peers on read timeout,
+-- disconnects stalled slow-reading peers on write timeout or queue saturation, and
+-- tracks/cancels all in-flight per-packet handler asyncs on disconnect.
+runStreamServerLoopWithTimeouts :: Int -> Int -> ByteStream -> (ByteString -> IO (Maybe ByteString)) -> IO ()
+runStreamServerLoopWithTimeouts readTimeoutMs writeTimeoutMs stream handlePacket = do
+  writeQ <- newTBQueueIO 256
   inFlightVar <- newTVarIO (0 :: Int)
   stalledVar <- newTVarIO False
+  nextHandlerId <- newTVarIO (0 :: Int)
+  handlersVar <- newTVarIO (IntMap.empty :: IntMap (Async ()))
   withAsync (writerLoop writeQ stalledVar) $ \writerAsync ->
-    readerLoop writeQ inFlightVar stalledVar `finally` do
-      cancel writerAsync
-      bsClose stream
+    readerLoop writeQ inFlightVar stalledVar nextHandlerId handlersVar `finally` do
+      atomically (writeTVar stalledVar True)
+      cancel writerAsync `catch` (\(_ :: SomeException) -> pure ())
+      bsClose stream `catch` (\(_ :: SomeException) -> pure ())
+      activeHandlers <- atomically $ do
+        m <- readTVar handlersVar
+        writeTVar handlersVar IntMap.empty
+        pure (IntMap.elems m)
+      mapM_ (\a -> cancel a `catch` (\(_ :: SomeException) -> pure ())) activeHandlers
   where
+    writeOneFrame bytes =
+      let act = sendFramedRadius stream bytes
+       in if writeTimeoutMs <= 0
+            then Right <$> act
+            else do
+              mRes <- timeout (writeTimeoutMs * 1000) act
+              pure (maybe (Left ("Stream frame write timeout" :: Text)) Right mRes)
+
     writerLoop writeQ stalledVar = do
       bytes <- atomically (readTBQueue writeQ)
-      sendFramedRadius stream bytes `catch` (\(_ :: SomeException) -> atomically (writeTVar stalledVar True) >> bsClose stream)
-      stalled <- readTVarIO stalledVar
-      if stalled then pure () else writerLoop writeQ stalledVar
+      eWrite <- try @SomeException (writeOneFrame bytes)
+      case eWrite of
+        Right (Right ()) -> do
+          stalled <- readTVarIO stalledVar
+          if stalled then pure () else writerLoop writeQ stalledVar
+        _ -> do
+          atomically (writeTVar stalledVar True)
+          bsClose stream `catch` (\(_ :: SomeException) -> pure ())
 
     readOneFrame =
       let act = recvFramedRadius stream `catch` (\(ex :: SomeException) -> pure (Left (T.pack (show ex))))
@@ -257,7 +288,25 @@ runStreamServerLoopWithTimeout readTimeoutMs stream handlePacket = do
               mRes <- timeout (readTimeoutMs * 1000) act
               pure (maybe (Left "Stream frame read timeout") id mRes)
 
-    readerLoop writeQ inFlightVar stalledVar = do
+    waitForSlot inFlightVar stalledVar =
+      let waitAct = atomically $ do
+            isStalled <- readTVar stalledVar
+            if isStalled
+              then pure False
+              else do
+                cur <- readTVar inFlightVar
+                if cur >= maxStreamInFlightPerConn
+                  then retry
+                  else do
+                    writeTVar inFlightVar (cur + 1)
+                    pure True
+       in if readTimeoutMs <= 0
+            then waitAct
+            else do
+              mAdmitted <- timeout (readTimeoutMs * 1000) waitAct
+              pure (maybe False id mAdmitted)
+
+    readerLoop writeQ inFlightVar stalledVar nextHandlerId handlersVar = do
       stalled <- readTVarIO stalledVar
       if stalled
         then pure ()
@@ -266,39 +315,59 @@ runStreamServerLoopWithTimeout readTimeoutMs stream handlePacket = do
           case ePkt of
             Left _ -> pure ()
             Right raw -> do
-              admitted <- atomically $ do
-                isStalled <- readTVar stalledVar
-                if isStalled
-                  then pure False
-                  else do
-                    cur <- readTVar inFlightVar
-                    if cur >= maxStreamInFlightPerConn
-                      then retry
-                      else do
-                        writeTVar inFlightVar (cur + 1)
-                        pure True
+              admitted <- waitForSlot inFlightVar stalledVar
               if not admitted
                 then pure ()
                 else do
-                  _ <- async $
-                    ( do
-                        mReply <- handlePacket raw `catch` (\(_ :: SomeException) -> pure Nothing)
-                        case mReply of
-                          Nothing -> pure ()
-                          Just replyBytes -> do
-                            enqueued <- atomically $ do
-                              full <- isFullTBQueue writeQ
-                              if full
-                                then do
-                                  writeTVar stalledVar True
-                                  pure False
-                                else do
-                                  writeTBQueue writeQ replyBytes
-                                  pure True
-                            if enqueued then pure () else bsClose stream
-                    )
-                      `finally` atomically (modifyTVar' inFlightVar (\c -> max 0 (c - 1)))
-                  readerLoop writeQ inFlightVar stalledVar
+                  hid <- atomically $ do
+                    i <- readTVar nextHandlerId
+                    writeTVar nextHandlerId (i + 1)
+                    pure i
+                  doneVar <- newTVarIO False
+                  a <-
+                    async $
+                      ( do
+                          mReply <- handlePacket raw `catch` (\(_ :: SomeException) -> pure Nothing)
+                          case mReply of
+                            Nothing -> pure ()
+                            Just replyBytes -> do
+                              enqueued <- atomically $ do
+                                isStalled <- readTVar stalledVar
+                                if isStalled
+                                  then pure False
+                                  else do
+                                    full <- isFullTBQueue writeQ
+                                    if full
+                                      then do
+                                        writeTVar stalledVar True
+                                        pure False
+                                      else do
+                                        writeTBQueue writeQ replyBytes
+                                        pure True
+                              if enqueued
+                                then pure ()
+                                else bsClose stream `catch` (\(_ :: SomeException) -> pure ())
+                      )
+                        `finally` atomically
+                          ( do
+                              writeTVar doneVar True
+                              modifyTVar' handlersVar (IntMap.delete hid)
+                              modifyTVar' inFlightVar (\c -> max 0 (c - 1))
+                          )
+                  shouldCancel <- atomically $ do
+                    finished <- readTVar doneVar
+                    isStalled <- readTVar stalledVar
+                    if finished
+                      then pure False
+                      else
+                        if isStalled
+                          then pure True
+                          else do
+                            modifyTVar' handlersVar (IntMap.insert hid a)
+                            pure False
+                  if shouldCancel
+                    then cancel a `catch` (\(_ :: SomeException) -> pure ())
+                    else readerLoop writeQ inFlightVar stalledVar nextHandlerId handlersVar
 
 -- O(1) 256-slot Packet ID bitmask allocator (bit=1 free, bit=0 in-use)
 
