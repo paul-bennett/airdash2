@@ -301,12 +301,24 @@ data ClientDef = ClientDef
   deriving stock (Eq, Show, Generic)
 
 instance FromJSON ClientDef where
-  parseJSON = withObject "ClientDef" $ \o ->
+  parseJSON = withObject "ClientDef" $ \o -> do
+    mSec <- o .:? "secret"
+    mFile <- o .:? "secret_file"
+    mEnv <- o .:? "secret_env"
+    secTxt <-
+      case (mSec, mFile, mEnv) of
+        (Just s, Nothing, Nothing) -> pure s
+        (Nothing, Just fp, Nothing) -> pure ("file:" <> fp)
+        (Nothing, Nothing, Just ev) -> pure ("env:" <> ev)
+        (Nothing, Nothing, Nothing) ->
+          fail "ClientDef requires one of secret, secret_file, or secret_env"
+        _ ->
+          fail "ClientDef secret, secret_file, and secret_env are mutually exclusive"
     ClientDef
       <$> o .: "id"
       <*> o .:? "name" .!= "unnamed-client"
       <*> o .: "address"
-      <*> (SharedSecret . TE.encodeUtf8 <$> o .: "secret")
+      <*> pure (SharedSecret (TE.encodeUtf8 secTxt))
 
 -- | Configured upstream RADIUS server target (UDP, TCP, or RadSec) with pooling,
 -- health probing, and RFC 5080 retransmission settings.
@@ -330,7 +342,17 @@ data UpstreamDef = UpstreamDef
 
 instance FromJSON UpstreamDef where
   parseJSON = withObject "UpstreamDef" $ \o -> do
-    mSecTxt <- o .:? "secret"
+    mSec <- o .:? "secret"
+    mFile <- o .:? "secret_file"
+    mEnv <- o .:? "secret_env"
+    mSecTxt <-
+      case (mSec, mFile, mEnv) of
+        (Nothing, Nothing, Nothing) -> pure Nothing
+        (Just s, Nothing, Nothing) -> pure (Just s)
+        (Nothing, Just fp, Nothing) -> pure (Just ("file:" <> fp))
+        (Nothing, Nothing, Just ev) -> pure (Just ("env:" <> ev))
+        _ ->
+          fail "UpstreamDef secret, secret_file, and secret_env are mutually exclusive"
     mProbe <- o .:? "status_server_probe"
     mHc <- o .:? "health_check"
     let hc = maybe (maybe defaultHealthCheckConfig id mHc) id mProbe

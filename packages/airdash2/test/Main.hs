@@ -33,6 +33,7 @@ import Network.Socket (AddrInfo (..), Socket, SocketType (..))
 import Network.Socket qualified as Sock
 import Network.Socket.ByteString qualified as SB
 import Network.TLS qualified as TLS
+import System.Environment (setEnv, unsetEnv)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import System.Process (callProcess)
@@ -5175,6 +5176,157 @@ liveIntegrationTests dict =
                       body <- SB.recv s 8192
                       assertBool ("Expected 200 OK over ::1, got: " <> show body) ("200 OK" `BS.isInfixOf` body)
                       assertBool ("Expected ipv6 metric in /metrics response, got: " <> show body) ("airdash_ipv6_test{family=\"ipv6\"} 7.0" `BS.isInfixOf` body)
+    , testCase "Issue #145: telemetry PII redaction/hashing, airdash2-client --secret-file/AIRDASH_SECRET, and YAML file/env secret loading" $ do
+        -- 1. Pure PII sanitization & TelemetryConfig Show redaction of telPiiHashKey
+        sanitizePii PiiRaw Nothing "alice@corp" @?= "alice@corp"
+        sanitizePii PiiRedact Nothing "alice@corp" @?= "[redacted]"
+        let hNoKey = sanitizePii PiiHash Nothing "alice@corp"
+            hKeyed = sanitizePii PiiHash (Just "pepper-145") "alice@corp"
+        assertBool "PiiHash emits sha256: prefix" ("sha256:" `T.isPrefixOf` hNoKey)
+        assertBool "Keyed PiiHash differs from unkeyed hash" (hNoKey /= hKeyed)
+        let telWithKey = defaultTelemetryConfig {telPiiMode = PiiHash, telPiiHashKey = Just "SUPER_PII_KEY_145"}
+        assertBool "Show TelemetryConfig must redact telPiiHashKey" (not ("SUPER_PII_KEY_145" `T.isInfixOf` T.pack (show telWithKey)))
+
+        -- 2. Live server with PiiRedact & PiiHash: verify no raw User-Name or peer IP in spans or access logs
+        let runPiiServer mode mKey = do
+              let sec = SharedSecret "pii-test-secret-1234"
+                  srvCfg =
+                    AirdashConfig
+                      { cfgDictionaries = []
+                      , cfgListeners = [ListenerConfig "udp-pii" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing]
+                      , cfgClients = [ClientDef (ClientId "c-pii") "NAS" "127.0.0.1/32" sec]
+                      , cfgUpstreams = []
+                      , cfgBackends = []
+                      , cfgRoutes = [RouteConfig "accept" (RouteMatchConfig Nothing Nothing Nothing Nothing [] Map.empty) [] (ActionAccept [])]
+                      , cfgDedup = DedupConfig 4 5 64
+                      , cfgStatePin = StatePinConfig 4 60 64
+                      , cfgSecurity = defaultSecurityConfig
+                      , cfgTelemetry =
+                          defaultTelemetryConfig
+                            { telEnableInMemory = True
+                            , telLogRequests = True
+                            , telSampleRatio = 1.0
+                            , telFlushIntervalMs = 20
+                            , telPiiMode = mode
+                            , telPiiHashKey = mKey
+                            }
+                      }
+              eSrv <- startServer srvCfg Nothing
+              srv <- either (assertFailure . T.unpack) pure eSrv
+              flip finally (stopServer srv) $ do
+                let port = serverBoundPorts srv Map.! "udp-pii"
+                eRes <-
+                  sendClientRequest
+                    dict
+                    (ClientTarget "127.0.0.1" port sec TransportUDP Nothing)
+                    (singleShotPolicy 2000)
+                    Nothing
+                    True
+                    AccessRequest
+                    [("User-Name", "alice-pii@secret.corp")]
+                    (\_ _ -> pure ())
+                res <- either (assertFailure . T.unpack) pure eRes
+                pktCode (cerResponse res) @?= AccessAccept
+                flushTelemetry (serverTelemetry srv)
+                Just im <- pure (getInMemoryTelemetry (serverTelemetry srv))
+                logs <- readTVarIO (imLogs im)
+                spans <- readTVarIO (imSpans im)
+                pure (logs, spans)
+
+        (redLogs, redSpans) <- runPiiServer PiiRedact Nothing
+        assertBool "Expected access log under PiiRedact" (not (null redLogs))
+        assertBool "Raw User-Name must NOT appear in log body under PiiRedact" (all (\l -> not ("alice-pii@secret.corp" `T.isInfixOf` lrBody l)) redLogs)
+        assertBool "Raw User-Name must NOT appear in log attrs under PiiRedact" (all (\l -> all (\(_, v) -> not ("alice-pii@secret.corp" `T.isInfixOf` v)) (lrAttributes l)) redLogs)
+        assertBool "Raw peer IP must NOT appear in log attrs under PiiRedact" (all (\l -> lookup "radius.peer" (lrAttributes l) `elem` [Nothing, Just "[redacted]"]) redLogs)
+        assertBool "Raw User-Name must NOT appear in span attrs under PiiRedact" (all (\s -> all (\(_, v) -> not ("alice-pii@secret.corp" `T.isInfixOf` v)) (spanAttributes s)) redSpans)
+        assertBool "radius.user redacted in access log" (any (\l -> lookup "radius.user" (lrAttributes l) == Just "[redacted]") redLogs)
+
+        (hashLogs, _) <- runPiiServer PiiHash (Just "pepper-145")
+        let expectedUserHash = sanitizePii PiiHash (Just "pepper-145") "alice-pii@secret.corp"
+        assertBool "Raw User-Name must NOT appear in log body under PiiHash" (all (\l -> not ("alice-pii@secret.corp" `T.isInfixOf` lrBody l)) hashLogs)
+        assertBool "Hashed radius.user present in access log" (any (\l -> lookup "radius.user" (lrAttributes l) == Just expectedUserHash) hashLogs)
+
+        -- 3. airdash2-client resolveClientSecret: --secret-file, AIRDASH_SECRET, mutual exclusion, RadSec default
+        withSystemTempDirectory "airdash-145" $ \dir -> do
+          let cliSecFile = dir </> "client.secret"
+              nasSecFile = dir </> "nas.secret"
+              restKeyFile = dir </> "rest.key"
+          BS.writeFile cliSecFile "file-client-secret-1234\r\n"
+          BS.writeFile nasSecFile "nas-file-secret-12345678\n"
+          BS.writeFile restKeyFile "rest-file-token-9999\n"
+
+          resolveClientSecret Nothing (Just cliSecFile) (Just "env-sec") TransportUDP >>= (@?= Right (SharedSecret "file-client-secret-1234"))
+          resolveClientSecret Nothing Nothing (Just "env-secret-1234") TransportUDP >>= (@?= Right (SharedSecret "env-secret-1234"))
+          resolveClientSecret Nothing Nothing Nothing TransportRadSec >>= (@?= Right (SharedSecret "radsec"))
+          eBoth <- resolveClientSecret (Just "cli") (Just cliSecFile) Nothing TransportUDP
+          assertBool "--secret and --secret-file mutually exclusive" (either (const True) (const False) eBoth)
+          eMissing <- resolveClientSecret Nothing Nothing Nothing TransportUDP
+          assertBool "Missing secret on UDP fails closed" (either (const True) (const False) eMissing)
+
+          -- 4. YAML file/env secret loading across clients, upstreams, REST headers, OTLP headers, and pii_hash_key
+          setEnv "AIRDASH_TEST_145_UP_SEC" "upstream-env-secret-123456"
+          setEnv "AIRDASH_TEST_145_OTLP_TOK" "otlp-bearer-tok-145"
+          setEnv "AIRDASH_TEST_145_PII_KEY" "pii-env-pepper-145"
+          flip
+            finally
+            ( unsetEnv "AIRDASH_TEST_145_UP_SEC"
+                >> unsetEnv "AIRDASH_TEST_145_OTLP_TOK"
+                >> unsetEnv "AIRDASH_TEST_145_PII_KEY"
+            )
+            $ do
+              let cfgYaml =
+                    BS8.unlines
+                      [ "listeners:"
+                      , "  - name: udp-145"
+                      , "    host: 127.0.0.1"
+                      , "    port: 1812"
+                      , "    transport: udp"
+                      , "clients:"
+                      , "  - id: c-file"
+                      , "    address: 127.0.0.1/32"
+                      , "    secret_file: " <> BS8.pack nasSecFile
+                      , "upstreams:"
+                      , "  - id: u-env"
+                      , "    host: 127.0.0.1"
+                      , "    port: 1812"
+                      , "    transport: udp"
+                      , "    secret_env: AIRDASH_TEST_145_UP_SEC"
+                      , "backends:"
+                      , "  - id: rest-145"
+                      , "    type: rest"
+                      , "    base_url: https://auth.internal"
+                      , "    headers:"
+                      , "      X-Api-Key: file:" <> BS8.pack restKeyFile
+                      , "security:"
+                      , "  min_udp_secret_bytes: 16"
+                      , "telemetry:"
+                      , "  pii_mode: hash"
+                      , "  pii_hash_key: env:AIRDASH_TEST_145_PII_KEY"
+                      , "  otlp_headers:"
+                      , "    Authorization: \"Bearer ${AIRDASH_TEST_145_OTLP_TOK}\""
+                      ]
+              cfgFile <- pure (dir </> "airdash-145.yaml")
+              BS.writeFile cfgFile cfgYaml
+              cfgLoaded <- loadConfigFile cfgFile >>= either (assertFailure . T.unpack) pure
+              map cdSecret (cfgClients cfgLoaded) @?= [SharedSecret "nas-file-secret-12345678"]
+              map udSecret (cfgUpstreams cfgLoaded) @?= [Just (SharedSecret "upstream-env-secret-123456")]
+              case cfgBackends cfgLoaded of
+                [BackendRest _ rcfg] -> Map.lookup "X-Api-Key" (rbcHeaders rcfg) @?= Just "rest-file-token-9999"
+                other -> assertFailure ("Expected 1 REST backend, got: " <> show other)
+              Map.lookup "Authorization" (telOtlpHeaders (cfgTelemetry cfgLoaded)) @?= Just "Bearer otlp-bearer-tok-145"
+              telPiiMode (cfgTelemetry cfgLoaded) @?= PiiHash
+              telPiiHashKey (cfgTelemetry cfgLoaded) @?= Just "pii-env-pepper-145"
+
+              -- Missing env var fails closed
+              let badEnvYaml =
+                    BS8.unlines
+                      [ "clients:"
+                      , "  - id: c-bad"
+                      , "    address: 127.0.0.1/32"
+                      , "    secret_env: AIRDASH_DEFINITELY_UNSET_VAR_145"
+                      ]
+              eBadEnv <- parseConfigYamlWithSecrets badEnvYaml
+              assertBool "Unset secret_env fails closed" (either (const True) (const False) eBadEnv)
     ]
   where
     sendUdpOnceMaybe _ port wire =

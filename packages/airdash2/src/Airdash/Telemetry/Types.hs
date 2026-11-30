@@ -20,8 +20,11 @@ module Airdash.Telemetry.Types
   , MetricPoint (..)
   , LogRecord (..)
   , Sampler (..)
+  , PiiMode (..)
   , TelemetryConfig (..)
   , defaultTelemetryConfig
+  , sanitizePii
+  , sanitizeTelemetryAttrs
   , shouldSample
   , newTraceId
   , newSpanId
@@ -30,7 +33,7 @@ module Airdash.Telemetry.Types
   ) where
 
 import Crypto.Random (getRandomBytes)
-import Data.Aeson (FromJSON (..), withObject, (.!=), (.:?))
+import Data.Aeson (FromJSON (..), withObject, withText, (.!=), (.:?))
 import Data.Bits (shiftL, (.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -38,9 +41,11 @@ import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Word (Word64, Word8)
 import GHC.Generics (Generic)
+import Network.Radius'.Auth (sha256Hex)
 import Numeric (showHex)
 import Airdash.Types (LogLevel, TlsConfig)
 
@@ -124,6 +129,49 @@ data Sampler
   | SampleTraceIdRatio !Double
   deriving stock (Eq, Show, Generic)
 
+-- | Privacy control for emitting PII (@User-Name@, peer IP:port) in telemetry
+-- spans and structured access logs.
+data PiiMode
+  = PiiRaw
+  -- ^ Emit raw @User-Name@ and peer address values (default for backward compatibility).
+  | PiiHash
+  -- ^ Replace PII values with deterministic truncated SHA-256 hashes (@sha256:<16-hex>@), optionally keyed by 'telPiiHashKey'.
+  | PiiRedact
+  -- ^ Replace PII values with @"[redacted]"@.
+  deriving stock (Eq, Show, Generic)
+
+instance FromJSON PiiMode where
+  parseJSON = withText "PiiMode" $ \t ->
+    case T.toLower (T.strip t) of
+      "raw" -> pure PiiRaw
+      "hash" -> pure PiiHash
+      "redact" -> pure PiiRedact
+      other -> fail ("Unknown telemetry pii_mode (expected raw, hash, or redact): " <> T.unpack other)
+
+-- | Sanitize a single PII value according to 't:PiiMode' and optional hash key.
+sanitizePii :: PiiMode -> Maybe Text -> Text -> Text
+sanitizePii PiiRaw _ val = val
+sanitizePii PiiRedact _ _ = "[redacted]"
+sanitizePii PiiHash mKey val =
+  let material = maybe val (\k -> k <> ":" <> val) mKey
+   in "sha256:" <> T.take 16 (sha256Hex (TE.encodeUtf8 material))
+
+-- | Sanitize known PII attribute keys (@radius.user@, @airdash.auth.user@,
+-- @radius.peer@) in a span or log attribute list.
+sanitizeTelemetryAttrs :: PiiMode -> Maybe Text -> [(Text, Text)] -> [(Text, Text)]
+sanitizeTelemetryAttrs PiiRaw _ attrs = attrs
+sanitizeTelemetryAttrs mode mKey attrs =
+  map
+    ( \(k, v) ->
+        if k `elem` piiAttrKeys
+          then (k, sanitizePii mode mKey v)
+          else (k, v)
+    )
+    attrs
+  where
+    piiAttrKeys :: [Text]
+    piiAttrKeys = ["radius.user", "airdash.auth.user", "radius.peer"]
+
 -- | Configuration for OpenTelemetry tracing, metrics, and log export.
 data TelemetryConfig = TelemetryConfig
   { telServiceName :: !Text
@@ -143,6 +191,10 @@ data TelemetryConfig = TelemetryConfig
   -- ^ Optional @host:port@ bind address for the Prometheus @/metrics@ HTTP scrape listener (e.g. @"127.0.0.1:9464"@).
   , telOtlpTls :: !(Maybe TlsConfig)
   -- ^ Optional TLS/mTLS configuration (custom CA, client certificate, SNI override) for @https://@ OTLP HTTP/gRPC endpoints.
+  , telPiiMode :: !PiiMode
+  -- ^ Privacy mode for @User-Name@ and peer address emission in spans/logs (@raw@, @hash@, or @redact@; default @raw@).
+  , telPiiHashKey :: !(Maybe Text)
+  -- ^ Optional secret key/salt mixed into SHA-256 PII hashes when @pii_mode: hash@.
   }
   deriving stock (Eq, Generic)
 
@@ -174,6 +226,10 @@ instance Show TelemetryConfig where
       <> show (telPrometheusListen tc)
       <> ", telOtlpTls = "
       <> show (telOtlpTls tc)
+      <> ", telPiiMode = "
+      <> show (telPiiMode tc)
+      <> ", telPiiHashKey = "
+      <> maybe "Nothing" (const "Just <redacted>") (telPiiHashKey tc)
       <> "}"
 
 -- | Default 't:TelemetryConfig' (service @"airdash2"@, 100% sample ratio, request access logs enabled, all sinks disabled).
@@ -193,6 +249,8 @@ defaultTelemetryConfig =
     , telLogRequests = True
     , telPrometheusListen = Nothing
     , telOtlpTls = Nothing
+    , telPiiMode = PiiRaw
+    , telPiiHashKey = Nothing
     }
 
 instance FromJSON TelemetryConfig where
@@ -214,6 +272,8 @@ instance FromJSON TelemetryConfig where
       <*> o .:? "log_requests" .!= True
       <*> o .:? "prometheus_listen"
       <*> o .:? "otlp_tls"
+      <*> o .:? "pii_mode" .!= PiiRaw
+      <*> o .:? "pii_hash_key"
 
 -- | Evaluate a 'Sampler' deterministically against raw trace-ID bytes.
 shouldSample :: Sampler -> ByteString -> Bool

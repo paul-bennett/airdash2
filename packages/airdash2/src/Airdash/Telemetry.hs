@@ -29,6 +29,7 @@ module Airdash.Telemetry
   , emitLog
   , startRootSpanContext
   , startChildSpanContext
+  , telemetryPiiSanitizer
   ) where
 
 import Control.Concurrent (threadDelay)
@@ -328,6 +329,10 @@ startChildSpanContext parent = do
   sid <- newSpanId
   pure parent {scSpanId = sid}
 
+-- | Return the active PII sanitizer function configured on this 't:TelemetryHandle'.
+telemetryPiiSanitizer :: TelemetryHandle -> Text -> Text
+telemetryPiiSanitizer th = sanitizePii (telPiiMode (thConfig th)) (telPiiHashKey (thConfig th))
+
 -- | Execute an action inside an OpenTelemetry span.
 -- Supports always-sample-on-error and never blocks the RADIUS hot path.
 -- Short-circuits without CSPRNG ID allocation or queue writes when no batch sink is active
@@ -350,9 +355,11 @@ withSpan th mParent name kind initAttrs action
       attrsVar <- newTVarIO initAttrs
       startNs <- currentEpochNanos
       let parentSid = scSpanId <$> mParent
+          piiMode = telPiiMode (thConfig th)
+          piiKey = telPiiHashKey (thConfig th)
           emitSpan status = do
             endNs <- currentEpochNanos
-            finalAttrs <- readTVarIO attrsVar
+            finalAttrs <- sanitizeTelemetryAttrs piiMode piiKey <$> readTVarIO attrsVar
             let sp =
                   Span
                     { spanTraceId = scTraceId ctx
@@ -417,12 +424,14 @@ emitLog th mCtx lvl body attrs
   | thNoop th || maybe True (const False) (thFlusher th) = pure ()
   | otherwise = do
       ts <- currentEpochNanos
-      let rec =
+      let piiMode = telPiiMode (thConfig th)
+          piiKey = telPiiHashKey (thConfig th)
+          rec =
             LogRecord
               { lrTimestampNanos = ts
               , lrLevel = lvl
               , lrBody = body
-              , lrAttributes = attrs
+              , lrAttributes = sanitizeTelemetryAttrs piiMode piiKey attrs
               , lrTraceId = scTraceId <$> mCtx
               , lrSpanId = scSpanId <$> mCtx
               }

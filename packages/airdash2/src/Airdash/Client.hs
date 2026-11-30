@@ -28,10 +28,11 @@ module Airdash.Client
   , decodeResponseAvps
 
     -- * Live Request Execution (UDP, TCP, RadSec with RFC 5080 Retransmits)
+  , resolveClientSecret
   , sendClientRequest
   ) where
 
-import Control.Exception (SomeException, bracket, catch, onException, try)
+import Control.Exception (IOException, SomeException, bracket, catch, onException, try)
 import Data.Aeson (encode, object, (.=))
 import Data.Bits ((.|.))
 import Data.ByteString (ByteString)
@@ -91,6 +92,44 @@ defaultPortFor _ AccountingRequest = 1813
 defaultPortFor _ CoARequest = 3799
 defaultPortFor _ DisconnectRequest = 3799
 defaultPortFor _ _ = 1812
+
+-- | Resolve the RADIUS 't:SharedSecret' for @airdash2-client@ from CLI flags and
+-- environment variables without exposing secrets on the command line:
+--
+--   1. Rejects simultaneous @--secret@ and @--secret-file@.
+--   2. Reads @--secret-file@ (trimming trailing CR/LF).
+--   3. Uses explicit @--secret@ if provided.
+--   4. Falls back to @AIRDASH_SECRET@ environment variable when non-empty.
+--   5. Defaults to @"radsec"@ for 'TransportRadSec' per RFC 6614 §3.4.3.
+resolveClientSecret ::
+  Maybe String ->
+  Maybe FilePath ->
+  Maybe String ->
+  TransportKind ->
+  IO (Either Text SharedSecret)
+resolveClientSecret mCliSecret mSecretFile mEnvSecret transport =
+  case (mCliSecret, mSecretFile) of
+    (Just _, Just _) ->
+      pure (Left "--secret and --secret-file are mutually exclusive")
+    (Nothing, Just fp) -> do
+      eBytes <- try @IOException (BS.readFile fp)
+      pure $ case eBytes of
+        Left ex -> Left ("Failed to read --secret-file " <> T.pack fp <> ": " <> T.pack (show ex))
+        Right bs ->
+          let trimmed = fst (BS.spanEnd (\b -> b == 10 || b == 13) bs)
+           in if BS.null trimmed
+                then Left ("Secret file is empty: " <> T.pack fp)
+                else Right (SharedSecret trimmed)
+    (Just s, Nothing) ->
+      pure (Right (SharedSecret (TE.encodeUtf8 (T.pack s))))
+    (Nothing, Nothing) ->
+      case mEnvSecret of
+        Just envVal | not (null envVal) ->
+          pure (Right (SharedSecret (TE.encodeUtf8 (T.pack envVal))))
+        _ ->
+          case transport of
+            TransportRadSec -> pure (Right (SharedSecret "radsec"))
+            _ -> pure (Left "Missing --secret, --secret-file, or AIRDASH_SECRET (required for UDP and TCP transports)")
 
 -- | Parse a RADIUS packet code by name, short alias, or numeric wire code (1..255).
 parsePacketCode :: Text -> Either Text PacketCode

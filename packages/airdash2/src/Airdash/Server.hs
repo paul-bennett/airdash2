@@ -835,13 +835,14 @@ emitAccessLog tel telCfg dict ctx spanCtx reqPkt respCode latMs mDedup =
           case getAttrByName dict "User-Name" reqPkt of
             Right (Just (ValText u)) -> Just u
             _ -> Nothing
+        sanitize = telemetryPiiSanitizer tel
         body =
           reqCodeTxt
             <> " -> "
             <> respCodeTxt
             <> " (client="
             <> clientTxt
-            <> maybe "" (\u -> " user=" <> u) mUser
+            <> maybe "" (\u -> " user=" <> sanitize u) mUser
             <> maybe "" (\d -> " dedup=" <> d) mDedup
             <> " duration_ms="
             <> durTxt

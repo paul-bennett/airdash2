@@ -30,6 +30,9 @@ module Airdash.Config
   , defaultStatePinConfig
   , loadConfigFile
   , parseConfigYaml
+  , parseConfigYamlWithSecrets
+  , resolveConfigSecrets
+  , resolveSecretText
   , validateConfig
   , auditConfigWarnings
   , loadConfiguredDictionaries
@@ -60,11 +63,13 @@ import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
 import Data.Word (Word32, Word64)
 import Data.Yaml qualified as Yaml
 import GHC.Generics (Generic)
 import Network.ProtoDict
 import Network.Radius'.Types (IPv4 (..), PacketCode (..), SharedSecret (..), ipv6ToWord64Pair, parseIPv4, parseIPv6, word8ToCode)
+import System.Environment (lookupEnv)
 import Airdash.Auth.Backend
 import Airdash.Pipeline
 import Airdash.Policy (Policy, WeightedTarget (..), defaultHashAttrs)
@@ -461,7 +466,8 @@ instance FromJSON StatePinConfig where
       <*> o .:? "ttl_seconds" .!= 60
       <*> o .:? "max_entries_per_shard" .!= 4096
 
--- | Parse and validate an 't:AirdashConfig' from raw YAML bytes.
+-- | Parse and validate an 't:AirdashConfig' from raw YAML bytes without
+-- resolving external @file:@ / @env:@ / @${VAR}@ secret references.
 parseConfigYaml :: ByteString -> Either Text AirdashConfig
 parseConfigYaml bs =
   case Yaml.decodeEither' bs of
@@ -470,15 +476,149 @@ parseConfigYaml bs =
       validateConfig cfg
       Right cfg
 
--- | Read, parse, and validate an 't:AirdashConfig' YAML file from disk.
+-- | Parse YAML bytes, resolve any @file:@, @env:@, or @${ENV_VAR}@ secret
+-- references (client secrets, upstream secrets, REST/OTLP auth headers, and
+-- telemetry PII hash keys), and then run 'validateConfig' against the resolved
+-- secrets.
+parseConfigYamlWithSecrets :: ByteString -> IO (Either Text AirdashConfig)
+parseConfigYamlWithSecrets bs =
+  case Yaml.decodeEither' bs of
+    Left err -> pure (Left (T.pack (Yaml.prettyPrintParseException err)))
+    Right cfg0 -> do
+      eResolved <- resolveConfigSecrets cfg0
+      pure $ case eResolved of
+        Left err -> Left err
+        Right cfg -> validateConfig cfg >> Right cfg
+
+-- | Resolve a secret string supporting:
+--
+--   * @file:<path>@ — reads the file and trims trailing CR/LF characters.
+--   * @env:<VAR>@ — loads the value of environment variable @VAR@ (fails closed if unset).
+--   * Inline @${VAR}@ interpolations (e.g. @"Bearer ${OTLP_TOKEN}"@; fails closed if unset or unclosed).
+resolveSecretText :: Text -> IO (Either Text Text)
+resolveSecretText raw =
+  case T.stripPrefix "file:" raw of
+    Just pathTxt ->
+      let path = T.unpack (T.strip pathTxt)
+       in if null path
+            then pure (Left "Empty path in file: secret reference")
+            else do
+              eBytes <- try @IOException (BS.readFile path)
+              case eBytes of
+                Left ex -> pure (Left ("Failed to read secret file " <> T.pack path <> ": " <> T.pack (show ex)))
+                Right bs ->
+                  case TE.decodeUtf8' bs of
+                    Left _ -> pure (Left ("Secret file " <> T.pack path <> " is not valid UTF-8"))
+                    Right txt -> pure (Right (T.dropWhileEnd (\c -> c == '\r' || c == '\n') txt))
+    Nothing ->
+      case T.stripPrefix "env:" raw of
+        Just varTxt ->
+          let var = T.unpack (T.strip varTxt)
+           in if null var
+                then pure (Left "Empty variable name in env: secret reference")
+                else do
+                  mVal <- lookupEnv var
+                  pure $ case mVal of
+                    Nothing -> Left ("Environment variable not set for secret reference: " <> T.pack var)
+                    Just val -> Right (T.pack val)
+        Nothing -> expandEnvBraces raw
+  where
+    expandEnvBraces :: Text -> IO (Either Text Text)
+    expandEnvBraces txt =
+      case T.breakOn "${" txt of
+        (prefix, rest)
+          | T.null rest -> pure (Right prefix)
+          | otherwise ->
+              let afterOpen = T.drop 2 rest
+               in case T.breakOn "}" afterOpen of
+                    (varTxt, closing)
+                      | T.null closing -> pure (Left ("Unclosed ${...} secret reference in: " <> txt))
+                      | T.null (T.strip varTxt) -> pure (Left "Empty ${} environment variable reference")
+                      | otherwise -> do
+                          mVal <- lookupEnv (T.unpack (T.strip varTxt))
+                          case mVal of
+                            Nothing -> pure (Left ("Environment variable not set for secret reference: " <> varTxt))
+                            Just val -> do
+                              eTail <- expandEnvBraces (T.drop 1 closing)
+                              pure (fmap (\tl -> prefix <> T.pack val <> tl) eTail)
+
+-- | Resolve all external secret references (@file:@, @env:@, @${VAR}@) across
+-- client shared secrets, upstream shared secrets, REST backend headers, OTLP
+-- headers, and telemetry PII hash keys.
+resolveConfigSecrets :: AirdashConfig -> IO (Either Text AirdashConfig)
+resolveConfigSecrets cfg = do
+  eClients <- mapM resolveClient (cfgClients cfg)
+  case sequence eClients of
+    Left err -> pure (Left err)
+    Right clients -> do
+      eUps <- mapM resolveUpstream (cfgUpstreams cfg)
+      case sequence eUps of
+        Left err -> pure (Left err)
+        Right ups -> do
+          eBackends <- mapM resolveBackend (cfgBackends cfg)
+          case sequence eBackends of
+            Left err -> pure (Left err)
+            Right backends -> do
+              eTel <- resolveTelemetry (cfgTelemetry cfg)
+              pure $ case eTel of
+                Left err -> Left err
+                Right tel ->
+                  Right
+                    cfg
+                      { cfgClients = clients
+                      , cfgUpstreams = ups
+                      , cfgBackends = backends
+                      , cfgTelemetry = tel
+                      }
+  where
+    resolveSharedSecret :: SharedSecret -> IO (Either Text SharedSecret)
+    resolveSharedSecret (SharedSecret bs) =
+      case TE.decodeUtf8' bs of
+        Left _ -> pure (Right (SharedSecret bs))
+        Right txt -> fmap (SharedSecret . TE.encodeUtf8) <$> resolveSecretText txt
+
+    resolveClient c = do
+      eSec <- resolveSharedSecret (cdSecret c)
+      pure (fmap (\s -> c {cdSecret = s}) eSec)
+
+    resolveUpstream u =
+      case udSecret u of
+        Nothing -> pure (Right u)
+        Just sec -> fmap (\s -> u {udSecret = Just s}) <$> resolveSharedSecret sec
+
+    resolveHeaderMap :: Map Text Text -> IO (Either Text (Map Text Text))
+    resolveHeaderMap m = do
+      hdrPairs <-
+        mapM
+          (\(k, v) -> fmap (k,) <$> resolveSecretText v)
+          (Map.toList m)
+      pure (fmap Map.fromList (sequence hdrPairs))
+
+    resolveBackend (BackendRest bid rcfg) = do
+      eHdrs <- resolveHeaderMap (rbcHeaders rcfg)
+      pure (fmap (\hs -> BackendRest bid (rcfg {rbcHeaders = hs})) eHdrs)
+    resolveBackend other = pure (Right other)
+
+    resolveTelemetry tel = do
+      eHdrs <- resolveHeaderMap (telOtlpHeaders tel)
+      case eHdrs of
+        Left err -> pure (Left err)
+        Right hdrs ->
+          case telPiiHashKey tel of
+            Nothing -> pure (Right (tel {telOtlpHeaders = hdrs}))
+            Just keyTxt -> do
+              eKey <- resolveSecretText keyTxt
+              pure (fmap (\k -> tel {telOtlpHeaders = hdrs, telPiiHashKey = Just k}) eKey)
+
+-- | Read, parse, resolve file/env secrets, and validate an 't:AirdashConfig' YAML file from disk.
 -- Catches filesystem I/O errors (e.g. transiently missing files during atomic edits)
 -- and returns @Left err@ instead of throwing an uncaught 'IOException'.
 loadConfigFile :: FilePath -> IO (Either Text AirdashConfig)
 loadConfigFile path = do
   eBs <- try @IOException (BS.readFile path)
-  pure $ case eBs of
-    Left ex -> Left ("Failed to read config file " <> T.pack path <> ": " <> T.pack (show ex))
-    Right bs -> parseConfigYaml bs
+  case eBs of
+    Left ex -> pure (Left ("Failed to read config file " <> T.pack path <> ": " <> T.pack (show ex)))
+    Right bs -> parseConfigYamlWithSecrets bs
 
 -- | Validate referential integrity, duplicate IDs, port/CIDR/quorum/timeout bounds,
 -- explicit non-RadSec upstream secrets, packet codes, attribute mutations, and strict

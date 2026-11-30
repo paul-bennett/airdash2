@@ -7,12 +7,12 @@ import Data.ByteString.Char8 qualified as BS8
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Text.Encoding qualified as TE
 import Data.Text.IO qualified as TIO
 import Data.Word (Word8)
 import Network.ProtoDict
 import Network.Radius'
 import Options.Applicative
+import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..), exitWith)
 import System.IO (hFlush, stderr)
 import Text.Printf (printf)
@@ -24,6 +24,7 @@ data ClientOpts = ClientOpts
   { coHost :: !String
   , coPort :: !(Maybe Int)
   , coSecret :: !(Maybe String)
+  , coSecretFile :: !(Maybe FilePath)
   , coTransport :: !TransportKind
   , coCode :: !Text
   , coAttrs :: ![Text]
@@ -79,7 +80,14 @@ clientOptsParser =
           ( long "secret"
               <> short 's'
               <> metavar "SECRET"
-              <> help "RADIUS shared secret (defaults to \"radsec\" for --transport radsec)"
+              <> help "RADIUS shared secret (prefer --secret-file or AIRDASH_SECRET to avoid argv exposure; defaults to \"radsec\" for RadSec)"
+          )
+      )
+    <*> optional
+      ( strOption
+          ( long "secret-file"
+              <> metavar "FILE"
+              <> help "Read RADIUS shared secret from FILE (trailing CR/LF trimmed)"
           )
       )
     <*> option
@@ -215,11 +223,9 @@ main = do
     case parsePacketCode (coCode opts) of
       Left err -> dieWith 3 err
       Right c -> pure c
-  secret <-
-    case (coSecret opts, coTransport opts) of
-      (Just s, _) -> pure (SharedSecret (TE.encodeUtf8 (T.pack s)))
-      (Nothing, TransportRadSec) -> pure (SharedSecret "radsec")
-      (Nothing, _) -> dieWith 3 "Missing --secret (-s) (required for UDP and TCP transports)"
+  mEnvSecret <- lookupEnv "AIRDASH_SECRET"
+  eSecret <- resolveClientSecret (coSecret opts) (coSecretFile opts) mEnvSecret (coTransport opts)
+  secret <- either (dieWith 3) pure eSecret
 
   batches <- loadPacketInputs opts
   let port = fromMaybe (defaultPortFor (coTransport opts) defaultCode) (coPort opts)
