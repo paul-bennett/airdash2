@@ -3748,6 +3748,41 @@ liveIntegrationTests dict =
             case rSrvOnly of
               Left _ -> pure ()
               Right _ -> assertFailure "Expected RadSec mTLS to reject CA-signed certificate with serverAuth-only EKU"
+    , testCase "Issue #129: allowed_realms fails closed on invalid UTF-8, duplicate/missing User-Name, and PredRealmSuffix enforces dot boundaries" $ do
+        let reqWith avps = Packet AccessRequest 1 zeroAuthenticator avps
+            acctWith avps = Packet AccountingRequest 2 zeroAuthenticator avps
+            allow = [".corp.com"]
+        -- Valid allowed realm passes
+        checkPacketRealmAllowlist dict allow (reqWith [RawAvp 1 "alice@sub.corp.com"]) @?= Right ()
+        -- Non-UTF-8 User-Name fails closed
+        case checkPacketRealmAllowlist dict allow (reqWith [RawAvp 1 (BS.pack [0xff, 0xfe, 0x40, 0x63])]) of
+          Left _ -> pure ()
+          Right () -> assertFailure "Expected non-UTF-8 User-Name to fail closed under allowed_realms"
+        -- Duplicate User-Name AVPs fail closed (even if first is allowed)
+        case checkPacketRealmAllowlist dict allow (reqWith [RawAvp 1 "alice@corp.com", RawAvp 1 "mallory@evil.com"]) of
+          Left _ -> pure ()
+          Right () -> assertFailure "Expected duplicate User-Name AVPs to fail closed under allowed_realms"
+        -- Missing User-Name on Access-Request fails closed; Accounting-Request (e.g. Accounting-On) without User-Name allowed
+        case checkPacketRealmAllowlist dict allow (reqWith []) of
+          Left _ -> pure ()
+          Right () -> assertFailure "Expected missing User-Name on Access-Request to fail closed under allowed_realms"
+        checkPacketRealmAllowlist dict allow (acctWith []) @?= Right ()
+        -- Backslash-escaped NAI fails closed
+        case checkPacketRealmAllowlist dict allow (reqWith [RawAvp 1 "admin\\@corp.com"]) of
+          Left _ -> pure ()
+          Right () -> assertFailure "Expected backslash-escaped NAI to fail closed under allowed_realms"
+        -- PredRealmSuffix enforces dot-label boundaries (rejects evilcorp.com for corp.com and .corp.com)
+        let dummyClient = ClientDef (ClientId "c1") "NAS" "127.0.0.1" (SharedSecret "secret1234567890")
+            ctx = RequestContext dummyClient (PeerAddr "127.0.0.1" 1812) TransportUDP RoleAuth
+            pktExact = reqWith [RawAvp 1 "alice@corp.com"]
+            pktSub = reqWith [RawAvp 1 "alice@wifi.corp.com"]
+            pktEvil = reqWith [RawAvp 1 "alice@evilcorp.com"]
+        assertBool "PredRealmSuffix corp.com matches corp.com" (evalPredicate dict ctx pktExact (PredRealmSuffix "corp.com"))
+        assertBool "PredRealmSuffix corp.com matches wifi.corp.com" (evalPredicate dict ctx pktSub (PredRealmSuffix "corp.com"))
+        assertBool "PredRealmSuffix corp.com MUST NOT match evilcorp.com" (not (evalPredicate dict ctx pktEvil (PredRealmSuffix "corp.com")))
+        assertBool "PredRealmSuffix .corp.com matches corp.com" (evalPredicate dict ctx pktExact (PredRealmSuffix ".corp.com"))
+        assertBool "PredRealmSuffix .corp.com matches wifi.corp.com" (evalPredicate dict ctx pktSub (PredRealmSuffix ".corp.com"))
+        assertBool "PredRealmSuffix .corp.com MUST NOT match evilcorp.com" (not (evalPredicate dict ctx pktEvil (PredRealmSuffix ".corp.com")))
     ]
   where
     sendUdpOnceMaybe _ port wire =

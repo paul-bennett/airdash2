@@ -111,7 +111,10 @@ evalPredicate dict ctx pkt = go
     go (PredClientId cids) = cdId (rcClient ctx) `elem` cids
     go (PredRealmExact expected) = mRealm == Just (T.toLower expected)
     go (PredRealmSuffix suf) =
-      maybe False (\r -> T.toLower suf `T.isSuffixOf` r) mRealm
+      let lowerSuf = T.toLower suf
+          bare = maybe lowerSuf id (T.stripPrefix "." lowerSuf)
+       in not (T.null bare)
+            && maybe False (\r -> r == bare || ("." <> bare) `T.isSuffixOf` r) mRealm
     go (PredAttrPresent aName) =
       either (const False) (/= Nothing) (getAttrByName dict aName pkt)
     go (PredAttrEquals aName expected) =

@@ -20,7 +20,7 @@ module Network.Radius'.NAI
   ) where
 
 import Data.ByteString qualified as BS
-import Data.Char (isAlphaNum, isAscii, isControl, toLower)
+import Data.Char (GeneralCategory (..), generalCategory, isAlphaNum, isAscii, isControl, isSpace, toLower)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -49,25 +49,26 @@ data NAIError
   | NAITooLong !Int
   -- ^ UTF-8 byte length exceeded the RFC 7542 limit of 253 octets.
   | NAIControlChar
-  -- ^ Input contained an ASCII/Unicode control character.
+  -- ^ Input contained an ASCII/Unicode control or BIDI/format character.
   | NAIMultipleAtSigns
-  -- ^ Input contained more than one unescaped @\@@ separator.
+  -- ^ Input contained more than one @\@@ separator.
   | NAIInvalidUsername !Text
-  -- ^ Username portion contained forbidden whitespace or control characters.
+  -- ^ Username portion contained forbidden characters (whitespace, @\\@, @\@@, @!@, or controls).
   | NAIInvalidRealm !Text
   -- ^ Realm failed DNS-label syntax or length validation.
   | NAIEmptyDecoration
   -- ^ Decorated NAI contained an empty @!@-delimited realm segment.
   deriving stock (Eq, Show)
 
--- | Parse a UTF-8 NAI according to RFC 7542 (including §2.7 decorated NAIs and bare usernames).
+-- | Parse a UTF-8 NAI according to RFC 7542 §2.2 (including §2.7 decorated NAIs and bare usernames).
+-- Legacy RFC 4282 backslash escaping is strictly rejected per RFC 7542 §2.2.
 parseNai :: Text -> Either NAIError NAI
 parseNai raw
   | T.null raw = Left NAIEmpty
   | BS.length (TE.encodeUtf8 raw) > 253 = Left (NAITooLong (BS.length (TE.encodeUtf8 raw)))
-  | T.any isControl raw = Left NAIControlChar
+  | T.any isDisallowedControl raw = Left NAIControlChar
   | otherwise =
-      case splitUnescapedAt raw of
+      case splitAtSingle raw of
         Left err -> Left err
         Right (prefixPart, Nothing) -> do
           mUser <- parseOptionalUsername prefixPart
@@ -125,27 +126,39 @@ parseDecorated raw prefixPart outerRealm =
 parseOptionalUsername :: Text -> Either NAIError (Maybe Text)
 parseOptionalUsername u
   | T.null u = Right Nothing
-  | T.any (\c -> c == ' ' || c == '\t' || isControl c) u = Left (NAIInvalidUsername u)
+  | T.any isInvalidUsernameChar u = Left (NAIInvalidUsername u)
   | otherwise = Right (Just u)
-
-splitUnescapedAt :: Text -> Either NAIError (Text, Maybe Text)
-splitUnescapedAt txt = go 0 False Nothing
   where
-    len = T.length txt
-    go i escaped found
-      | i >= len =
-          case found of
-            Nothing -> Right (txt, Nothing)
-            Just idx -> Right (T.take idx txt, Just (T.drop (idx + 1) txt))
-      | escaped = go (i + 1) False found
-      | otherwise =
-          case T.index txt i of
-            '\\' -> go (i + 1) True found
-            '@' ->
-              case found of
-                Nothing -> go (i + 1) False (Just i)
-                Just _ -> Left NAIMultipleAtSigns
-            _ -> go (i + 1) False found
+    isInvalidUsernameChar c =
+      c == '\\'
+        || c == '@'
+        || c == '!'
+        || isSpace c
+        || isDisallowedControl c
+        || isForbiddenUnicodeCategory c
+
+splitAtSingle :: Text -> Either NAIError (Text, Maybe Text)
+splitAtSingle txt =
+  case T.splitOn "@" txt of
+    [prefixPart] -> Right (prefixPart, Nothing)
+    [prefixPart, realmPart] -> Right (prefixPart, Just realmPart)
+    _ -> Left NAIMultipleAtSigns
+
+isDisallowedControl :: Char -> Bool
+isDisallowedControl c = isControl c || generalCategory c == Format
+
+isForbiddenUnicodeCategory :: Char -> Bool
+isForbiddenUnicodeCategory c =
+  case generalCategory c of
+    Control -> True
+    Format -> True
+    Space -> True
+    LineSeparator -> True
+    ParagraphSeparator -> True
+    Surrogate -> True
+    PrivateUse -> True
+    NotAssigned -> True
+    _ -> False
 
 validateRealm :: Text -> Either NAIError ()
 validateRealm realm
@@ -167,7 +180,12 @@ validLabel lbl =
   where
     validLabelChar c
       | isAscii c = isAlphaNum c || c == '-'
-      | otherwise = not (isControl c) && c /= '@' && c /= '!' && c /= ' '
+      | otherwise =
+          not (isSpace c)
+            && not (isForbiddenUnicodeCategory c)
+            && c /= '\x3002' -- Ideographic full stop
+            && c /= '\xFF0E' -- Fullwidth full stop
+            && c /= '\xFF61' -- Halfwidth ideographic full stop
 
 -- | Normalize an NAI per RFC 7542 §2.4 (lowercasing ASCII realm labels while preserving username case).
 normalizeNai :: NAI -> NAI

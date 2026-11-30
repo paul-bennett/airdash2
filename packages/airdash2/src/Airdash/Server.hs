@@ -34,6 +34,7 @@ module Airdash.Server
   , detectProxyLoop
   , isValidRealmSyntax
   , isRealmAllowed
+  , checkPacketRealmAllowlist
   ) where
 
 import Control.Concurrent (threadDelay)
@@ -56,7 +57,7 @@ import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
 import Network.ProtoDict.Compile (lookupByName)
 import Network.ProtoDict.Types (AttrDef (..), AttrOid (..), Dictionary)
-import Network.Radius'.Attribute (getAttrByName, setAttrByName)
+import Network.Radius'.Attribute (getAttrByName, getAttrsByName, setAttrByName)
 import Network.Radius'.Crypto
 import Network.Radius'.NAI (naiRoutingRealm, normalizeNai, parseNai)
 import Network.Radius'.Types
@@ -885,11 +886,21 @@ isRealmAllowed allowlist rawRealm
            in r == bare || rule `T.isSuffixOf` r
       | otherwise = r == rule
 
+-- | Enforce @security.allowed_realms@ against an inbound RADIUS packet.
+-- Fails closed on undecodable @User-Name@ attributes (e.g., invalid UTF-8),
+-- duplicate @User-Name@ AVPs, missing @User-Name@ on @Access-Request@, malformed
+-- NAIs, bare usernames without a realm, and realms outside @allowlist@.
 checkPacketRealmAllowlist :: Dictionary -> [Text] -> Packet -> Either Text ()
 checkPacketRealmAllowlist _ [] _ = Right ()
 checkPacketRealmAllowlist dict allowlist pkt =
-  case getAttrByName dict "User-Name" pkt of
-    Right (Just (ValText uname)) ->
+  case getAttrsByName dict "User-Name" pkt of
+    Left err ->
+      Left ("Malformed User-Name attribute while security.allowed_realms is enforced: " <> T.pack (show err))
+    Right [] ->
+      if pktCode pkt == AccessRequest
+        then Left "Missing User-Name on Access-Request while security.allowed_realms is enforced"
+        else Right ()
+    Right [ValText uname] ->
       case parseNai uname of
         Left err -> Left ("Malformed NAI in User-Name: " <> T.pack (show err))
         Right nai ->
@@ -898,4 +909,7 @@ checkPacketRealmAllowlist dict allowlist pkt =
             Just realm
               | isRealmAllowed allowlist realm -> Right ()
               | otherwise -> Left ("Realm '" <> realm <> "' is not permitted by security.allowed_realms")
-    _ -> Right ()
+    Right [_] ->
+      Left "Non-text User-Name attribute while security.allowed_realms is enforced"
+    Right (_ : _ : _) ->
+      Left "Duplicate User-Name attributes are rejected while security.allowed_realms is enforced"

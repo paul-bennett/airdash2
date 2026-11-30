@@ -325,6 +325,19 @@ naiTests =
         parseNai "a@b@c.com" @?= Left NAIMultipleAtSigns
         parseNai "user@-bad.com" @?= Left (NAIInvalidRealm "-bad.com")
         parseNai "!user@visited.com" @?= Left NAIEmptyDecoration
+    , testCase "Issue #129: enforces strict RFC 7542 §2.2 (no backslash escaping, no BIDI/Unicode whitespace/dot-equivalents)" $ do
+        -- Backslash escaping removed in RFC 7542 §2.2: must reject admin\@untrusted.com and dangling trailing \
+        parseNai "admin\\@untrusted.com" @?= Left (NAIInvalidUsername "admin\\")
+        parseNai "admin\\" @?= Left (NAIInvalidUsername "admin\\")
+        parseNai "a\\b@example.com" @?= Left (NAIInvalidUsername "a\\b")
+        -- Unicode BIDI override (U+202E), NBSP (U+00A0), ideographic space (U+3000), and fullwidth/ideographic dots
+        parseNai "user@corp\x202E.com" @?= Left NAIControlChar
+        parseNai "user\x202E@corp.com" @?= Left NAIControlChar
+        parseNai "user@corp\x00A0.com" @?= Left (NAIInvalidRealm "corp\x00A0.com")
+        parseNai "user@corp\x3000.com" @?= Left (NAIInvalidRealm "corp\x3000.com")
+        parseNai "user@corp\xFF0E\&com" @?= Left (NAIInvalidRealm "corp\xFF0E\&com")
+        parseNai "user@corp\x3002\&com" @?= Left (NAIInvalidRealm "corp\x3002\&com")
+        parseNai "user\x00A0name@corp.com" @?= Left (NAIInvalidUsername "user\x00A0name")
     ]
 
 thCodegenTests :: TestTree
