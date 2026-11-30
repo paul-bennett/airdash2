@@ -13,6 +13,7 @@
 module Airdash.Transport.UDP
   ( -- * UDP Listener (with SO_REUSEADDR & tuned SO_RCVBUF/SO_SNDBUF)
     startUdpListener
+  , startUdpListenerWithOptions
   , sockAddrToPeer
 
     -- * Auto-Scaling Multi-Socket UDP Upstream Pool (>256 concurrent IDs)
@@ -50,7 +51,7 @@ import Network.Socket.ByteString qualified as SB
 import Numeric (showHex)
 import System.Timeout (timeout)
 import Airdash.Retransmit
-import Airdash.Transport.Stream (IdMask256, allocIdFromMaskFrom, freeIdInMask, fullIdMask)
+import Airdash.Transport.Stream (IdMask256, allocIdFromMaskFrom, applyIpv6OnlyOption, freeIdInMask, fullIdMask)
 import Airdash.Types (PeerAddr (..))
 
 -- | Default 4 MiB kernel UDP socket buffer target (silently falls back to OS max).
@@ -67,12 +68,24 @@ closeUdpSocketQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ()
 
 -- | Bind and start a UDP RADIUS listener with tuned socket buffers and bounded
 -- per-datagram concurrency, returning @(boundPort, socket, workerAsync)@.
+-- Uses the host OS default for @IPV6_V6ONLY@ on IPv6 binds.
 startUdpListener ::
   String ->
   Int ->
   (PeerAddr -> ByteString -> IO (Maybe ByteString)) ->
   IO (Int, Socket, Async ())
-startUdpListener host port onDatagram = do
+startUdpListener = startUdpListenerWithOptions Nothing
+
+-- | Like 'startUdpListener', with an optional explicit @IPV6_V6ONLY@ socket
+-- option for @AF_INET6@ binds (@Just True@ = IPv6-only, @Just False@ =
+-- dual-stack, @Nothing@ = host OS default).
+startUdpListenerWithOptions ::
+  Maybe Bool ->
+  String ->
+  Int ->
+  (PeerAddr -> ByteString -> IO (Maybe ByteString)) ->
+  IO (Int, Socket, Async ())
+startUdpListenerWithOptions mIpv6Only host port onDatagram = do
   let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Datagram}
   addrs <- Sock.getAddrInfo (Just hints) (Just host) (Just (show port))
   case addrs of
@@ -80,6 +93,7 @@ startUdpListener host port onDatagram = do
     (ai : _) ->
       bracketOnError (Sock.openSocket ai) closeUdpSocketQuietly $ \sock -> do
         Sock.setSocketOption sock Sock.ReuseAddr 1
+        applyIpv6OnlyOption sock ai mIpv6Only
         tuneUdpSocket sock
         Sock.bind sock (addrAddress ai)
         boundPort <- fromIntegral <$> Sock.socketPort sock

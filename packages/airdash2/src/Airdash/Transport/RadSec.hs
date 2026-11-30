@@ -482,7 +482,9 @@ startRadSecListenerDynamic host port tlsParamsVar getLimits onPacket = do
     Right (ai : _) -> do
       eStarted <- try @IOException $
         bracketOnError (Sock.openSocket ai) closeQuietly $ \sock -> do
+          initLimits <- getLimits
           Sock.setSocketOption sock Sock.ReuseAddr 1
+          applyIpv6OnlyOption sock ai (sllIpv6Only initLimits)
           Sock.bind sock (addrAddress ai)
           Sock.listen sock 128
           boundPort <- fromIntegral <$> Sock.socketPort sock

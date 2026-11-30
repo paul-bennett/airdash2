@@ -2,12 +2,18 @@
 # Demonstrates UDP, TCP (RFC 6613), RadSec (RFC 6614), CoA (RFC 5176),
 # RFC 5997 Status-Server probing, concurrent fan-out, and OpenTelemetry OTLP export.
 
+# Listener bind notes:
+#   host: "0.0.0.0" binds IPv4 only.
+#   host: "::" binds IPv6 using the OS default (dual-stack on Linux).
+#   Set ipv6_only: true on "::" to enforce IPV6_V6ONLY (allowing separate 0.0.0.0 and :: binds on the same port),
+#   or ipv6_only: false to explicitly request dual-stack mode.
 listeners:
   - name: auth-udp
     host: 0.0.0.0
     port: 1812
     transport: udp
     role: auth
+    # ipv6_only: true  # applies to IPv6 binds such as host: "::"
   - name: acct-udp
     host: 0.0.0.0
     port: 1813

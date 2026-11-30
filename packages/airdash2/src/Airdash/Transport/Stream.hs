@@ -21,6 +21,7 @@ module Airdash.Transport.Stream
   , sendFramedRadius
 
     -- * Full-Duplex Server Loop (shared by RFC 6613 TCP & RFC 6614 RadSec)
+  , applyIpv6OnlyOption
   , StreamListenerLimits (..)
   , defaultStreamListenerLimits
   , ConnRegistry
@@ -159,19 +160,30 @@ recvFramedRadius bs = do
 sendFramedRadius :: ByteStream -> ByteString -> IO ()
 sendFramedRadius = bsWriteAll
 
+-- | Apply an explicit @IPV6_V6ONLY@ socket option when binding an @AF_INET6@
+-- socket. Leaves non-IPv6 sockets and @Nothing@ (host OS default) untouched.
+applyIpv6OnlyOption :: Socket -> Sock.AddrInfo -> Maybe Bool -> IO ()
+applyIpv6OnlyOption sock ai mIpv6Only =
+  case (Sock.addrFamily ai, mIpv6Only) of
+    (Sock.AF_INET6, Just v6Only) ->
+      Sock.setSocketOption sock Sock.IPv6Only (if v6Only then 1 else 0)
+    _ -> pure ()
+
 -- | Resource & DoS limits for TCP (RFC 6613) and RadSec (RFC 6614) listeners.
 data StreamListenerLimits = StreamListenerLimits
   { sllMaxConnections :: !Int
   , sllReadTimeoutMs :: !Int
   , sllWriteTimeoutMs :: !Int
   , sllTlsHandshakeTimeoutMs :: !Int
+  , sllIpv6Only :: !(Maybe Bool)
+  -- ^ Optional explicit @IPV6_V6ONLY@ socket option for @AF_INET6@ binds (@Nothing@ = OS default).
   , sllAllowPeer :: PeerAddr -> IO Bool
   , sllOnConnOpen :: IO ()
   , sllOnConnClose :: IO ()
   , sllOnConnRejected :: Text -> IO ()
   }
 
--- | Default 't:StreamListenerLimits' (512 connections, 30 s read timeout, 10 s write timeout, 10 s TLS handshake timeout, allow all peers).
+-- | Default 't:StreamListenerLimits' (512 connections, 30 s read timeout, 10 s write timeout, 10 s TLS handshake timeout, OS-default @IPV6_V6ONLY@, allow all peers).
 defaultStreamListenerLimits :: StreamListenerLimits
 defaultStreamListenerLimits =
   StreamListenerLimits
@@ -179,6 +191,7 @@ defaultStreamListenerLimits =
     , sllReadTimeoutMs = 30000
     , sllWriteTimeoutMs = 10000
     , sllTlsHandshakeTimeoutMs = 10000
+    , sllIpv6Only = Nothing
     , sllAllowPeer = \_ -> pure True
     , sllOnConnOpen = pure ()
     , sllOnConnClose = pure ()

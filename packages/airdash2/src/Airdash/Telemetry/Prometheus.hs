@@ -29,6 +29,7 @@ module Airdash.Telemetry.Prometheus
   , parseListenHostPort
   , startPrometheusServer
   , startPrometheusServerWithLimits
+  , startPrometheusServerWithOptions
   ) where
 
 import Control.Concurrent (threadDelay)
@@ -53,7 +54,7 @@ import System.IO.Error (ioeGetErrorType, isEOFError, isIllegalOperation)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
 import Airdash.Telemetry.Types (MetricKind (..), MetricPoint (..))
-import Airdash.Transport.Stream (closeAllTrackedConns, newConnRegistry, spawnTrackedConn)
+import Airdash.Transport.Stream (applyIpv6OnlyOption, closeAllTrackedConns, newConnRegistry, spawnTrackedConn)
 
 -- | Standard explicit latency histogram boundaries in milliseconds, matching
 -- the OTLP exporter bucket boundaries.
@@ -299,7 +300,20 @@ startPrometheusServerWithLimits ::
   Int ->
   PrometheusRegistry ->
   IO (Int, Socket, Async ())
-startPrometheusServerWithLimits maxConnsRaw ioTimeoutMsRaw host port reg = do
+startPrometheusServerWithLimits maxConnsRaw ioTimeoutMsRaw =
+  startPrometheusServerWithOptions maxConnsRaw ioTimeoutMsRaw Nothing
+
+-- | Like 'startPrometheusServerWithLimits', with an optional explicit
+-- @IPV6_V6ONLY@ socket option for @AF_INET6@ binds.
+startPrometheusServerWithOptions ::
+  Int ->
+  Int ->
+  Maybe Bool ->
+  String ->
+  Int ->
+  PrometheusRegistry ->
+  IO (Int, Socket, Async ())
+startPrometheusServerWithOptions maxConnsRaw ioTimeoutMsRaw mIpv6Only host port reg = do
   let maxConns = if maxConnsRaw <= 0 then defaultPrometheusMaxConnections else maxConnsRaw
       ioTimeoutUs = max 100 ioTimeoutMsRaw * 1000
       hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Stream}
@@ -310,6 +324,7 @@ startPrometheusServerWithLimits maxConnsRaw ioTimeoutMsRaw host port reg = do
       sock <-
         bracketOnError (Sock.openSocket ai) closeQuietly $ \s -> do
           Sock.setSocketOption s Sock.ReuseAddr 1
+          applyIpv6OnlyOption s ai mIpv6Only
           Sock.bind s (addrAddress ai)
           Sock.listen s 64
           pure s

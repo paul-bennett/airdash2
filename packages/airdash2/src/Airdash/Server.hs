@@ -80,7 +80,7 @@ import Airdash.Transport
 import Airdash.Transport.RadSec (buildServerTlsParams, startRadSecListenerDynamic)
 import Airdash.Transport.Stream (StreamListenerLimits (..))
 import Airdash.Transport.TCP (startTcpListenerWithLimits)
-import Airdash.Transport.UDP (startUdpListener)
+import Airdash.Transport.UDP (startUdpListenerWithOptions)
 import Airdash.Types
 
 data ClientTokenBucket = ClientTokenBucket
@@ -460,6 +460,7 @@ startOneListener store dedup muxRt reg tel inFlightVar rateLimiter runner lc =
             , sllReadTimeoutMs = secStreamReadTimeoutMs sec
             , sllWriteTimeoutMs = secStreamWriteTimeoutMs sec
             , sllTlsHandshakeTimeoutMs = secTlsHandshakeTimeoutMs sec
+            , sllIpv6Only = lcIpv6Only lc
             , sllAllowPeer = \peer -> do
                 let ok = isJust (matchClient clients peer (lcTransport lc) (lcRole lc))
                 when (not ok) $ recordCounter tel "airdash.connections.unauthorized" 1 []
@@ -473,7 +474,7 @@ startOneListener store dedup muxRt reg tel inFlightVar rateLimiter runner lc =
             }
    in case lcTransport lc of
         TransportUDP -> do
-          eRes <- try @IOException (startUdpListener (lcHost lc) (lcPort lc) handler)
+          eRes <- try @IOException (startUdpListenerWithOptions (lcIpv6Only lc) (lcHost lc) (lcPort lc) handler)
           pure $ case eRes of
             Left ex -> Left ("UDP listener " <> lcName lc <> " failed to start: " <> T.pack (show ex))
             Right (p, s, w) -> Right (p, s, w, Nothing)

@@ -158,6 +158,15 @@ instance FromJSON AirdashConfig where
       <*> o .:? "telemetry" .!= defaultTelemetryConfig
 
 -- | Inbound RADIUS listener binding (UDP, TCP, or RadSec) and protocol role.
+--
+-- Bind host semantics:
+--
+--   * @\"0.0.0.0\"@ (default): IPv4 wildcard only.
+--   * @\"::\"@ with @lcIpv6Only = Nothing@: IPv6 wildcard using the host OS's
+--     @net.ipv6.bindv6only@ default (dual-stack on Linux, IPv6-only on BSD).
+--   * @\"::\"@ with @lcIpv6Only = Just True@: explicit @IPV6_V6ONLY = 1@
+--     (IPv6-only), allowing separate @0.0.0.0@ and @::@ listeners on the same port.
+--   * @\"::\"@ with @lcIpv6Only = Just False@: explicit @IPV6_V6ONLY = 0@ (dual-stack).
 data ListenerConfig = ListenerConfig
   { lcName :: !Text
   , lcHost :: !String
@@ -165,6 +174,8 @@ data ListenerConfig = ListenerConfig
   , lcTransport :: !TransportKind
   , lcRole :: !ListenerRole
   , lcTls :: !(Maybe TlsConfig)
+  , lcIpv6Only :: !(Maybe Bool)
+  -- ^ Optional explicit @IPV6_V6ONLY@ socket option for @AF_INET6@ binds (@Nothing@ = OS default).
   }
   deriving stock (Eq, Show, Generic)
 
@@ -177,6 +188,7 @@ instance FromJSON ListenerConfig where
       <*> o .:? "transport" .!= TransportUDP
       <*> o .:? "role" .!= RoleAuth
       <*> o .:? "tls"
+      <*> o .:? "ipv6_only"
 
 -- | Declarative YAML match criteria compiled into a 'Predicate'.
 data RouteMatchConfig = RouteMatchConfig
