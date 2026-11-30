@@ -3946,6 +3946,13 @@ liveIntegrationTests dict =
         assertBool "unknown_user counter recorded" (("airdash.auth.rejected", 1, [("reason", "unknown_user")]) `elem` ptCounters trUnk)
         assertBool "disabled counter recorded" (("airdash.auth.rejected", 1, [("reason", "disabled")]) `elem` ptCounters trDis)
         assertBool "bad_credentials counter recorded" (("airdash.auth.rejected", 1, [("reason", "bad_credentials")]) `elem` ptCounters trBad)
+    , testCase "Issue #117: 0.0.0.0/0 matches only IPv4, ::/0 matches only IPv6, and * matches both" $ do
+        assertBool "0.0.0.0/0 matches IPv4" (addressMatches "0.0.0.0/0" "192.0.2.1")
+        assertBool "0.0.0.0/0 rejects IPv6" (not (addressMatches "0.0.0.0/0" "2001:db8::1"))
+        assertBool "::/0 matches IPv6" (addressMatches "::/0" "2001:db8::1")
+        assertBool "::/0 rejects IPv4" (not (addressMatches "::/0" "192.0.2.1"))
+        assertBool "* matches IPv4" (addressMatches "*" "192.0.2.1")
+        assertBool "* matches IPv6" (addressMatches "*" "2001:db8::1")
     ]
   where
     sendUdpOnceMaybe _ port wire =

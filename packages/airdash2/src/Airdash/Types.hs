@@ -295,7 +295,7 @@ data ClientDef = ClientDef
   { cdId :: !ClientId
   , cdName :: !Text
   , cdAddress :: !Text
-  -- ^ IPv4 address, CIDR (e.g., @"10.0.0.0/8"@), or @"*"@ wildcard.
+  -- ^ IPv4 or IPv6 address, family-scoped CIDR (e.g., @"10.0.0.0/8"@, @"0.0.0.0/0"@ for IPv4, @"2001:db8::/32"@, @"::/0"@ for IPv6), or @"*"@ wildcard matching both families.
   , cdSecret :: !SharedSecret
   }
   deriving stock (Eq, Show, Generic)

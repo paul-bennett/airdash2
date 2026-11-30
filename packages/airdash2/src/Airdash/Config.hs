@@ -868,10 +868,11 @@ matchClient clients peer transport role = go clients
       | otherwise = go cs
 
 -- | Match an incoming peer IP (IPv4 or IPv6) against a client address specification
--- (@*@, @0.0.0.0/0@, @::/0@, exact canonical IPv4/IPv6, IPv4 CIDR, or IPv6 CIDR).
+-- (@*@ for any family, @0.0.0.0/0@ for IPv4 only, @::/0@ for IPv6 only, exact
+-- canonical IPv4/IPv6, IPv4 CIDR, or IPv6 CIDR).
 addressMatches :: Text -> Text -> Bool
 addressMatches spec peer
-  | spec == "*" || spec == "0.0.0.0/0" || spec == "::/0" = True
+  | spec == "*" = True
   | spec == peer = True
   | otherwise =
       case T.splitOn "/" spec of
