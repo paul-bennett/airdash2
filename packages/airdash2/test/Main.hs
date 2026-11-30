@@ -3783,6 +3783,58 @@ liveIntegrationTests dict =
         assertBool "PredRealmSuffix .corp.com matches corp.com" (evalPredicate dict ctx pktExact (PredRealmSuffix ".corp.com"))
         assertBool "PredRealmSuffix .corp.com matches wifi.corp.com" (evalPredicate dict ctx pktSub (PredRealmSuffix ".corp.com"))
         assertBool "PredRealmSuffix .corp.com MUST NOT match evilcorp.com" (not (evalPredicate dict ctx pktEvil (PredRealmSuffix ".corp.com")))
+    , testCase "Issue #130: Prometheus listener enforces conn cap, 431 oversized headers, tracked shutdown, 127.0.0.1 default, label dedup, gauge merge, max-series cap, and UnknownCode collapse" $ do
+        -- 1. :port defaults to 127.0.0.1 while explicit wildcards still work
+        parseListenHostPort ":9464" @?= Right ("127.0.0.1", 9464)
+        parseListenHostPort "0.0.0.0:9464" @?= Right ("0.0.0.0", 9464)
+        parseListenHostPort "[::]:9464" @?= Right ("::", 9464)
+
+        -- 2. packetCodeMetricLabel collapses UnknownCode values to bounded "UnknownCode"
+        packetCodeMetricLabel (UnknownCode 200) @?= "UnknownCode"
+        packetCodeMetricLabel (UnknownCode 255) @?= "UnknownCode"
+        packetCodeMetricLabel AccessRequest @?= "AccessRequest"
+
+        -- 3. Sanitized label deduplication, gauge/up-down # TYPE merge, and max-series cap
+        reg <- newPrometheusRegistryWithMaxSeries 3
+        observePrometheusMetric reg (MetricPoint "test.dup" MetricCounter 1.0 0 [("a.b", "v1"), ("a-b", "v2")])
+        observePrometheusMetric reg (MetricPoint "test.shared" MetricUpDownCounter 2.0 0 [("k", "u")])
+        observePrometheusMetric reg (MetricPoint "test.shared" MetricGauge 5.0 0 [("k", "g")])
+        -- 4th distinct series must be dropped by cap=3; updating an existing series still succeeds
+        observePrometheusMetric reg (MetricPoint "test.overflow" MetricCounter 9.0 0 [])
+        observePrometheusMetric reg (MetricPoint "test.dup" MetricCounter 3.0 0 [("a-b", "v2")])
+        snap <- snapshotPrometheusRegistry reg
+        let rendered = renderPrometheusMetrics snap
+        assertBool ("Expected deduplicated label a_b=\"v2\", got:\n" <> T.unpack rendered) ("test_dup{a_b=\"v2\"} 4.0" `T.isInfixOf` rendered)
+        assertBool ("Expected single # TYPE test_shared gauge header, got:\n" <> T.unpack rendered) (length (filter (== "# TYPE test_shared gauge") (T.lines rendered)) == 1)
+        assertBool ("Expected overflow series to be dropped by max-series cap, got:\n" <> T.unpack rendered) (not ("test_overflow" `T.isInfixOf` rendered))
+
+        -- 4. Live HTTP /metrics: 431 on oversized headers, concurrent connection cap=1, and tracked shutdown closing idle clients
+        (port, sock, worker) <- startPrometheusServerWithLimits 1 500 "127.0.0.1" 0 reg
+        let cleanupSrv = (Sock.close sock `catch` (\(_ :: SomeException) -> pure ())) >> cancel worker
+        flip finally cleanupSrv $ do
+          ai <- resolveAddrOne (Sock.defaultHints {addrSocketType = Stream}) "127.0.0.1" (show port)
+          -- 4a. Oversized headers (>16384 bytes) MUST return HTTP 431
+          bracket (Sock.openSocket ai) (\s -> Sock.close s `catch` (\(_ :: SomeException) -> pure ())) $ \s -> do
+            Sock.connect s (addrAddress ai)
+            let hugeHdr = "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: " <> BS.replicate 17000 0x41 <> "\r\n\r\n"
+            SB.sendAll s hugeHdr `catch` (\(_ :: SomeException) -> pure ())
+            resp <- SB.recv s 4096
+            assertBool ("Expected 431 Request Header Fields Too Large, got: " <> show resp) ("431" `BS.isInfixOf` resp)
+
+          -- 4b. Connection cap=1: hold 1 idle connection, 2nd connection must be rejected/closed immediately
+          bracket (Sock.openSocket ai) (\s -> Sock.close s `catch` (\(_ :: SomeException) -> pure ())) $ \sHold -> do
+            Sock.connect sHold (addrAddress ai)
+            -- Send partial request line so server accepts and enters handler without replying yet
+            SB.sendAll sHold "GET /met"
+            threadDelay 40_000
+            bracket (Sock.openSocket ai) (\s -> Sock.close s `catch` (\(_ :: SomeException) -> pure ())) $ \sExcess -> do
+              Sock.connect sExcess (addrAddress ai)
+              mBytes <- timeout 300_000 (SB.recv sExcess 1024 `catch` (\(_ :: SomeException) -> pure BS.empty))
+              mBytes @?= Just BS.empty
+            -- Now trigger shutdown while sHold is still open; sHold MUST observe EOF promptly
+            cleanupSrv
+            mHoldEof <- timeout 500_000 (SB.recv sHold 1024 `catch` (\(_ :: SomeException) -> pure BS.empty))
+            mHoldEof @?= Just BS.empty
     ]
   where
     sendUdpOnceMaybe _ port wire =

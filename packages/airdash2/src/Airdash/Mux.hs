@@ -59,6 +59,7 @@ import Airdash.Policy
 import Airdash.Retransmit (applyAcctDelayTime)
 import Airdash.StatusServer (HealthTracker, getTargetHealth)
 import Airdash.Telemetry
+import Airdash.Telemetry.Prometheus (packetCodeMetricLabel)
 import Airdash.Telemetry.Types (SpanContext, SpanKind (..))
 import Airdash.Transport (UpstreamPoolManager, sendToUpstreamWithRetransmit)
 import Airdash.Types
@@ -305,7 +306,7 @@ realizeDecision dict upMap mr ctx spanCtx req decision = do
   secCfg <- readTVarIO (mrSecurity mr)
   let secret = cdSecret (rcClient ctx)
       cidTxt = unClientId (cdId (rcClient ctx))
-      reqCodeTxt = T.pack (show (pktCode req))
+      reqCodeTxt = packetCodeMetricLabel (pktCode req)
       reqAuth = pktAuthenticator req
       needMa =
         hasMessageAuthenticator dict req
@@ -488,7 +489,7 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
     Nothing -> pure (OutcomeErr tid ("Upstream not configured: " <> unTargetId tid))
     Just ud ->
       let tidTxt = unTargetId tid
-          reqCodeTxt = T.pack (show (pktCode reqPkt))
+          reqCodeTxt = packetCodeMetricLabel (pktCode reqPkt)
           tel = mrTelemetry mr
        in withSpan
             tel
@@ -517,7 +518,7 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
                     Right (clientResp, retxCount) -> do
                       when (retxCount > 0) $
                         atomically (modifyTVar' attrsVar (("radius.retransmits", T.pack (show retxCount)) :))
-                      recordCounter tel "airdash.upstream.responses" 1 [("target", tidTxt), ("code", T.pack (show (pktCode clientResp)))]
+                      recordCounter tel "airdash.upstream.responses" 1 [("target", tidTxt), ("code", packetCodeMetricLabel (pktCode clientResp))]
                       recordHistogram tel "airdash.upstream.latency_ms" durMs [("target", tidTxt)]
                       when (pktCode clientResp == AccessChallenge) $
                         case getAttrByName dict "State" clientResp of

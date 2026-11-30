@@ -209,8 +209,8 @@ shutdownTelemetry th = do
   case thPromServer th of
     Nothing -> pure ()
     Just (_, sock, worker) -> do
-      cancel worker
       Sock.close sock `catch` (\(_ :: SomeException) -> pure ())
+      cancel worker
   flushTelemetry th
 
 -- | Immediately drain one batch from the span, metric, and log queues to all enabled sinks.

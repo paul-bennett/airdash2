@@ -17,42 +17,64 @@ module Airdash.Telemetry.Prometheus
   , PrometheusSnapshot (..)
   , HistogramBucketState (..)
   , defaultPrometheusBuckets
+  , defaultPrometheusMaxSeries
+  , defaultPrometheusMaxConnections
   , newPrometheusRegistry
+  , newPrometheusRegistryWithMaxSeries
   , observePrometheusMetric
   , snapshotPrometheusRegistry
   , renderPrometheusMetrics
   , sanitizePrometheusName
+  , packetCodeMetricLabel
   , parseListenHostPort
   , startPrometheusServer
+  , startPrometheusServerWithLimits
   ) where
 
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, async)
-import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVarIO)
-import Control.Exception (IOException, SomeException, catch, finally, try)
+import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, writeTVar)
+import Control.Exception (IOException, SomeException, bracketOnError, catch, finally, try)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
 import Data.Char (isAlphaNum, isAscii, isDigit)
-import Data.List (sortBy)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Ord (comparing)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Word (Word64)
+import Network.Radius'.Types (PacketCode (..))
 import Network.Socket (AddrInfo (..), Socket, SocketType (..))
 import Network.Socket qualified as Sock
 import Network.Socket.ByteString qualified as SB
+import System.IO.Error (ioeGetErrorType, isEOFError, isIllegalOperation)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
 import Airdash.Telemetry.Types (MetricKind (..), MetricPoint (..))
+import Airdash.Transport.Stream (closeAllTrackedConns, newConnRegistry, spawnTrackedConn)
 
 -- | Standard explicit latency histogram boundaries in milliseconds, matching
 -- the OTLP exporter bucket boundaries.
 defaultPrometheusBuckets :: [Double]
 defaultPrometheusBuckets = [0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0]
+
+-- | Default maximum distinct time series retained in a 't:PrometheusRegistry'
+-- to protect against unbounded cardinality growth (@10000@).
+defaultPrometheusMaxSeries :: Int
+defaultPrometheusMaxSeries = 10000
+
+-- | Default maximum concurrent HTTP scrape connections accepted by the
+-- Prometheus @/metrics@ listener (@64@).
+defaultPrometheusMaxConnections :: Int
+defaultPrometheusMaxConnections = 64
+
+-- | Bounded-cardinality Prometheus label value for a RADIUS 'PacketCode',
+-- collapsing all 'UnknownCode' values to @"UnknownCode"@.
+packetCodeMetricLabel :: PacketCode -> Text
+packetCodeMetricLabel (UnknownCode _) = "UnknownCode"
+packetCodeMetricLabel code = T.pack (show code)
 
 -- | Cumulative bucket counts, observation sum, and total count for a single
 -- Prometheus histogram time series.
@@ -76,31 +98,56 @@ data PrometheusSnapshot = PrometheusSnapshot
 emptySnapshot :: PrometheusSnapshot
 emptySnapshot = PrometheusSnapshot Map.empty Map.empty Map.empty Map.empty
 
--- | Opaque thread-safe Prometheus metric aggregation registry.
-newtype PrometheusRegistry = PrometheusRegistry (TVar PrometheusSnapshot)
+snapshotSeriesCount :: PrometheusSnapshot -> Int
+snapshotSeriesCount st =
+  Map.size (psCounters st)
+    + Map.size (psUpDown st)
+    + Map.size (psGauges st)
+    + Map.size (psHistograms st)
 
--- | Create an empty 't:PrometheusRegistry'.
+-- | Opaque thread-safe Prometheus metric aggregation registry with a bounded
+-- maximum distinct time-series cap.
+data PrometheusRegistry = PrometheusRegistry !Int !(TVar PrometheusSnapshot)
+
+-- | Create an empty 't:PrometheusRegistry' using 'defaultPrometheusMaxSeries'.
 newPrometheusRegistry :: IO PrometheusRegistry
-newPrometheusRegistry = PrometheusRegistry <$> newTVarIO emptySnapshot
+newPrometheusRegistry = newPrometheusRegistryWithMaxSeries defaultPrometheusMaxSeries
+
+-- | Create an empty 't:PrometheusRegistry' capped at @maxSeries@ distinct time
+-- series (@<= 0@ disables the cap).
+newPrometheusRegistryWithMaxSeries :: Int -> IO PrometheusRegistry
+newPrometheusRegistryWithMaxSeries maxSeries =
+  PrometheusRegistry maxSeries <$> newTVarIO emptySnapshot
 
 -- | Aggregate a single OpenTelemetry 't:MetricPoint' into the 't:PrometheusRegistry'.
+-- Deduplicates sanitized label keys and enforces the registry's max-series cap.
 observePrometheusMetric :: PrometheusRegistry -> MetricPoint -> IO ()
-observePrometheusMetric (PrometheusRegistry var) mp =
+observePrometheusMetric (PrometheusRegistry maxSeries var) mp =
   let normName = sanitizePrometheusName (mpName mp)
-      canonLabels = sortBy (comparing fst) [(sanitizeLabelName k, v) | (k, v) <- mpAttributes mp]
+      canonLabels = Map.toAscList (Map.fromList [(sanitizeLabelName k, v) | (k, v) <- mpAttributes mp])
       seriesKey = (normName, canonLabels)
       val = mpValue mp
    in atomically $
         modifyTVar' var $ \st ->
-          case mpKind mp of
-            MetricCounter ->
-              st {psCounters = Map.insertWith (+) seriesKey val (psCounters st)}
-            MetricUpDownCounter ->
-              st {psUpDown = Map.insertWith (+) seriesKey val (psUpDown st)}
-            MetricGauge ->
-              st {psGauges = Map.insert seriesKey val (psGauges st)}
-            MetricHistogram ->
-              st {psHistograms = Map.alter (Just . updateHist val) seriesKey (psHistograms st)}
+          let canInsert existing =
+                existing || maxSeries <= 0 || snapshotSeriesCount st < maxSeries
+           in case mpKind mp of
+                MetricCounter ->
+                  if canInsert (Map.member seriesKey (psCounters st))
+                    then st {psCounters = Map.insertWith (+) seriesKey val (psCounters st)}
+                    else st
+                MetricUpDownCounter ->
+                  if canInsert (Map.member seriesKey (psUpDown st))
+                    then st {psUpDown = Map.insertWith (+) seriesKey val (psUpDown st)}
+                    else st
+                MetricGauge ->
+                  if canInsert (Map.member seriesKey (psGauges st))
+                    then st {psGauges = Map.insert seriesKey val (psGauges st)}
+                    else st
+                MetricHistogram ->
+                  if canInsert (Map.member seriesKey (psHistograms st))
+                    then st {psHistograms = Map.alter (Just . updateHist val) seriesKey (psHistograms st)}
+                    else st
   where
     updateHist v Nothing =
       HistogramBucketState
@@ -117,7 +164,7 @@ observePrometheusMetric (PrometheusRegistry var) mp =
 
 -- | Read an atomic point-in-time 't:PrometheusSnapshot' from the registry.
 snapshotPrometheusRegistry :: PrometheusRegistry -> IO PrometheusSnapshot
-snapshotPrometheusRegistry (PrometheusRegistry var) = readTVarIO var
+snapshotPrometheusRegistry (PrometheusRegistry _ var) = readTVarIO var
 
 -- | Normalize an OpenTelemetry metric name (e.g. @airdash.packets.received@) to a
 -- valid Prometheus metric identifier (@airdash_packets_received@).
@@ -160,14 +207,15 @@ formatDouble d
   | isInfinite d = if d > 0 then "+Inf" else "-Inf"
   | otherwise = T.pack (show d)
 
--- | Render a 't:PrometheusSnapshot' in Prometheus text exposition format 0.0.4.
+-- | Render a 't:PrometheusSnapshot' in Prometheus text exposition format 0.0.4,
+-- merging up-down counters and gauges so each metric family emits a single @# TYPE@ header.
 renderPrometheusMetrics :: PrometheusSnapshot -> Text
 renderPrometheusMetrics snap =
   let counterLines = renderSimpleFamilies "counter" (psCounters snap)
-      upDownLines = renderSimpleFamilies "gauge" (psUpDown snap)
-      gaugeLines = renderSimpleFamilies "gauge" (psGauges snap)
+      mergedGauges = Map.union (psGauges snap) (psUpDown snap)
+      gaugeLines = renderSimpleFamilies "gauge" mergedGauges
       histLines = renderHistogramFamilies (psHistograms snap)
-      allLines = counterLines <> upDownLines <> gaugeLines <> histLines
+      allLines = counterLines <> gaugeLines <> histLines
    in if null allLines then "" else T.unlines allLines
   where
     groupByName :: Map (Text, [(Text, Text)]) a -> [(Text, [([(Text, Text)], a)])]
@@ -209,6 +257,8 @@ renderPrometheusMetrics snap =
        in bucketLines <> [infLine, sumLine, cntLine]
 
 -- | Parse a @host:port@ (or @[ipv6]:port@ / @:port@) bind address string.
+-- An omitted host (@:port@) safely defaults to @127.0.0.1@; specify @0.0.0.0:port@
+-- or @[::]:port@ explicitly to bind wildcard interfaces.
 parseListenHostPort :: Text -> Either Text (String, Int)
 parseListenHostPort raw =
   let trimmed = T.strip raw
@@ -223,7 +273,7 @@ parseListenHostPort raw =
             ("", _) -> Left ("Missing :port in listen address: " <> raw)
             (hostWithColon, portPart) ->
               let host = T.unpack (T.dropEnd 1 hostWithColon)
-                  effectiveHost = if null host then "0.0.0.0" else host
+                  effectiveHost = if null host then "127.0.0.1" else host
                in parsePort effectiveHost portPart
   where
     parsePort host portTxt =
@@ -232,43 +282,90 @@ parseListenHostPort raw =
         _ -> Left ("Invalid port in listen address: " <> raw)
 
 -- | Start a lightweight HTTP/1.1 Prometheus scrape listener serving @GET /metrics@
--- on @(host, port)@ (supporting @port = 0@ for ephemeral OS port assignment).
+-- on @(host, port)@ (supporting @port = 0@ for ephemeral OS port assignment),
+-- enforcing 'defaultPrometheusMaxConnections' and a 5-second read/write timeout.
 -- Returns @(boundPort, listenSocket, acceptWorkerAsync)@.
 startPrometheusServer :: String -> Int -> PrometheusRegistry -> IO (Int, Socket, Async ())
-startPrometheusServer host port reg = do
-  let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Stream}
+startPrometheusServer = startPrometheusServerWithLimits defaultPrometheusMaxConnections 5000
+
+-- | Like 'startPrometheusServer', with explicit concurrent connection cap and
+-- read/write timeout in milliseconds.
+startPrometheusServerWithLimits ::
+  -- | Maximum concurrent HTTP scrape connections (@<= 0@ defaults to 'defaultPrometheusMaxConnections').
+  Int ->
+  -- | Per-connection HTTP header read and response write timeout in milliseconds.
+  Int ->
+  String ->
+  Int ->
+  PrometheusRegistry ->
+  IO (Int, Socket, Async ())
+startPrometheusServerWithLimits maxConnsRaw ioTimeoutMsRaw host port reg = do
+  let maxConns = if maxConnsRaw <= 0 then defaultPrometheusMaxConnections else maxConnsRaw
+      ioTimeoutUs = max 100 ioTimeoutMsRaw * 1000
+      hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Stream}
   addrs <- Sock.getAddrInfo (Just hints) (Just host) (Just (show port))
   case addrs of
     [] -> ioError (userError ("Cannot resolve Prometheus listen address: " <> host))
     (ai : _) -> do
-      sock <- Sock.openSocket ai
-      Sock.setSocketOption sock Sock.ReuseAddr 1
-      Sock.bind sock (addrAddress ai)
-      Sock.listen sock 64
+      sock <-
+        bracketOnError (Sock.openSocket ai) closeQuietly $ \s -> do
+          Sock.setSocketOption s Sock.ReuseAddr 1
+          Sock.bind s (addrAddress ai)
+          Sock.listen s 64
+          pure s
       boundPort <- fromIntegral <$> Sock.socketPort sock
-      worker <- async (acceptLoop sock)
+      activeConns <- newTVarIO (0 :: Int)
+      connReg <- newConnRegistry
+      worker <- async (acceptLoop maxConns ioTimeoutUs sock activeConns connReg `finally` closeAllTrackedConns connReg)
       pure (boundPort, sock, worker)
   where
-    acceptLoop sock = do
+    closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
+
+    isFatalAcceptErr :: IOException -> Bool
+    isFatalAcceptErr ex =
+      isIllegalOperation ex
+        || isEOFError ex
+        || show (ioeGetErrorType ex) `elem` ["invalid argument", "hardware fault", "does not exist"]
+
+    acceptLoop maxConns ioTimeoutUs sock activeConns connReg = do
       eConn <- try (Sock.accept sock)
       case eConn of
-        Left (_ :: IOException) -> do
-          threadDelay 50_000
-          acceptLoop sock
+        Left (ex :: IOException) ->
+          if isFatalAcceptErr ex
+            then pure ()
+            else do
+              threadDelay 50_000
+              acceptLoop maxConns ioTimeoutUs sock activeConns connReg
         Right (cSock, _) -> do
-          _ <-
-            async $
-              handleHttpClient cSock reg
-                `catch` (\(_ :: SomeException) -> pure ())
-                `finally` (Sock.close cSock `catch` (\(_ :: SomeException) -> pure ()))
-          acceptLoop sock
+          admitted <- atomically $ do
+            cur <- readTVar activeConns
+            if cur >= maxConns
+              then pure False
+              else do
+                writeTVar activeConns (cur + 1)
+                pure True
+          if not admitted
+            then closeQuietly cSock
+            else
+              spawnTrackedConn connReg cSock $
+                ( handleHttpClient ioTimeoutUs cSock reg
+                    `catch` (\(_ :: SomeException) -> pure ())
+                )
+                  `finally` atomically (modifyTVar' activeConns (\c -> max 0 (c - 1)))
+          acceptLoop maxConns ioTimeoutUs sock activeConns connReg
 
-handleHttpClient :: Socket -> PrometheusRegistry -> IO ()
-handleHttpClient cSock reg = do
-  mReq <- timeout 5_000_000 (readRequestHeaders cSock BS.empty)
+maxPromHeaderBytes :: Int
+maxPromHeaderBytes = 16384
+
+handleHttpClient :: Int -> Socket -> PrometheusRegistry -> IO ()
+handleHttpClient ioTimeoutUs cSock reg = do
+  mReq <- timeout ioTimeoutUs (readRequestHeaders cSock)
   case mReq of
     Nothing -> pure ()
-    Just raw ->
+    Just (Left ()) ->
+      sendWithTimeout
+        "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Type: text/plain\r\nContent-Length: 31\r\nConnection: close\r\n\r\nRequest Header Fields Too Large"
+    Just (Right raw) ->
       let reqLine = BS.takeWhile (\b -> b /= 13 && b /= 10) raw
        in case BS8.words reqLine of
             (mth : path : _)
@@ -281,16 +378,40 @@ handleHttpClient cSock reg = do
                           <> "Content-Length: "
                           <> BS8.pack (show (BS.length body))
                           <> "\r\nConnection: close\r\n\r\n"
-                  SB.sendAll cSock (if mth == "HEAD" then hdr else hdr <> body)
+                  sendWithTimeout (if mth == "HEAD" then hdr else hdr <> body)
             _ ->
-              SB.sendAll
-                cSock
+              sendWithTimeout
                 "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found"
+  where
+    sendWithTimeout payload = do
+      _ <- timeout ioTimeoutUs (SB.sendAll cSock payload)
+      pure ()
 
-readRequestHeaders :: Socket -> ByteString -> IO ByteString
-readRequestHeaders cSock acc
-  | BS.length acc >= 16384 = pure acc
-  | "\r\n\r\n" `BS.isInfixOf` acc || "\n\n" `BS.isInfixOf` acc = pure acc
-  | otherwise = do
+readRequestHeaders :: Socket -> IO (Either () ByteString)
+readRequestHeaders cSock = go [] 0
+  where
+    hasEndOfHeaders bs = "\r\n\r\n" `BS.isInfixOf` bs || "\n\n" `BS.isInfixOf` bs
+
+    go chunksRev totalLen = do
       chunk <- SB.recv cSock 4096
-      if BS.null chunk then pure acc else readRequestHeaders cSock (acc <> chunk)
+      if BS.null chunk
+        then pure (Right (BS.concat (reverse chunksRev)))
+        else do
+          let chunksRev' = chunk : chunksRev
+              totalLen' = totalLen + BS.length chunk
+              assembled = BS.concat (reverse chunksRev')
+          if hasEndOfHeaders assembled
+            then
+              let beforeEnd =
+                    case BS.breakSubstring "\r\n\r\n" assembled of
+                      (prefix, rest) | not (BS.null rest) -> BS.length prefix + 4
+                      _ ->
+                        case BS.breakSubstring "\n\n" assembled of
+                          (prefix2, _) -> BS.length prefix2 + 2
+               in if beforeEnd > maxPromHeaderBytes
+                    then pure (Left ())
+                    else pure (Right assembled)
+            else
+              if totalLen' > maxPromHeaderBytes
+                then pure (Left ())
+                else go chunksRev' totalLen'

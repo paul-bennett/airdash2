@@ -74,6 +74,7 @@ import Airdash.Mux.Dedup
 import Airdash.Policy (Policy, PolicyExt)
 import Airdash.StatusServer
 import Airdash.Telemetry
+import Airdash.Telemetry.Prometheus (packetCodeMetricLabel)
 import Airdash.Telemetry.Types (SpanContext, SpanKind (..), TelemetryConfig (..))
 import Airdash.Transport
 import Airdash.Transport.RadSec (buildServerTlsParams, startRadSecListenerDynamic)
@@ -579,7 +580,7 @@ handleRawPacketBody rcfg dedup muxRt reg tel rateLimiter runner transport role p
             pure Nothing
           Right pkt ->
             let maxAvps = secMaxAvpsPerPacket (cfgSecurity (rcfgRaw rcfg))
-                reqCodeTxt = T.pack (show (pktCode pkt))
+                reqCodeTxt = packetCodeMetricLabel (pktCode pkt)
              in if maxAvps > 0 && length (pktAvps pkt) > maxAvps
                   then do
                     recordCounter tel "airdash.packets.too_many_avps" 1 [("client", cidTxt)]
@@ -612,7 +613,7 @@ handleRawPacketBody rcfg dedup muxRt reg tel rateLimiter runner transport role p
                         pure Nothing
                       Just replyPkt -> do
                         recordCounter tel "airdash.status_server.ok" 1 []
-                        recordCounter tel "airdash.packets.sent" 1 [("client", cidTxt), ("code", T.pack (show (pktCode replyPkt)))]
+                        recordCounter tel "airdash.packets.sent" 1 [("client", cidTxt), ("code", packetCodeMetricLabel (pktCode replyPkt))]
                         tEnd <- getMonotonicTimeNSec
                         let latMs = if tEnd >= tStart then fromIntegral (tEnd - tStart) / 1_000_000.0 else 0.0
                         emitAccessLog tel (cfgTelemetry (rcfgRaw rcfg)) dict ctx spanCtx pkt (pktCode replyPkt) latMs Nothing
@@ -648,7 +649,7 @@ handleRawPacketBody rcfg dedup muxRt reg tel rateLimiter runner transport role p
                                         Packet nakCode (pktId pkt) (pktAuthenticator pkt) (echoInboundProxyState dict pkt [])
                                   needNakMa = hasMessageAuthenticator dict pkt || secRequireMessageAuthenticatorAll secCfg
                                   signedNak = finalizeResponse dict secret (pktAuthenticator pkt) needNakMa baseNak
-                              recordCounter tel "airdash.packets.sent" 1 [("client", cidTxt), ("code", T.pack (show (pktCode signedNak)))]
+                              recordCounter tel "airdash.packets.sent" 1 [("client", cidTxt), ("code", packetCodeMetricLabel (pktCode signedNak))]
                               recordCoaNakMetric tel dict cidTxt signedNak
                               pure (Just (encodePacket signedNak))
                             Right () ->
@@ -716,7 +717,7 @@ handleRawPacketBody rcfg dedup muxRt reg tel rateLimiter runner transport role p
                                                 Just replyPkt -> do
                                                   let encoded = encodePacket replyPkt
                                                   completeDedup dedup dKey encoded
-                                                  recordCounter tel "airdash.packets.sent" 1 [("client", cidTxt), ("code", T.pack (show (pktCode replyPkt)))]
+                                                  recordCounter tel "airdash.packets.sent" 1 [("client", cidTxt), ("code", packetCodeMetricLabel (pktCode replyPkt))]
                                                   when (pktCode pkt == AccountingRequest && pktCode replyPkt /= AccountingResponse) $
                                                     recordCounter tel "airdash.acct.no_records" 1 [("client", cidTxt)]
                                                   recordCoaNakMetric tel dict cidTxt replyPkt
@@ -740,7 +741,7 @@ recordCoaNakMetric tel dict cidTxt replyPkt
             "airdash.coa.nak"
             1
             [ ("client", cidTxt)
-            , ("code", T.pack (show (pktCode replyPkt)))
+            , ("code", packetCodeMetricLabel (pktCode replyPkt))
             , ("error_cause", causeTxt)
             ]
 
