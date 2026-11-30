@@ -494,7 +494,23 @@ data UserRecord = UserRecord
   , urReplyAttrs :: !(Map Text Text)
   -- ^ Authorization reply attributes (resolved via 't:Network.ProtoDict.Types.Dictionary').
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Generic)
+
+instance Show UserRecord where
+  show u =
+    "UserRecord {urUsername = "
+      <> show (urUsername u)
+      <> ", urPassword = "
+      <> maybe "Nothing" (const "Just <redacted>") (urPassword u)
+      <> ", urPasswordHash = "
+      <> maybe "Nothing" (const "Just <redacted>") (urPasswordHash u)
+      <> ", urEnabled = "
+      <> show (urEnabled u)
+      <> ", urGroups = "
+      <> show (urGroups u)
+      <> ", urReplyAttrs = <"
+      <> show (Map.size (urReplyAttrs u))
+      <> " attrs>}"
 
 instance FromJSON UserRecord where
   parseJSON = withObject "UserRecord" $ \o ->
@@ -510,7 +526,6 @@ instance ToJSON UserRecord where
   toJSON u =
     object
       [ "username" .= urUsername u
-      , "password" .= urPassword u
       , "password_hash" .= urPasswordHash u
       , "enabled" .= urEnabled u
       , "groups" .= urGroups u
@@ -523,7 +538,14 @@ data ExternalAuthCheck
   | CheckChapChallenge !Text !Word8 !ByteString !ByteString
   -- ^ username, chapId, chapResponse (16 bytes), chapChallenge (16 bytes)
   | CheckCustom !Text ![(Text, Text)]
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Generic)
+
+instance Show ExternalAuthCheck where
+  show (CheckPapPassword u _) = "CheckPapPassword " <> show u <> " <redacted>"
+  show (CheckChapChallenge u cid _ _) =
+    "CheckChapChallenge " <> show u <> " " <> show cid <> " <redacted> <redacted>"
+  show (CheckCustom u kvs) =
+    "CheckCustom " <> show u <> " <" <> show (length kvs) <> " redacted>"
 
 -- | Result of an external verification call.
 data AuthOutcome

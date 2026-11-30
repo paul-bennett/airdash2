@@ -64,7 +64,7 @@ module Airdash.Policy
   ) where
 
 import Control.Monad (ap)
-import Data.Bits (bit, shiftR, xor)
+import Data.Bits (bit, shiftL, shiftR, xor, (.&.), (.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Int (Int64)
@@ -77,13 +77,15 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time (UTCTime)
-import Data.Word (Word64)
+import Data.Word (Word16, Word64, Word8)
 import Network.ProtoDict.Compile (lookupByName)
-import Network.ProtoDict.Types (AttrDef (..), AttrOid (..), Dictionary)
+import Network.ProtoDict.Types (AttrDef (..), AttrFlags (..), AttrOid (..), Dictionary, EncryptMethod (..))
 import Network.Radius'.Attribute (getAttrByName, parseAttrValueText, setAttrByName)
 import Network.Radius'.Auth (extractPapPassword, verifyChap, verifyPap, verifyPasswordHash)
+import Network.Radius'.Crypto (md5, setEncryptedAttr)
 import Network.Radius'.Types
 import Text.Printf (printf)
+import Text.Read (readMaybe)
 import Airdash.Types
 
 -- | Uninhabited extension GADT for standard policies without custom effects.
@@ -502,18 +504,18 @@ authenticateLocally bid mode extraAcceptAvps pkt = do
               pure (DecisionReject [RawAvp 18 "Authentication backend unavailable"])
             Right Nothing -> do
               incCounter "airdash.auth.rejected" 1 [("reason", "unknown_user")]
-              pure (DecisionReject [RawAvp 18 "Unknown user"])
+              pure (DecisionReject [RawAvp 18 "Authentication failed"])
             Right (Just urec)
               | not (urEnabled urec) -> do
                   incCounter "airdash.auth.rejected" 1 [("reason", "disabled")]
-                  pure (DecisionReject [RawAvp 18 "Account disabled"])
+                  pure (DecisionReject [RawAvp 18 "Authentication failed"])
               | verifyUserRecord dict secret pkt urec -> do
                   incCounter "airdash.auth.accepted" 1 [("backend", unBackendId bid)]
-                  let userAvps = compileReplyAttrMap dict (urReplyAttrs urec)
+                  let userAvps = compileReplyAttrMap dict secret (pktAuthenticator pkt) (urReplyAttrs urec)
                   pure (DecisionAccept (userAvps <> extraAcceptAvps))
               | otherwise -> do
                   incCounter "airdash.auth.rejected" 1 [("reason", "bad_credentials")]
-                  pure (DecisionReject [RawAvp 18 "Invalid credentials"])
+                  pure (DecisionReject [RawAvp 18 "Authentication failed"])
         AuthModeExternalVerify ->
           case buildExternalCheck dict secret uname pkt of
             Nothing -> do
@@ -528,11 +530,11 @@ authenticateLocally bid mode extraAcceptAvps pkt = do
                   pure (DecisionReject [RawAvp 18 "Authentication backend unavailable"])
                 Right (AuthAccepted replyMap) -> do
                   incCounter "airdash.auth.accepted" 1 [("backend", unBackendId bid)]
-                  let userAvps = compileReplyAttrMap dict replyMap
+                  let userAvps = compileReplyAttrMap dict secret (pktAuthenticator pkt) replyMap
                   pure (DecisionAccept (userAvps <> extraAcceptAvps))
                 Right (AuthRejected mReason) -> do
                   incCounter "airdash.auth.rejected" 1 [("reason", "external_reject")]
-                  let msg = maybe "Authentication rejected" id mReason
+                  let msg = maybe "Authentication failed" id mReason
                   pure (DecisionReject [RawAvp 18 (TE.encodeUtf8 msg)])
     _ -> pure (DecisionReject [RawAvp 18 "Missing User-Name"])
 
@@ -572,19 +574,49 @@ buildExternalCheck dict secret uname pkt =
               Just (CheckChapChallenge uname (BS.index raw 0) (BS.drop 1 raw) chal)
             _ -> Nothing
 
-compileReplyAttrMap :: Dictionary -> Map Text Text -> [RawAvp]
-compileReplyAttrMap dict m =
-  let base = Packet AccessAccept 0 zeroAuthenticator []
-      filled =
-        Map.foldlWithKey'
-          ( \p k v ->
-              case parseAttrValueText dict k v of
-                Just av -> either (const p) id (setAttrByName dict k av p)
-                Nothing -> p
-          )
-          base
-          m
+compileReplyAttrMap :: Dictionary -> SharedSecret -> Authenticator -> Map Text Text -> [RawAvp]
+compileReplyAttrMap dict secret reqAuth m =
+  let base = Packet AccessAccept 0 reqAuth []
+      saltSeed = md5 (unSharedSecret secret <> unAuthenticator reqAuth <> "airdash-local-reply-salt")
+      baseSalt15 :: Word16
+      baseSalt15 =
+        ( (fromIntegral (BS.index saltSeed 0) `shiftL` 8)
+            .|. fromIntegral (BS.index saltSeed 1)
+        )
+          .&. 0x7fff
+      step (idx, p) k v =
+        case lookupByName k dict of
+          Just def | flagEncrypt (adFlags def) /= EncryptNone ->
+            let (mTag, rawBodyTxt) = splitTagPrefix def v
+                plainBytes =
+                  case parseAttrValueText dict k rawBodyTxt of
+                    Just (ValTagged _ inner) -> attrValToPlainBytes rawBodyTxt inner
+                    Just av -> attrValToPlainBytes rawBodyTxt av
+                    Nothing -> TE.encodeUtf8 rawBodyTxt
+                s15 = (baseSalt15 + fromIntegral idx) .&. 0x7fff
+                salt2 = BS.pack [0x80 .|. fromIntegral (s15 `shiftR` 8) :: Word8, fromIntegral (s15 .&. 0xff)]
+                p' = either (const p) id (setEncryptedAttr dict (adOid def) secret reqAuth salt2 mTag plainBytes p)
+             in (idx + 1, p')
+          _ ->
+            case parseAttrValueText dict k v of
+              Just av -> (idx, either (const p) id (setAttrByName dict k av p))
+              Nothing -> (idx, p)
+      (_, filled) = Map.foldlWithKey' step (0 :: Int, base) m
    in pktAvps filled
+  where
+    splitTagPrefix def txt
+      | not (flagHasTag (adFlags def)) = (Nothing, txt)
+      | otherwise =
+          case T.breakOn ":" txt of
+            (tagPart, rest)
+              | not (T.null rest) ->
+                  case readMaybe (T.unpack tagPart) :: Maybe Int of
+                    Just n | n >= 1 && n <= 31 -> (Just (fromIntegral n), T.drop 1 rest)
+                    _ -> (Nothing, txt)
+            _ -> (Nothing, txt)
+    attrValToPlainBytes _ (ValText t) = TE.encodeUtf8 t
+    attrValToPlainBytes _ (ValOctets bs) = bs
+    attrValToPlainBytes rawTxt _ = TE.encodeUtf8 rawTxt
 
 -- Pure deterministic interpreters (Zero IO)
 

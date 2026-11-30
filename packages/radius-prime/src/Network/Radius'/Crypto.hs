@@ -51,6 +51,7 @@ module Network.Radius'.Crypto
   , decryptRawAttr
   , getDecryptedAttr
   , setEncryptedAttr
+  , addEncryptedAttr
 
     -- * Cross-Secret Dictionary-Driven Re-Keying
   , rekeyRequestPure
@@ -520,6 +521,25 @@ setEncryptedAttr dict oid secret reqAuth salt2 mTag plain pkt =
       newAvps <- encodeRawDefAvps dict def enc
       let cleaned = deleteAttrDef dict def pkt
       Right cleaned {pktAvps = pktAvps cleaned <> newAvps}
+
+-- | Encrypt a plaintext payload according to its dictionary 'AttrOid' and append it to the packet.
+addEncryptedAttr ::
+  Dictionary ->
+  AttrOid ->
+  SharedSecret ->
+  Authenticator ->
+  ByteString ->
+  Maybe Word8 ->
+  ByteString ->
+  Packet ->
+  Either CodecError Packet
+addEncryptedAttr dict oid secret reqAuth salt2 mTag plain pkt =
+  case lookupByOid oid dict of
+    Nothing -> Left (CodecOidNotFoundInDict oid)
+    Just def -> do
+      enc <- either (Left . CodecCryptoError) Right (encryptRawAttr def secret reqAuth salt2 mTag plain)
+      newAvps <- encodeRawDefAvps dict def enc
+      Right pkt {pktAvps = pktAvps pkt <> newAvps}
 
 -- Cross-Secret Re-Keying with O(1) dictEncryptedOids fast-path skip
 

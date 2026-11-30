@@ -18,14 +18,18 @@ module Airdash.Pipeline
   , evalPredicate
   , applyTransform
   , applyTransforms
+  , applyReplyTransforms
   , compileRoutes
   ) where
 
+import Data.Bits (shiftL, shiftR, (.&.), (.|.))
+import Data.ByteString qualified as BS
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
-import Network.ProtoDict.Compile (lookupValueNumber)
-import Network.ProtoDict.Types (Dictionary)
+import Data.Word (Word16, Word8)
+import Network.ProtoDict.Compile (lookupByName, lookupValueNumber)
+import Network.ProtoDict.Types (AttrDef (..), AttrFlags (..), Dictionary, EncryptMethod (..))
 import Network.Radius'.Attribute
   ( addAttrByName
   , deleteAttrByName
@@ -33,8 +37,10 @@ import Network.Radius'.Attribute
   , parseAttrValueText
   , setAttrByName
   )
+import Network.Radius'.Crypto (addEncryptedAttr, md5, setEncryptedAttr)
 import Network.Radius'.NAI (formatNai, naiRoutingRealm, normalizeNai, parseNai, stripDecoration)
 import Network.Radius'.Types
+import Text.Read (readMaybe)
 import Airdash.Policy
 import Airdash.Types
 
@@ -172,6 +178,61 @@ applyTransform dict tr pkt =
 applyTransforms :: Dictionary -> [AttrTransform] -> Packet -> Packet
 applyTransforms dict trs pkt = foldl (flip (applyTransform dict)) pkt trs
 
+-- | Apply an ordered list of reply 'AttrTransform' mutations, encrypting any
+-- attribute whose dictionary definition specifies @encrypt=1..3@ using the
+-- client 't:SharedSecret', inbound Request 't:Authenticator', and strictly
+-- unique derived RFC 2868 salts.
+applyReplyTransforms :: Dictionary -> SharedSecret -> Authenticator -> [AttrTransform] -> Packet -> Packet
+applyReplyTransforms dict secret reqAuth trs pkt0 = snd (foldl step (0 :: Int, pkt0) trs)
+  where
+    saltSeed = md5 (unSharedSecret secret <> unAuthenticator reqAuth <> "airdash-route-reply-salt")
+    baseSalt15 :: Word16
+    baseSalt15 =
+      ( (fromIntegral (BS.index saltSeed 0) `shiftL` 8)
+          .|. fromIntegral (BS.index saltSeed 1)
+      )
+        .&. 0x7fff
+
+    nextSalt2 idx =
+      let s15 = (baseSalt15 + fromIntegral idx) .&. 0x7fff
+       in BS.pack [0x80 .|. fromIntegral (s15 `shiftR` 8) :: Word8, fromIntegral (s15 .&. 0xff)]
+
+    attrValToPlainBytes _ (ValText t) = TE.encodeUtf8 t
+    attrValToPlainBytes _ (ValOctets bs) = bs
+    attrValToPlainBytes rawTxt _ = TE.encodeUtf8 rawTxt
+
+    splitTagPrefix def txt
+      | not (flagHasTag (adFlags def)) = (Nothing, txt)
+      | otherwise =
+          case T.breakOn ":" txt of
+            (tagPart, rest)
+              | not (T.null rest) ->
+                  case readMaybe (T.unpack tagPart) :: Maybe Int of
+                    Just n | n >= 1 && n <= 31 -> (Just (fromIntegral n), T.drop 1 rest)
+                    _ -> (Nothing, txt)
+            _ -> (Nothing, txt)
+
+    applyEncrypted encFn idx p aName raw =
+      case lookupByName aName dict of
+        Just def | flagEncrypt (adFlags def) /= EncryptNone ->
+          let (mTag, rawBodyTxt) = splitTagPrefix def raw
+              plainBytes =
+                case parseAttrValueText dict aName rawBodyTxt of
+                  Just (ValTagged _ inner) -> attrValToPlainBytes rawBodyTxt inner
+                  Just av -> attrValToPlainBytes rawBodyTxt av
+                  Nothing -> TE.encodeUtf8 rawBodyTxt
+              salt2 = nextSalt2 idx
+           in Just (idx + 1, either (const p) id (encFn dict (adOid def) secret reqAuth salt2 mTag plainBytes p))
+        _ -> Nothing
+
+    step (idx, p) tr =
+      case tr of
+        TransformSet aName raw ->
+          maybe (idx, applyTransform dict tr p) id (applyEncrypted setEncryptedAttr idx p aName raw)
+        TransformAdd aName raw ->
+          maybe (idx, applyTransform dict tr p) id (applyEncrypted addEncryptedAttr idx p aName raw)
+        _ -> (idx, applyTransform dict tr p)
+
 -- | Compile an ordered list of declarative 't:Route's directly into a pure 'PolicyExt'.
 compileRoutes :: [Route] -> PolicyExt ext
 compileRoutes routes pkt = do
@@ -188,17 +249,19 @@ compileRoutes routes pkt = do
           addSpanAttr "airdash.route" (routeName r)
           incCounter "airdash.policy.route_matched" 1 [("route", routeName r)]
           let transformed = applyTransforms dict (routeTransforms r) pkt
+              clientSec = cdSecret (rcClient ctx)
+              reqAuth = pktAuthenticator pkt
           case routeAction r of
             RouteAccept replyTrs -> do
-              let replyPkt = applyTransforms dict replyTrs (Packet AccessAccept (pktId pkt) (pktAuthenticator pkt) [])
+              let replyPkt = applyReplyTransforms dict clientSec reqAuth replyTrs (Packet AccessAccept (pktId pkt) reqAuth [])
               pure (DecisionAccept (pktAvps replyPkt))
             RouteReject replyTrs -> do
-              let replyPkt = applyTransforms dict replyTrs (Packet AccessReject (pktId pkt) (pktAuthenticator pkt) [])
+              let replyPkt = applyReplyTransforms dict clientSec reqAuth replyTrs (Packet AccessReject (pktId pkt) reqAuth [])
               pure (DecisionReject (pktAvps replyPkt))
             RouteDrop reason ->
               pure (DecisionDrop reason)
             RouteAuthenticate bid mode extraTrs -> do
-              let extraPkt = applyTransforms dict extraTrs (Packet AccessAccept (pktId pkt) (pktAuthenticator pkt) [])
+              let extraPkt = applyReplyTransforms dict clientSec reqAuth extraTrs (Packet AccessAccept (pktId pkt) reqAuth [])
               authenticateLocally bid mode (pktAvps extraPkt) transformed
             RouteMux targets respPol postMode stripDec usePin addPS ->
               pure $

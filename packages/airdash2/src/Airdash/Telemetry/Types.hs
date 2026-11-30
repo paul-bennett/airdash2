@@ -144,7 +144,37 @@ data TelemetryConfig = TelemetryConfig
   , telOtlpTls :: !(Maybe TlsConfig)
   -- ^ Optional TLS/mTLS configuration (custom CA, client certificate, SNI override) for @https://@ OTLP HTTP/gRPC endpoints.
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Generic)
+
+instance Show TelemetryConfig where
+  show tc =
+    "TelemetryConfig {telServiceName = "
+      <> show (telServiceName tc)
+      <> ", telOtlpEndpoint = "
+      <> show (telOtlpEndpoint tc)
+      <> ", telOtlpGrpcEndpoint = "
+      <> show (telOtlpGrpcEndpoint tc)
+      <> ", telOtlpHeaders = <"
+      <> show (Map.size (telOtlpHeaders tc))
+      <> " redacted>, telSampleRatio = "
+      <> show (telSampleRatio tc)
+      <> ", telQueueCapacity = "
+      <> show (telQueueCapacity tc)
+      <> ", telBatchSize = "
+      <> show (telBatchSize tc)
+      <> ", telFlushIntervalMs = "
+      <> show (telFlushIntervalMs tc)
+      <> ", telEnableConsole = "
+      <> show (telEnableConsole tc)
+      <> ", telEnableInMemory = "
+      <> show (telEnableInMemory tc)
+      <> ", telLogRequests = "
+      <> show (telLogRequests tc)
+      <> ", telPrometheusListen = "
+      <> show (telPrometheusListen tc)
+      <> ", telOtlpTls = "
+      <> show (telOtlpTls tc)
+      <> "}"
 
 -- | Default 't:TelemetryConfig' (service @"airdash2"@, 100% sample ratio, request access logs enabled, all sinks disabled).
 defaultTelemetryConfig :: TelemetryConfig

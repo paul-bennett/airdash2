@@ -109,7 +109,31 @@ data AirdashConfig = AirdashConfig
   , cfgSecurity :: !SecurityConfig
   , cfgTelemetry :: !TelemetryConfig
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Generic)
+
+instance Show AirdashConfig where
+  show cfg =
+    "AirdashConfig {cfgDictionaries = "
+      <> show (cfgDictionaries cfg)
+      <> ", cfgListeners = "
+      <> show (cfgListeners cfg)
+      <> ", cfgClients = "
+      <> show (cfgClients cfg)
+      <> ", cfgUpstreams = "
+      <> show (cfgUpstreams cfg)
+      <> ", cfgBackends = "
+      <> show (cfgBackends cfg)
+      <> ", cfgRoutes = <"
+      <> show (length (cfgRoutes cfg))
+      <> " routes>, cfgDedup = "
+      <> show (cfgDedup cfg)
+      <> ", cfgStatePin = "
+      <> show (cfgStatePin cfg)
+      <> ", cfgSecurity = "
+      <> show (cfgSecurity cfg)
+      <> ", cfgTelemetry = "
+      <> show (cfgTelemetry cfg)
+      <> "}"
 
 instance FromJSON AirdashConfig where
   parseJSON = withObject "AirdashConfig" $ \o -> do

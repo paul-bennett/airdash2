@@ -23,6 +23,9 @@ module Network.Radius'.TH
   , thSetAttr
   , thAddAttr
   , thDeleteAttr
+  , thGetDecrypted
+  , thSetEncrypted
+  , thAddEncrypted
   , thLookupValueName
   , unwrapText
   , unwrapOctets
@@ -54,6 +57,7 @@ import Language.Haskell.TH
 import Language.Haskell.TH.Syntax (Lift (..), addDependentFile)
 import Network.ProtoDict
 import Network.Radius'.Attribute
+import Network.Radius'.Crypto (addEncryptedAttr, getDecryptedAttr, setEncryptedAttr)
 import Network.Radius'.Types
 
 -- | Configuration options controlling Template Haskell dictionary binding generation.
@@ -143,54 +147,10 @@ genSingleAttr dictName base def = do
   defExp <- lift def
   let attrSig = SigD attrN (ConT ''AttrDef)
       attrVal = ValD (VarP attrN) (NormalB defExp) []
-
-  (hsTy, wrapE, unwrapE) <- attrHaskellCodec def
+      eitherTy t = ConT ''Either `AppT` ConT ''CodecError `AppT` t
 
   pktVar <- newName "pkt"
-  valVar <- newName "v"
-
-  let eitherTy t = ConT ''Either `AppT` ConT ''CodecError `AppT` t
-      getSig = SigD getN (ArrowT `AppT` ConT ''Packet `AppT` eitherTy (ConT ''Maybe `AppT` hsTy))
-      getVal =
-        FunD
-          getN
-          [ Clause
-              [VarP pktVar]
-              (NormalB (VarE 'thGetFirst `AppE` unwrapE `AppE` dictE `AppE` attrE `AppE` VarE pktVar))
-              []
-          ]
-
-      getsSig = SigD getsN (ArrowT `AppT` ConT ''Packet `AppT` eitherTy (ListT `AppT` hsTy))
-      getsVal =
-        FunD
-          getsN
-          [ Clause
-              [VarP pktVar]
-              (NormalB (VarE 'thGetAll `AppE` unwrapE `AppE` dictE `AppE` attrE `AppE` VarE pktVar))
-              []
-          ]
-
-      setSig = SigD setN (ArrowT `AppT` hsTy `AppT` (ArrowT `AppT` ConT ''Packet `AppT` eitherTy (ConT ''Packet)))
-      setVal =
-        FunD
-          setN
-          [ Clause
-              [VarP valVar, VarP pktVar]
-              (NormalB (VarE 'thSetAttr `AppE` wrapE `AppE` dictE `AppE` attrE `AppE` VarE valVar `AppE` VarE pktVar))
-              []
-          ]
-
-      addSig = SigD addN (ArrowT `AppT` hsTy `AppT` (ArrowT `AppT` ConT ''Packet `AppT` eitherTy (ConT ''Packet)))
-      addVal =
-        FunD
-          addN
-          [ Clause
-              [VarP valVar, VarP pktVar]
-              (NormalB (VarE 'thAddAttr `AppE` wrapE `AppE` dictE `AppE` attrE `AppE` VarE valVar `AppE` VarE pktVar))
-              []
-          ]
-
-      delSig = SigD delN (ArrowT `AppT` ConT ''Packet `AppT` ConT ''Packet)
+  let delSig = SigD delN (ArrowT `AppT` ConT ''Packet `AppT` ConT ''Packet)
       delVal =
         FunD
           delN
@@ -200,7 +160,138 @@ genSingleAttr dictName base def = do
               []
           ]
 
-  pure [attrSig, attrVal, getSig, getVal, getsSig, getsVal, setSig, setVal, addSig, addVal, delSig, delVal]
+  if flagEncrypt (adFlags def) /= EncryptNone
+    then do
+      secVar <- newName "secret"
+      authVar <- newName "reqAuth"
+      saltVar <- newName "salt2"
+      tagVar <- newName "mTag"
+      plainVar <- newName "plain"
+      let decResTy = ConT ''Maybe `AppT` (TupleT 2 `AppT` (ConT ''Maybe `AppT` ConT ''Word8) `AppT` ConT ''ByteString)
+          getSig =
+            SigD
+              getN
+              ( ArrowT
+                  `AppT` ConT ''SharedSecret
+                  `AppT` (ArrowT `AppT` ConT ''Authenticator `AppT` (ArrowT `AppT` ConT ''Packet `AppT` eitherTy decResTy))
+              )
+          getVal =
+            FunD
+              getN
+              [ Clause
+                  [VarP secVar, VarP authVar, VarP pktVar]
+                  ( NormalB
+                      ( VarE 'thGetDecrypted
+                          `AppE` dictE
+                          `AppE` attrE
+                          `AppE` VarE secVar
+                          `AppE` VarE authVar
+                          `AppE` VarE pktVar
+                      )
+                  )
+                  []
+              ]
+          encFnTy =
+            ArrowT
+              `AppT` ConT ''SharedSecret
+              `AppT` ( ArrowT
+                         `AppT` ConT ''Authenticator
+                         `AppT` ( ArrowT
+                                    `AppT` ConT ''ByteString
+                                    `AppT` ( ArrowT
+                                               `AppT` (ConT ''Maybe `AppT` ConT ''Word8)
+                                               `AppT` ( ArrowT
+                                                          `AppT` ConT ''ByteString
+                                                          `AppT` (ArrowT `AppT` ConT ''Packet `AppT` eitherTy (ConT ''Packet))
+                                                      )
+                                           )
+                                )
+                     )
+          setSig = SigD setN encFnTy
+          setVal =
+            FunD
+              setN
+              [ Clause
+                  [VarP secVar, VarP authVar, VarP saltVar, VarP tagVar, VarP plainVar, VarP pktVar]
+                  ( NormalB
+                      ( VarE 'thSetEncrypted
+                          `AppE` dictE
+                          `AppE` attrE
+                          `AppE` VarE secVar
+                          `AppE` VarE authVar
+                          `AppE` VarE saltVar
+                          `AppE` VarE tagVar
+                          `AppE` VarE plainVar
+                          `AppE` VarE pktVar
+                      )
+                  )
+                  []
+              ]
+          addSig = SigD addN encFnTy
+          addVal =
+            FunD
+              addN
+              [ Clause
+                  [VarP secVar, VarP authVar, VarP saltVar, VarP tagVar, VarP plainVar, VarP pktVar]
+                  ( NormalB
+                      ( VarE 'thAddEncrypted
+                          `AppE` dictE
+                          `AppE` attrE
+                          `AppE` VarE secVar
+                          `AppE` VarE authVar
+                          `AppE` VarE saltVar
+                          `AppE` VarE tagVar
+                          `AppE` VarE plainVar
+                          `AppE` VarE pktVar
+                      )
+                  )
+                  []
+              ]
+      pure [attrSig, attrVal, getSig, getVal, setSig, setVal, addSig, addVal, delSig, delVal]
+    else do
+      (hsTy, wrapE, unwrapE) <- attrHaskellCodec def
+      valVar <- newName "v"
+      let getSig = SigD getN (ArrowT `AppT` ConT ''Packet `AppT` eitherTy (ConT ''Maybe `AppT` hsTy))
+          getVal =
+            FunD
+              getN
+              [ Clause
+                  [VarP pktVar]
+                  (NormalB (VarE 'thGetFirst `AppE` unwrapE `AppE` dictE `AppE` attrE `AppE` VarE pktVar))
+                  []
+              ]
+
+          getsSig = SigD getsN (ArrowT `AppT` ConT ''Packet `AppT` eitherTy (ListT `AppT` hsTy))
+          getsVal =
+            FunD
+              getsN
+              [ Clause
+                  [VarP pktVar]
+                  (NormalB (VarE 'thGetAll `AppE` unwrapE `AppE` dictE `AppE` attrE `AppE` VarE pktVar))
+                  []
+              ]
+
+          setSig = SigD setN (ArrowT `AppT` hsTy `AppT` (ArrowT `AppT` ConT ''Packet `AppT` eitherTy (ConT ''Packet)))
+          setVal =
+            FunD
+              setN
+              [ Clause
+                  [VarP valVar, VarP pktVar]
+                  (NormalB (VarE 'thSetAttr `AppE` wrapE `AppE` dictE `AppE` attrE `AppE` VarE valVar `AppE` VarE pktVar))
+                  []
+              ]
+
+          addSig = SigD addN (ArrowT `AppT` hsTy `AppT` (ArrowT `AppT` ConT ''Packet `AppT` eitherTy (ConT ''Packet)))
+          addVal =
+            FunD
+              addN
+              [ Clause
+                  [VarP valVar, VarP pktVar]
+                  (NormalB (VarE 'thAddAttr `AppE` wrapE `AppE` dictE `AppE` attrE `AppE` VarE valVar `AppE` VarE pktVar))
+                  []
+              ]
+
+      pure [attrSig, attrVal, getSig, getVal, getsSig, getsVal, setSig, setVal, addSig, addVal, delSig, delVal]
 
 attrHaskellCodec :: AttrDef -> Q (Type, Exp, Exp)
 attrHaskellCodec def
@@ -325,6 +416,42 @@ thAddAttr wrap dict def val = addAttrDef dict def (wrap val)
 -- | Runtime helper for generated @delete<Attr>@ bindings: remove all occurrences of an attribute.
 thDeleteAttr :: Dictionary -> AttrDef -> Packet -> Packet
 thDeleteAttr = deleteAttrDef
+
+-- | Runtime helper for generated @get<Attr>@ bindings on encrypted attributes: decrypt using secret and authenticator.
+thGetDecrypted ::
+  Dictionary ->
+  AttrDef ->
+  SharedSecret ->
+  Authenticator ->
+  Packet ->
+  Either CodecError (Maybe (Maybe Word8, ByteString))
+thGetDecrypted dict def = getDecryptedAttr dict (adOid def)
+
+-- | Runtime helper for generated @set<Attr>@ bindings on encrypted attributes: encrypt and replace using secret and authenticator.
+thSetEncrypted ::
+  Dictionary ->
+  AttrDef ->
+  SharedSecret ->
+  Authenticator ->
+  ByteString ->
+  Maybe Word8 ->
+  ByteString ->
+  Packet ->
+  Either CodecError Packet
+thSetEncrypted dict def = setEncryptedAttr dict (adOid def)
+
+-- | Runtime helper for generated @add<Attr>@ bindings on encrypted attributes: encrypt and append using secret and authenticator.
+thAddEncrypted ::
+  Dictionary ->
+  AttrDef ->
+  SharedSecret ->
+  Authenticator ->
+  ByteString ->
+  Maybe Word8 ->
+  ByteString ->
+  Packet ->
+  Either CodecError Packet
+thAddEncrypted dict def = addEncryptedAttr dict (adOid def)
 
 -- | Runtime helper for generated @<attr>Name@ bindings: resolve a numeric enum value to its symbolic name.
 thLookupValueName :: Dictionary -> Text -> Word32 -> Maybe Text

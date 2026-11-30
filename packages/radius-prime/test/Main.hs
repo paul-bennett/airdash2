@@ -366,6 +366,23 @@ thCodegenTests =
         p1 <- either (assertFailure . show) pure (CVB.setAcmeTenantId "tenant-42" p0 >>= CVB.setAcmeTier CVB.valAcmeTierEnterprise)
         CVB.getAcmeTenantId p1 @?= Right (Just "tenant-42")
         CVB.getAcmeTier p1 @?= Right (Just 10)
+    , testCase "Issue #131: TH encrypted attribute bindings require SharedSecret and Authenticator and never emit plaintext" $ do
+        let sec = SharedSecret "th-crypto-secret-1234"
+            reqAuth = Authenticator (BS.pack [1 .. 16])
+            salt2 = BS.pack [0x81, 0x23]
+            p0 = Packet AccessRequest 5 reqAuth []
+        -- User-Password (encrypt=1) requires secret + reqAuth and encrypts on the wire
+        pUp <- either (assertFailure . show) pure (GB.setUserPassword sec reqAuth salt2 Nothing "super-secret-pw" p0)
+        case [avpValue a | a <- pktAvps pUp, avpType a == 2] of
+          [raw] -> assertBool "User-Password wire AVP must not contain plaintext" (not ("super-secret-pw" `BS.isInfixOf` raw))
+          other -> assertFailure ("Expected 1 User-Password AVP, got: " <> show other)
+        GB.getUserPassword sec reqAuth pUp @?= Right (Just (Nothing, "super-secret-pw"))
+        -- Tunnel-Password (encrypt=2, has_tag) requires secret + reqAuth + salt2 and round-trips tagged plaintext
+        pTp <- either (assertFailure . show) pure (GB.setTunnelPassword sec reqAuth salt2 (Just 3) "vlan-secret" p0)
+        case [avpValue a | a <- pktAvps pTp, avpType a == 69] of
+          [raw] -> assertBool "Tunnel-Password wire AVP must not contain plaintext" (not ("vlan-secret" `BS.isInfixOf` raw))
+          other -> assertFailure ("Expected 1 Tunnel-Password AVP, got: " <> show other)
+        GB.getTunnelPassword sec reqAuth pTp @?= Right (Just (Just 3, "vlan-secret"))
     ]
 
 propertyTests :: TestTree

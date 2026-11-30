@@ -3341,14 +3341,13 @@ liveIntegrationTests dict =
                                   let body =
                                         BL.toStrict $
                                           Aeson.encode $
-                                            UserRecord
-                                              { urUsername = "tlsuser"
-                                              , urPassword = Just "tls-pass"
-                                              , urPasswordHash = Nothing
-                                              , urEnabled = True
-                                              , urGroups = ["mtls"]
-                                              , urReplyAttrs = Map.singleton "Reply-Message" "mTLS-OK"
-                                              }
+                                            Aeson.object
+                                              [ "username" Aeson..= ("tlsuser" :: Text)
+                                              , "password" Aeson..= ("tls-pass" :: Text)
+                                              , "enabled" Aeson..= True
+                                              , "groups" Aeson..= (["mtls"] :: [Text])
+                                              , "reply_attrs" Aeson..= Map.singleton ("Reply-Message" :: Text) ("mTLS-OK" :: Text)
+                                              ]
                                   TLS.sendData ctx $
                                     BL.fromStrict $
                                       "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
@@ -3835,6 +3834,118 @@ liveIntegrationTests dict =
             cleanupSrv
             mHoldEof <- timeout 500_000 (SB.recv sHold 1024 `catch` (\(_ :: SomeException) -> pure BS.empty))
             mHoldEof @?= Just BS.empty
+    , testCase "Issue #131: redacts secrets in Show/ToJSON, encrypts local/route reply attributes, and uses uniform local auth rejection Reply-Message" $ do
+        -- 1. Show/ToJSON redaction across UserRecord, ExternalAuthCheck, TelemetryConfig, RestBackendConfig, AirdashConfig
+        let urec = UserRecord "alice" (Just "CLEAR_PW_999") (Just "sha256:HASH_SECRET_888") True ["staff"] (Map.singleton "Tunnel-Password" "TUN_PW_777")
+            uShown = show urec
+            uJson = BL.toStrict (Aeson.encode urec)
+        assertBool ("UserRecord Show must redact password, got: " <> uShown) (not ("CLEAR_PW_999" `T.isInfixOf` T.pack uShown))
+        assertBool ("UserRecord Show must redact password_hash, got: " <> uShown) (not ("HASH_SECRET_888" `T.isInfixOf` T.pack uShown))
+        assertBool ("UserRecord ToJSON must omit cleartext password, got: " <> show uJson) (not ("CLEAR_PW_999" `BS.isInfixOf` uJson))
+
+        let chkPap = CheckPapPassword "alice" "PAP_SECRET_111"
+            chkChap = CheckChapChallenge "alice" 7 "CHAP_RESP_16BYTE" "CHAP_CHAL_16BYTE"
+            chkCust = CheckCustom "alice" [("token", "CUSTOM_TOK_222")]
+        assertBool "CheckPapPassword Show must redact secret" (not ("PAP_SECRET_111" `T.isInfixOf` T.pack (show chkPap)))
+        assertBool "CheckChapChallenge Show must redact response" (not ("CHAP_RESP_16BYTE" `T.isInfixOf` T.pack (show chkChap)))
+        assertBool "CheckCustom Show must redact values" (not ("CUSTOM_TOK_222" `T.isInfixOf` T.pack (show chkCust)))
+
+        let telCfg = defaultTelemetryConfig {telOtlpHeaders = Map.singleton "Authorization" "Bearer OTLP_TOK_333"}
+            restCfg = RestBackendConfig "https://auth.internal" (Map.singleton "X-Api-Key" "REST_KEY_444") 2000 Nothing
+            fullCfg =
+              AirdashConfig
+                []
+                []
+                [ClientDef (ClientId "c1") "NAS" "127.0.0.1" (SharedSecret "CLIENT_SEC_555")]
+                []
+                [BackendRest (BackendId "b1") restCfg]
+                []
+                defaultDedupConfig
+                defaultStatePinConfig
+                defaultSecurityConfig
+                telCfg
+            cfgShown = T.pack (show fullCfg)
+        assertBool "TelemetryConfig Show must redact OTLP headers" (not ("OTLP_TOK_333" `T.isInfixOf` T.pack (show telCfg)))
+        assertBool "AirdashConfig Show must redact client secret" (not ("CLIENT_SEC_555" `T.isInfixOf` cfgShown))
+        assertBool "AirdashConfig Show must redact REST headers" (not ("REST_KEY_444" `T.isInfixOf` cfgShown))
+        assertBool "AirdashConfig Show must redact OTLP headers" (not ("OTLP_TOK_333" `T.isInfixOf` cfgShown))
+
+        -- 2. Local auth & RouteAccept encrypt Tunnel-Password (encrypt=2) and MS-MPPE-Send-Key (encrypt=2)
+        let clientSec = SharedSecret "reply-enc-secret-1234"
+            reqAuth = Authenticator (BS.pack [10 .. 25])
+            ctx = RequestContext (ClientDef (ClientId "c1") "NAS" "127.0.0.1" clientSec) (PeerAddr "127.0.0.1" 1812) TransportUDP RoleAuth
+            nowTs = UTCTime (fromGregorian 2026 1 1) 0
+            aliceRec =
+              UserRecord
+                { urUsername = "alice"
+                , urPassword = Just "goodpass"
+                , urPasswordHash = Nothing
+                , urEnabled = True
+                , urGroups = []
+                , urReplyAttrs = Map.fromList [("Tunnel-Password", "2:my-vlan-secret"), ("MS-MPPE-Send-Key", "0x0102030405060708")]
+                }
+            disabledRec = aliceRec {urUsername = "disabled", urEnabled = False}
+            env =
+              (defaultPureEnv dict ctx nowTs)
+                { peLookupUser = \_ u ->
+                    case u of
+                      "alice" -> Right (Just aliceRec)
+                      "disabled" -> Right (Just disabledRec)
+                      _ -> Right Nothing
+                }
+        reqAlice <-
+          either (assertFailure . T.unpack) pure $
+            buildClientRequest dict clientSec AccessRequest 1 reqAuth False [("User-Name", "alice"), ("User-Password", "goodpass")]
+        let (decOk, _) = runPolicyPure env (authenticateLocally (BackendId "local") AuthModeLookup []) reqAlice
+        case decOk of
+          DecisionAccept avps -> do
+            let replyPkt = Packet AccessAccept 1 reqAuth avps
+            -- Raw AVPs must NOT contain plaintext "my-vlan-secret"
+            assertBool "Tunnel-Password must be encrypted on wire" (all (\a -> not ("my-vlan-secret" `BS.isInfixOf` avpValue a)) avps)
+            getDecryptedAttr dict (StandardAttr 69) clientSec reqAuth replyPkt @?= Right (Just (Just 2, "my-vlan-secret"))
+            getDecryptedAttr dict (VsaAttr 311 16) clientSec reqAuth replyPkt @?= Right (Just (Nothing, BS.pack [1, 2, 3, 4, 5, 6, 7, 8]))
+          other -> assertFailure ("Expected DecisionAccept, got: " <> show other)
+
+        -- 2b. RouteAccept encrypts Tunnel-Password via applyReplyTransforms
+        let acceptRoute =
+              Route
+                { routeName = "enc-route"
+                , routePredicate = PredAny
+                , routeTransforms = []
+                , routeAction = RouteAccept [TransformSet "Tunnel-Password" "3:route-secret-pw"]
+                }
+            (decRoute, _) = runPolicyPure env (compileRoutes [acceptRoute]) reqAlice
+        case decRoute of
+          DecisionAccept avps -> do
+            assertBool "RouteAccept Tunnel-Password must be encrypted" (all (\a -> not ("route-secret-pw" `BS.isInfixOf` avpValue a)) avps)
+            getDecryptedAttr dict (StandardAttr 69) clientSec reqAuth (Packet AccessAccept 1 reqAuth avps)
+              @?= Right (Just (Just 3, "route-secret-pw"))
+          other -> assertFailure ("Expected DecisionAccept from RouteAccept, got: " <> show other)
+
+        -- 3. Uniform external Reply-Message ("Authentication failed") prevents account enumeration
+        reqUnknown <-
+          either (assertFailure . T.unpack) pure $
+            buildClientRequest dict clientSec AccessRequest 2 reqAuth False [("User-Name", "nobody"), ("User-Password", "pw")]
+        reqDisabled <-
+          either (assertFailure . T.unpack) pure $
+            buildClientRequest dict clientSec AccessRequest 3 reqAuth False [("User-Name", "disabled"), ("User-Password", "goodpass")]
+        reqBadPw <-
+          either (assertFailure . T.unpack) pure $
+            buildClientRequest dict clientSec AccessRequest 4 reqAuth False [("User-Name", "alice"), ("User-Password", "wrongpass")]
+        let (decUnk, trUnk) = runPolicyPure env (authenticateLocally (BackendId "local") AuthModeLookup []) reqUnknown
+            (decDis, trDis) = runPolicyPure env (authenticateLocally (BackendId "local") AuthModeLookup []) reqDisabled
+            (decBad, trBad) = runPolicyPure env (authenticateLocally (BackendId "local") AuthModeLookup []) reqBadPw
+        let expectUniformReject dec =
+              case dec of
+                DecisionReject avps -> avps @?= [RawAvp 18 "Authentication failed"]
+                other -> assertFailure ("Expected DecisionReject, got: " <> show other)
+        expectUniformReject decUnk
+        expectUniformReject decDis
+        expectUniformReject decBad
+        -- Internal metrics still record distinct rejection reasons
+        assertBool "unknown_user counter recorded" (("airdash.auth.rejected", 1, [("reason", "unknown_user")]) `elem` ptCounters trUnk)
+        assertBool "disabled counter recorded" (("airdash.auth.rejected", 1, [("reason", "disabled")]) `elem` ptCounters trDis)
+        assertBool "bad_credentials counter recorded" (("airdash.auth.rejected", 1, [("reason", "bad_credentials")]) `elem` ptCounters trBad)
     ]
   where
     sendUdpOnceMaybe _ port wire =
@@ -4104,14 +4215,13 @@ startMockRestAuthServer = do
         ("GET", "/users/restuser@rest-lookup.example") ->
           sendJson
             "200 OK"
-            ( UserRecord
-                { urUsername = "restuser@rest-lookup.example"
-                , urPassword = Just "rest-secret"
-                , urPasswordHash = Nothing
-                , urEnabled = True
-                , urGroups = ["rest-users"]
-                , urReplyAttrs = Map.singleton "Reply-Message" "REST-Lookup-OK"
-                }
+            ( Aeson.object
+                [ "username" Aeson..= ("restuser@rest-lookup.example" :: Text)
+                , "password" Aeson..= ("rest-secret" :: Text)
+                , "enabled" Aeson..= True
+                , "groups" Aeson..= (["rest-users"] :: [Text])
+                , "reply_attrs" Aeson..= Map.singleton ("Reply-Message" :: Text) ("REST-Lookup-OK" :: Text)
+                ]
             )
         ("GET", _) ->
           sendJson "404 Not Found" (Aeson.object ["error" Aeson..= ("not found" :: Text)])
