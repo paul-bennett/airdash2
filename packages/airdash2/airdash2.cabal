@@ -39,6 +39,7 @@ library
         Airdash.Transport.TCP
         Airdash.Transport.CertMatch
         Airdash.Transport.Revocation
+        Airdash.Transport.ReverseCoa
         Airdash.Transport.RadSec
         Airdash.Policy
         Airdash.Pipeline

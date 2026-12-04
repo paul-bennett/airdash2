@@ -20,6 +20,7 @@ module Airdash.Mux
   , MuxRuntime (..)
   , newMuxRuntime
   , setMuxSecurity
+  , setMuxClients
   , executeMux
   , runPolicyIO
   , runPolicyIOWith
@@ -63,6 +64,12 @@ import Airdash.Telemetry
 import Airdash.Telemetry.Prometheus (packetCodeMetricLabel)
 import Airdash.Telemetry.Types (SpanContext, SpanKind (..))
 import Airdash.Transport (UpstreamPoolManager, sendToUpstreamWithRetransmit)
+import Airdash.Transport.ReverseCoa
+  ( ReverseCoaRegistry
+  , lookupSessionClient
+  , newReverseCoaRegistry
+  , sendReverseCoaPacket
+  )
 import Airdash.Types
 
 -- | Pure streaming reducer for 'ResponsePolicy'.
@@ -203,6 +210,8 @@ data MuxRuntime = MuxRuntime
   , mrInstanceTag :: !ByteString
   -- ^ Unique per-server-instance @Proxy-State@ prefix (@"AD2:<hex>:"@) for loop detection & stripping.
   , mrSecurity :: !(TVar SecurityConfig)
+  , mrReverseCoa :: !ReverseCoaRegistry
+  , mrClients :: !(TVar (Map ClientId ClientDef))
   }
 
 -- | Construct a 't:MuxRuntime' with a fresh random instance tag and default security settings.
@@ -217,6 +226,8 @@ newMuxRuntime poolMgr health pinCache tel = do
   rawId <- getRandomBytes 4
   let hexId = BS8.pack (concatMap (\b -> printf "%02x" b :: String) (BS.unpack rawId))
   secVar <- newTVarIO defaultSecurityConfig
+  revReg <- newReverseCoaRegistry
+  clientsVar <- newTVarIO Map.empty
   pure
     MuxRuntime
       { mrPoolMgr = poolMgr
@@ -226,11 +237,17 @@ newMuxRuntime poolMgr health pinCache tel = do
       , mrActiveDrainers = drainers
       , mrInstanceTag = "AD2:" <> hexId <> ":"
       , mrSecurity = secVar
+      , mrReverseCoa = revReg
+      , mrClients = clientsVar
       }
 
 -- | Atomically update the active 't:SecurityConfig' used during response realization and upstream checks.
 setMuxSecurity :: MuxRuntime -> SecurityConfig -> IO ()
 setMuxSecurity mr sc = atomically (writeTVar (mrSecurity mr) sc)
+
+-- | Atomically update the active client map used to authenticate reverse CoA targets.
+setMuxClients :: MuxRuntime -> [ClientDef] -> IO ()
+setMuxClients mr cs = atomically (writeTVar (mrClients mr) (Map.fromList [(cdId c, c) | c <- cs]))
 
 -- | Interpret a standard 'Policy' action (@RadiusM NoExt a@) against live Airdash2 services.
 runPolicyIO ::
@@ -274,6 +291,9 @@ runPolicyIOWith runExt dict upMap mr backendReg ctx spanCtx attrsVar = go
         IncCounter name delta attrs -> recordCounter (mrTelemetry mr) name (fromIntegral delta) attrs >> go (k ())
         AddSpanAttr attrK attrV -> atomically (modifyTVar' attrsVar ((attrK, attrV) :)) >> go (k ())
         MultiplexTargets plan -> executeMux mr dict upMap ctx (Just spanCtx) plan >>= go . k
+        ForwardReverseCoa mTargetCid timeoutMs revPkt -> do
+          res <- executeReverseCoa mTargetCid timeoutMs revPkt
+          go (k res)
         LookupUser bid uname -> do
           res <- runBackendOp bid "lookup_user" (\drv -> abdLookupUser drv uname)
           go (k res)
@@ -285,6 +305,29 @@ runPolicyIOWith runExt dict upMap mr backendReg ctx spanCtx attrsVar = go
           go (k res)
         LiftExt extAction ->
           runExt extAction >>= go . k
+
+    executeReverseCoa :: Maybe ClientId -> Int -> Packet -> IO (Either Text Packet)
+    executeReverseCoa mExplicitCid timeoutMs revPkt = do
+      eTargetCid <-
+        case mExplicitCid of
+          Just targetCid -> pure (Right targetCid)
+          Nothing ->
+            case getAttrByName dict "Acct-Session-Id" revPkt of
+              Right (Just (ValText sid)) -> do
+                mFound <- lookupSessionClient (mrReverseCoa mr) sid
+                pure $ case mFound of
+                  Just foundCid -> Right foundCid
+                  Nothing -> Left ("No active reverse-CoA session affinity found for Acct-Session-Id '" <> sid <> "'")
+              _ -> pure (Left "Reverse CoA route without explicit client_id requires Acct-Session-Id")
+      case eTargetCid of
+        Left err -> pure (Left err)
+        Right targetCid -> do
+          clientsMap <- readTVarIO (mrClients mr)
+          case Map.lookup targetCid clientsMap of
+            Nothing -> pure (Left ("Unknown reverse-CoA target client: " <> unClientId targetCid))
+            Just targetClient -> do
+              recordCounter (mrTelemetry mr) "airdash.reverse_coa.requests" 1 [("client", unClientId targetCid)]
+              sendReverseCoaPacket (mrReverseCoa mr) dict targetClient revPkt timeoutMs
 
     runBackendOp :: BackendId -> Text -> (AuthBackendDriver -> IO (Either Text r)) -> IO (Either Text r)
     runBackendOp bid opName call =

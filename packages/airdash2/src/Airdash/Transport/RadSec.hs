@@ -37,11 +37,13 @@ module Airdash.Transport.RadSec
   , startRadSecListenerWithLimits
   , startRadSecListenerDynamic
   , startRadSecListenerDynamicWithPeerCert
+  , startRadSecListenerBidirectional
   , newRadSecClientPool
   , newRadSecClientPoolDynamic
   , newRadSecClientPoolDynamicWithDropHook
   , newRadSecClientPoolDynamicWithMaxLen
   , newRadSecClientPoolDynamicWithContext
+  , newRadSecClientPoolDynamicWithReverseCoa
   ) where
 
 import Control.Concurrent (threadDelay)
@@ -784,6 +786,7 @@ startRadSecListenerDynamic host port tlsParamsVar getLimits onPacket =
     (fmap (\p -> RadSecServerContext p False []) (readTVarIO tlsParamsVar))
     getLimits
     (\_ _ -> pure True)
+    (\_ _ _ -> pure (pure ()))
     (\peer _ raw -> onPacket peer raw)
 
 -- | Start an RFC 6614 RadSec (TLS over TCP) listener reading its 't:RadSecServerContext'
@@ -798,7 +801,31 @@ startRadSecListenerDynamicWithPeerCert ::
   (PeerAddr -> Maybe X509.SignedCertificate -> IO Bool) ->
   (PeerAddr -> Maybe X509.SignedCertificate -> ByteString -> IO (Maybe ByteString)) ->
   IO (Either Text (Int, Socket, Async ()))
-startRadSecListenerDynamicWithPeerCert host port ctxVar =
+startRadSecListenerDynamicWithPeerCert host port ctxVar getLimits allowPeerCert onPacket =
+  startRadSecListenerDynamicCore
+    host
+    port
+    (readTVarIO ctxVar)
+    getLimits
+    (\peer info -> allowPeerCert peer (rsiPeerLeafCert info))
+    (\_ _ _ -> pure (pure ()))
+    (\peer info raw -> onPacket peer (rsiPeerLeafCert info) raw)
+
+-- | Start a bidirectional RFC 6614 RadSec listener supporting
+-- @draft-ietf-radext-reverse-coa-08@ server-originated CoA/Disconnect packets.
+-- Passes full 't:RadSecSessionInfo' to @allowPeerSession@, @onSession@, and
+-- @onPacket@; @onSession@ receives a 't:BidirectionalStreamHandle' and returns
+-- a cleanup action executed when the RadSec connection closes.
+startRadSecListenerBidirectional ::
+  String ->
+  Int ->
+  TVar RadSecServerContext ->
+  IO StreamListenerLimits ->
+  (PeerAddr -> RadSecSessionInfo -> IO Bool) ->
+  (PeerAddr -> RadSecSessionInfo -> BidirectionalStreamHandle -> IO (IO ())) ->
+  (PeerAddr -> RadSecSessionInfo -> ByteString -> IO (Maybe ByteString)) ->
+  IO (Either Text (Int, Socket, Async ()))
+startRadSecListenerBidirectional host port ctxVar =
   startRadSecListenerDynamicCore host port (readTVarIO ctxVar)
 
 startRadSecListenerDynamicCore ::
@@ -806,10 +833,11 @@ startRadSecListenerDynamicCore ::
   Int ->
   IO RadSecServerContext ->
   IO StreamListenerLimits ->
-  (PeerAddr -> Maybe X509.SignedCertificate -> IO Bool) ->
-  (PeerAddr -> Maybe X509.SignedCertificate -> ByteString -> IO (Maybe ByteString)) ->
+  (PeerAddr -> RadSecSessionInfo -> IO Bool) ->
+  (PeerAddr -> RadSecSessionInfo -> BidirectionalStreamHandle -> IO (IO ())) ->
+  (PeerAddr -> RadSecSessionInfo -> ByteString -> IO (Maybe ByteString)) ->
   IO (Either Text (Int, Socket, Async ()))
-startRadSecListenerDynamicCore host port getServerCtx getLimits allowPeerCert onPacket = do
+startRadSecListenerDynamicCore host port getServerCtx getLimits allowPeerSession onSession onPacket = do
   let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Stream}
   eAddrs <- try @IOException (Sock.getAddrInfo (Just hints) (Just host) (Just (show port)))
   case eAddrs of
@@ -901,25 +929,27 @@ startRadSecListenerDynamicCore host port getServerCtx getLimits allowPeerCert on
                                   ( restoreChild $ do
                                       Sock.setSocketOption connSock Sock.NoDelay 1
                                       serverCtx <- getServerCtx
-                                      (bs, mLeafCert) <-
-                                        acceptRadSecWithPeerCert
+                                      (bs, sessionInfo) <-
+                                        acceptRadSecWithSessionInfo
                                           (sllTlsHandshakeTimeoutMs limits)
                                           serverCtx
                                           connSock
                                           (paHost peer <> ":" <> T.pack (show (paPort peer)))
-                                      certAllowed <- allowPeerCert peer mLeafCert `catchSync` (\_ -> pure False)
+                                      certAllowed <- allowPeerSession peer sessionInfo `catchSync` (\_ -> pure False)
                                       if not certAllowed
                                         then do
                                           sllOnConnRejected limits "unauthorized_cert" `catchSync` (\_ -> pure ())
                                           bsClose bs `catchSync` (\_ -> pure ())
                                         else
-                                          runStreamServerLoopWithOptions
+                                          runBidirectionalStreamLoop
                                             (sllMaxPacketLength limits)
                                             (sllReadTimeoutMs limits)
                                             (sllWriteTimeoutMs limits)
                                             (sllShutdown limits)
+                                            peer
                                             bs
-                                            (onPacket peer mLeafCert)
+                                            (onSession peer sessionInfo)
+                                            (onPacket peer sessionInfo)
                                   )
                                     `catchSync` (\_ -> closeQuietly connSock)
                                     `finally` do
@@ -981,7 +1011,7 @@ newRadSecClientPoolDynamicWithMaxLen ::
   (Text -> IO ()) ->
   IO StreamClientPool
 newRadSecClientPoolDynamicWithMaxLen host port maxSlots maxPktLen tlsParamsVar onDrop =
-  newRadSecClientPoolCore host port maxSlots maxPktLen (fmap (fmap (\p -> RadSecClientContext p False [])) (readTVarIO tlsParamsVar)) onDrop
+  newRadSecClientPoolCore host port maxSlots maxPktLen (fmap (fmap (\p -> RadSecClientContext p False [])) (readTVarIO tlsParamsVar)) onDrop Nothing
 
 -- | Create an auto-scaling RFC 6614 RadSec TLS/TCP upstream client pool reading
 -- a 't:RadSecClientContext' (including ALPN enforcement and CRL/OCSP settings)
@@ -995,7 +1025,22 @@ newRadSecClientPoolDynamicWithContext ::
   (Text -> IO ()) ->
   IO StreamClientPool
 newRadSecClientPoolDynamicWithContext host port maxSlots maxPktLen ctxVar onDrop =
-  newRadSecClientPoolCore host port maxSlots maxPktLen (readTVarIO ctxVar) onDrop
+  newRadSecClientPoolDynamicWithReverseCoa host port maxSlots maxPktLen ctxVar onDrop Nothing
+
+-- | Like 'newRadSecClientPoolDynamicWithContext', additionally supporting an
+-- optional @draft-ietf-radext-reverse-coa-08@ inbound @CoA-Request@ /
+-- @Disconnect-Request@ handler for reverse CoA over the client-initiated TLS tunnel.
+newRadSecClientPoolDynamicWithReverseCoa ::
+  String ->
+  Int ->
+  Int ->
+  Int ->
+  TVar (Either Text RadSecClientContext) ->
+  (Text -> IO ()) ->
+  Maybe (ByteString -> IO (Maybe ByteString)) ->
+  IO StreamClientPool
+newRadSecClientPoolDynamicWithReverseCoa host port maxSlots maxPktLen ctxVar onDrop mOnRevReq =
+  newRadSecClientPoolCore host port maxSlots maxPktLen (readTVarIO ctxVar) onDrop mOnRevReq
 
 newRadSecClientPoolCore ::
   String ->
@@ -1004,9 +1049,10 @@ newRadSecClientPoolCore ::
   Int ->
   IO (Either Text RadSecClientContext) ->
   (Text -> IO ()) ->
+  Maybe (ByteString -> IO (Maybe ByteString)) ->
   IO StreamClientPool
-newRadSecClientPoolCore host port maxSlots maxPktLen getClientCtx onDrop =
-  newStreamClientPoolWithMaxLen maxSlots maxPktLen onDrop $ mask $ \restore -> do
+newRadSecClientPoolCore host port maxSlots maxPktLen getClientCtx onDrop mOnRevReq =
+  newStreamClientPoolWithOptions maxSlots maxPktLen onDrop mOnRevReq $ mask $ \restore -> do
     eCtx <- getClientCtx
     case eCtx of
       Left err -> pure (Left err)

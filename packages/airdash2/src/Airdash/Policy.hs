@@ -33,6 +33,7 @@ module Airdash.Policy
   , addSpanAttr
   , forwardTo
   , multiplexTo
+  , forwardReverseCoa
   , lookupUser
   , verifyExternal
   , queryAttrs
@@ -109,6 +110,10 @@ data RadiusInstr (ext :: Type -> Type) a where
   IncCounter :: !Text -> !Int64 -> ![(Text, Text)] -> RadiusInstr ext ()
   AddSpanAttr :: !Text -> !Text -> RadiusInstr ext ()
   MultiplexTargets :: !MuxPlan -> RadiusInstr ext (Either Text Packet)
+  -- | @draft-ietf-radext-reverse-coa-08@: forward a @CoA-Request@ or
+  -- @Disconnect-Request@ backwards over an active RadSec TLS connection
+  -- for an explicit 't:ClientId' (or resolved from @Acct-Session-Id@ when @Nothing@).
+  ForwardReverseCoa :: !(Maybe ClientId) -> !Int -> !Packet -> RadiusInstr ext (Either Text Packet)
   -- Built-in pluggable directory/auth backend instructions (file, REST, SQL, LDAP):
   LookupUser :: !BackendId -> !Text -> RadiusInstr ext (Either Text (Maybe UserRecord))
   VerifyExternal :: !BackendId -> !ExternalAuthCheck -> RadiusInstr ext (Either Text AuthOutcome)
@@ -158,6 +163,11 @@ getRequestContext = liftInstr GetRequestContext
 -- | Read the current UTC timestamp.
 getTimestamp :: RadiusM ext UTCTime
 getTimestamp = liftInstr GetTimestamp
+
+-- | Forward a @CoA-Request@ or @Disconnect-Request@ backwards over an active
+-- peer-initiated RadSec TLS connection (@draft-ietf-radext-reverse-coa-08@).
+forwardReverseCoa :: Maybe ClientId -> Int -> Packet -> RadiusM ext (Either Text Packet)
+forwardReverseCoa mCid timeoutMs pkt = liftInstr (ForwardReverseCoa mCid timeoutMs pkt)
 
 -- | Query the RFC 5997 health state ('TargetHealthy', 'TargetZombie', or 'TargetDead')
 -- of an upstream 't:TargetId'.
@@ -636,6 +646,7 @@ data PureEnv = PureEnv
   , peChallengePins :: !(Map ByteString TargetId)
   , peTargetHealth :: !(Map TargetId TargetHealth)
   , peMockMux :: MuxPlan -> Either Text Packet
+  , peReverseCoa :: Maybe ClientId -> Packet -> Either Text Packet
   , peLookupUser :: BackendId -> Text -> Either Text (Maybe UserRecord)
   , peVerifyExternal :: BackendId -> ExternalAuthCheck -> Either Text AuthOutcome
   , peQueryAttrs :: BackendId -> Text -> [(Text, Text)] -> Either Text (Map Text Text)
@@ -651,6 +662,7 @@ defaultPureEnv dict ctx ts =
     , peChallengePins = Map.empty
     , peTargetHealth = Map.empty
     , peMockMux = \_ -> Left "No mock mux configured"
+    , peReverseCoa = \_ _ -> Left "No mock reverse CoA handler configured"
     , peLookupUser = \_ _ -> Right Nothing
     , peVerifyExternal = \_ _ -> Right (AuthRejected (Just "No mock verifier configured"))
     , peQueryAttrs = \_ _ _ -> Right Map.empty
@@ -715,6 +727,8 @@ runPolicyPureWith runExt env policy pkt = go (peChallengePins env) emptyPureTrac
           go pins tr {ptSpanAttrs = (kA, vA) : ptSpanAttrs tr} (k ())
         MultiplexTargets plan ->
           go pins tr {ptMuxPlans = plan : ptMuxPlans tr} (k (peMockMux env plan))
+        ForwardReverseCoa mCid _ revPkt ->
+          go pins tr (k (peReverseCoa env mCid revPkt))
         LookupUser bid u ->
           go pins tr {ptBackendLookups = (bid, u) : ptBackendLookups tr} (k (peLookupUser env bid u))
         VerifyExternal bid chk ->

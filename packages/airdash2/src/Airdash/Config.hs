@@ -380,6 +380,7 @@ data RouteActionConfig
   | ActionAuthenticate !BackendId !AuthMode ![AttrMutation]
   | ActionForward !ForwardActionConfig
   | ActionLoadBalance !LoadBalanceActionConfig
+  | ActionReverseCoa !(Maybe ClientId) !Int
   deriving stock (Eq, Show, Generic)
 
 instance FromJSON RouteActionConfig where
@@ -429,6 +430,10 @@ instance FromJSON RouteActionConfig where
                   <*> o .:? "state_pinning" .!= True
                   <*> o .:? "proxy_state" .!= True
               )
+      "reverse_coa" ->
+        ActionReverseCoa
+          <$> o .:? "client_id"
+          <*> o .:? "timeout_ms" .!= 3000
       other -> fail ("Unknown route action type: " <> T.unpack other)
 
 -- | Named YAML route entry pairing match criteria, pre-action transforms, and a route action.
@@ -740,6 +745,8 @@ validateConfig cfg = do
           Left ("UDP upstream '" <> unTargetId (udId u) <> "' max_packet_length must be 4096 (RFC 2865); RFC 7930 >4096B packets require TCP or RadSec")
       | Just n <- udMaxPacketLength u, n < maxPacketLength || n > maxStreamPacketLength =
           Left ("Upstream '" <> unTargetId (udId u) <> "' max_packet_length must be between 4096 and 65535")
+      | udReverseCoa u && udTransport u /= TransportRadSec =
+          Left ("Upstream '" <> unTargetId (udId u) <> "' reverse_coa: true requires transport: radsec (draft-ietf-radext-reverse-coa-08)")
       | Just t <- udTls u =
           validateTlsConfig ("Upstream '" <> unTargetId (udId u) <> "'") t
       | otherwise = Right ()
@@ -932,6 +939,18 @@ validateConfig cfg = do
                                 <> badTarget
                             )
                         [] -> Right ()
+        ActionReverseCoa mCid timeoutMs
+          | timeoutMs <= 0 ->
+              Left ("Route " <> rcName route <> " reverse_coa timeout_ms must be > 0")
+          | Just cid <- mCid ->
+              case [c | c <- cfgClients cfg, cdId c == cid] of
+                [] ->
+                  Left ("Route " <> rcName route <> " reverse_coa references unknown client: " <> unClientId cid)
+                (c : _)
+                  | not (cdReverseCoa c) ->
+                      Left ("Route " <> rcName route <> " reverse_coa target client '" <> unClientId cid <> "' does not have reverse_coa: true")
+                  | otherwise -> Right ()
+          | otherwise -> Right ()
 
     validateNoPlaintextFallback rName targetIds
       | not (secForbidPlaintextFallback (cfgSecurity cfg)) = Right ()
@@ -1279,6 +1298,7 @@ toRouteAction (ActionLoadBalance lbac) =
         (lbacStripDecoration lbac)
         (lbacUseStatePinning lbac)
         (lbacAddProxyState lbac)
+toRouteAction (ActionReverseCoa mCid timeoutMs) = RouteReverseCoa mCid timeoutMs
 
 -- Atomic TVar hot-reload ConfigStore
 

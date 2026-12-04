@@ -64,6 +64,7 @@ main = do
               , udStatusServerProbe = defaultHealthCheckConfig
               , udRetransmit = Nothing
               , udMaxPacketLength = Nothing
+              , udReverseCoa = False
               }
           | (i, (port, _, _)) <- zip ([1 ..] :: [Int]) upstreams
           ]
@@ -72,7 +73,7 @@ main = do
           AirdashConfig
             { cfgDictionaries = []
             , cfgListeners = [ListenerConfig "udp-bench" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]
-            , cfgClients = [ClientDef (ClientId "bench-nas") "Bench NAS" "127.0.0.1" clientSecret Nothing]
+            , cfgClients = [ClientDef (ClientId "bench-nas") "Bench NAS" "127.0.0.1" clientSecret Nothing False]
             , cfgUpstreams = upDefs
             , cfgBackends = []
             , cfgRoutes =

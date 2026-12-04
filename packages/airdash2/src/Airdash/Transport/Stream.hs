@@ -21,7 +21,7 @@ module Airdash.Transport.Stream
   , recvFramedRadiusWithMaxLen
   , sendFramedRadius
 
-    -- * Full-Duplex Server Loop (shared by RFC 6613 TCP & RFC 6614 RadSec)
+    -- * Full-Duplex & Bidirectional Server Loop (shared by RFC 6613 TCP & RFC 6614 RadSec)
   , applyIpv6OnlyOption
   , StreamListenerLimits (..)
   , defaultStreamListenerLimits
@@ -31,11 +31,13 @@ module Airdash.Transport.Stream
   , spawnTrackedConnWithUnmask
   , waitAllTrackedConnsOrForce
   , closeAllTrackedConns
+  , BidirectionalStreamHandle (..)
   , runStreamServerLoop
   , runStreamServerLoopWithTimeout
   , runStreamServerLoopWithTimeouts
   , runStreamServerLoopWithDrain
   , runStreamServerLoopWithOptions
+  , runBidirectionalStreamLoop
 
     -- * Auto-Scaling Multiplexed Stream Client Pool
   , IdMask256 (..)
@@ -47,6 +49,7 @@ module Airdash.Transport.Stream
   , newStreamClientPool
   , newStreamClientPoolWithDropHook
   , newStreamClientPoolWithMaxLen
+  , newStreamClientPoolWithOptions
   , closeStreamClientPool
   , retireStreamPoolSlots
   , sendViaStreamPool
@@ -71,7 +74,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Word (Word64, Word8)
 import GHC.Clock (getMonotonicTimeNSec)
-import Network.Radius'.Types (Packet (..), PacketId)
+import Network.Radius'.Types (Packet (..), PacketCode (..), PacketId, word8ToCode)
 import Network.Radius'.Wire
   ( decodePacketWithMaxLen
   , encodePacketWithMaxLen
@@ -85,7 +88,7 @@ import Network.Socket qualified as Sock
 import Network.Socket.ByteString qualified as SB
 import System.Timeout (timeout)
 import Airdash.Retransmit
-import Airdash.Types (PeerAddr)
+import Airdash.Types (PeerAddr (..))
 
 -- | Abstract stream transport for RFC 6613 (TCP) and RFC 6614 (RadSec TLS).
 data ByteStream = ByteStream
@@ -341,6 +344,19 @@ runStreamServerLoopWithDrain ::
   IO ()
 runStreamServerLoopWithDrain = runStreamServerLoopWithOptions maxStreamPacketLength
 
+-- | Handle to an active bidirectional RadSec stream allowing the server to
+-- originate reverse @CoA-Request@ / @Disconnect-Request@ packets down an
+-- already-established peer-initiated TLS connection (@draft-ietf-radext-reverse-coa-08@).
+data BidirectionalStreamHandle = BidirectionalStreamHandle
+  { bshSendRequest ::
+      Int ->
+      (PacketId -> IO Packet) ->
+      (Packet -> Packet -> Bool) ->
+      IO (Either Text Packet)
+  , bshIsAlive :: IO Bool
+  , bshPeer :: !PeerAddr
+  }
+
 -- | Full-duplex server loop with an explicit RFC 7930 maximum inbound frame
 -- length, per-frame read/write timeouts, and optional graceful shutdown
 -- coordination @(drainingVar, forceCloseVar)@.
@@ -356,39 +372,153 @@ runStreamServerLoopWithOptions ::
   ByteStream ->
   (ByteString -> IO (Maybe ByteString)) ->
   IO ()
-runStreamServerLoopWithOptions maxPktLen readTimeoutMs writeTimeoutMs mShutdown stream handlePacket = do
+runStreamServerLoopWithOptions maxPktLen readTimeoutMs writeTimeoutMs mShutdown stream handlePacket =
+  runBidirectionalStreamLoop
+    maxPktLen
+    readTimeoutMs
+    writeTimeoutMs
+    mShutdown
+    (PeerAddr (bsPeer stream) 0)
+    stream
+    (\_ -> pure (pure ()))
+    handlePacket
+
+-- | Bidirectional full-duplex stream loop supporting both standard inbound
+-- client-initiated RADIUS requests AND server-originated reverse
+-- @CoA-Request@/@Disconnect-Request@ exchanges over the same serialized
+-- outbound write queue (@draft-ietf-radext-reverse-coa-08@).
+--
+-- Calls @onReady handle@ once the loop is ready (returning a cleanup action
+-- invoked on disconnect), and routes inbound @CoA-ACK@/@CoA-NAK@/@Disconnect-ACK@/
+-- @Disconnect-NAK@ frames directly to matching outbound reverse-CoA waiters.
+runBidirectionalStreamLoop ::
+  Int ->
+  Int ->
+  Int ->
+  Maybe (TVar Bool, TVar Bool) ->
+  PeerAddr ->
+  ByteStream ->
+  (BidirectionalStreamHandle -> IO (IO ())) ->
+  (ByteString -> IO (Maybe ByteString)) ->
+  IO ()
+runBidirectionalStreamLoop maxPktLen readTimeoutMs writeTimeoutMs mShutdown peerAddr stream onReady handlePacket = do
   writeQ <- newTBQueueIO 256
   inFlightVar <- newTVarIO (0 :: Int)
   stalledVar <- newTVarIO False
   writerIdleVar <- newTVarIO True
   nextHandlerId <- newTVarIO (0 :: Int)
   handlersVar <- newTVarIO (IntMap.empty :: IntMap (Async ()))
-  withAsync (writerLoop writeQ stalledVar writerIdleVar) $ \writerAsync ->
-    ( do
-        readerLoop writeQ inFlightVar stalledVar nextHandlerId handlersVar
-        case mShutdown of
-          Nothing -> pure ()
-          Just (drainingVar, forceCloseVar) -> do
-            draining <- readTVarIO drainingVar
-            when draining $
-              atomically $ do
-                forced <- readTVar forceCloseVar
-                stalled <- readTVar stalledVar
-                inFl <- readTVar inFlightVar
-                qEmpty <- isEmptyTBQueue writeQ
-                wIdle <- readTVar writerIdleVar
-                unless (forced || stalled || (inFl == 0 && qEmpty && wIdle)) retry
-    )
-      `finally` do
-        atomically (writeTVar stalledVar True)
-        cancel writerAsync `catch` (\(_ :: SomeException) -> pure ())
-        bsClose stream `catch` (\(_ :: SomeException) -> pure ())
-        activeHandlers <- atomically $ do
-          m <- readTVar handlersVar
-          writeTVar handlersVar IntMap.empty
+  revFreeVar <- newTVarIO fullIdMask
+  revNextIdVar <- newTVarIO (0 :: Word8)
+  revPendingVar <- newTVarIO (IntMap.empty :: IntMap StreamPendingWaiter)
+  let effMaxLen = min maxStreamPacketLength (max maxPacketLength maxPktLen)
+      failAllRevPending reason = do
+        ws <- atomically $ do
+          m <- readTVar revPendingVar
+          writeTVar revPendingVar IntMap.empty
           pure (IntMap.elems m)
-        mapM_ (\a -> cancel a `catch` (\(_ :: SomeException) -> pure ())) activeHandlers
+        mapM_ (\w -> atomically (voidTryPut (spwRespVar w) (Left reason))) ws
+      sendReverseReq timeoutMs buildPkt validateResp = mask $ \restore -> do
+        mLease <- atomically $ do
+          stalled <- readTVar stalledVar
+          draining <- maybe (pure False) (\(dv, _) -> readTVar dv) mShutdown
+          if stalled || draining
+            then pure Nothing
+            else do
+              maskVal <- readTVar revFreeVar
+              cursor <- readTVar revNextIdVar
+              case allocIdFromMaskFrom cursor maskVal of
+                Nothing -> pure Nothing
+                Just (pid, mask') -> do
+                  mv <- newEmptyTMVar
+                  sawBad <- newTVar False
+                  writeTVar revFreeVar mask'
+                  writeTVar revNextIdVar (pid + 1)
+                  modifyTVar' revPendingVar (IntMap.insert (fromIntegral pid) (StreamPendingWaiter (const False) sawBad mv))
+                  pure (Just (pid, sawBad, mv))
+        case mLease of
+          Nothing -> pure (Left "Reverse CoA stream closed or packet ID space exhausted")
+          Just (pid, sawBad, mv) ->
+            let releasePid = atomically $ do
+                  modifyTVar' revPendingVar (IntMap.delete (fromIntegral pid))
+                  modifyTVar' revFreeVar (freeIdInMask pid)
+             in ( do
+                    pkt <- restore (buildPkt pid)
+                    case encodePacketWithMaxLen effMaxLen pkt of
+                      Left err -> pure (Left ("Failed to encode reverse CoA packet: " <> T.pack (show err)))
+                      Right wire -> do
+                        enqueued <- atomically $ do
+                          stalled <- readTVar stalledVar
+                          if stalled
+                            then pure False
+                            else do
+                              full <- isFullTBQueue writeQ
+                              if full
+                                then pure False
+                                else do
+                                  modifyTVar' revPendingVar (IntMap.insert (fromIntegral pid) (StreamPendingWaiter (validateResp pkt) sawBad mv))
+                                  writeTBQueue writeQ wire
+                                  pure True
+                        if not enqueued
+                          then pure (Left "Reverse CoA stream write queue full or closed")
+                          else do
+                            mResp <- restore (timeout (max 50 timeoutMs * 1000) (atomically (readTMVar mv)))
+                            case mResp of
+                              Nothing -> do
+                                hadInvalid <- readTVarIO sawBad
+                                pure $
+                                  Left $
+                                    if hadInvalid
+                                      then "Reverse CoA reply failed authenticator verification"
+                                      else "Reverse CoA request timed out"
+                              Just res -> pure res
+                )
+                  `finally` releasePid
+      handle =
+        BidirectionalStreamHandle
+          { bshSendRequest = sendReverseReq
+          , bshIsAlive = do
+              stalled <- readTVarIO stalledVar
+              draining <- maybe (pure False) (\(dv, _) -> readTVarIO dv) mShutdown
+              pure (not stalled && not draining)
+          , bshPeer = peerAddr
+          }
+  withAsync (writerLoop writeQ stalledVar writerIdleVar) $ \writerAsync ->
+    bracket
+      (onReady handle)
+      (\cleanup -> cleanup `catchSync` (\_ -> pure ()))
+      ( \_ ->
+          ( do
+              readerLoop writeQ inFlightVar stalledVar nextHandlerId handlersVar revPendingVar
+              case mShutdown of
+                Nothing -> pure ()
+                Just (drainingVar, forceCloseVar) -> do
+                  draining <- readTVarIO drainingVar
+                  when draining $
+                    atomically $ do
+                      forced <- readTVar forceCloseVar
+                      stalled <- readTVar stalledVar
+                      inFl <- readTVar inFlightVar
+                      qEmpty <- isEmptyTBQueue writeQ
+                      wIdle <- readTVar writerIdleVar
+                      unless (forced || stalled || (inFl == 0 && qEmpty && wIdle)) retry
+          )
+            `finally` do
+              atomically (writeTVar stalledVar True)
+              failAllRevPending "Reverse CoA stream closed"
+              cancel writerAsync `catch` (\(_ :: SomeException) -> pure ())
+              bsClose stream `catch` (\(_ :: SomeException) -> pure ())
+              activeHandlers <- atomically $ do
+                m <- readTVar handlersVar
+                writeTVar handlersVar IntMap.empty
+                pure (IntMap.elems m)
+              mapM_ (\a -> cancel a `catch` (\(_ :: SomeException) -> pure ())) activeHandlers
+      )
   where
+    isReverseCoaResponseCode :: PacketCode -> Bool
+    isReverseCoaResponseCode c =
+      c == DisconnectAck || c == DisconnectNak || c == CoAAck || c == CoANak
+
     writeOneFrame bytes =
       let act = sendFramedRadius stream bytes
        in if writeTimeoutMs <= 0
@@ -471,7 +601,7 @@ runStreamServerLoopWithOptions maxPktLen readTimeoutMs writeTimeoutMs mShutdown 
                         timedOut <- readTVar timedOutVar
                         if timedOut then pure False else retry
 
-    readerLoop writeQ inFlightVar stalledVar nextHandlerId handlersVar = do
+    readerLoop writeQ inFlightVar stalledVar nextHandlerId handlersVar revPendingVar = do
       stalled <- readTVarIO stalledVar
       draining <- maybe (pure False) (\(dv, _) -> readTVarIO dv) mShutdown
       if stalled || draining
@@ -480,69 +610,85 @@ runStreamServerLoopWithOptions maxPktLen readTimeoutMs writeTimeoutMs mShutdown 
           ePkt <- readOneFrame
           case ePkt of
             Left _ -> pure ()
-            Right raw -> do
-              mSpawned <- mask_ $ do
-                admitted <- waitForSlot inFlightVar stalledVar
-                if not admitted
-                  then pure Nothing
-                  else
-                    ( do
-                        hid <- atomically $ do
-                          i <- readTVar nextHandlerId
-                          writeTVar nextHandlerId (i + 1)
-                          pure i
-                        doneVar <- newTVarIO False
-                        a <-
-                          asyncWithUnmask $ \restoreChild ->
-                            ( restoreChild $ do
-                                mReply <- handlePacket raw `catchSync` (\_ -> pure Nothing)
-                                case mReply of
-                                  Nothing -> pure ()
-                                  Just replyBytes -> do
-                                    enqueued <- atomically $ do
-                                      isStalled <- readTVar stalledVar
+            Right raw ->
+              let frameCode = if BS.null raw then UnknownCode 0 else word8ToCode (BS.index raw 0)
+               in if isReverseCoaResponseCode frameCode
+                    then do
+                      case decodePacketWithMaxLen maxPktLen raw of
+                        Right respPkt -> do
+                          mWaiter <- atomically $ IntMap.lookup (fromIntegral (pktId respPkt)) <$> readTVar revPendingVar
+                          case mWaiter of
+                            Just w
+                              | spwValidate w respPkt ->
+                                  atomically (voidTryPut (spwRespVar w) (Right respPkt))
+                              | otherwise ->
+                                  atomically (writeTVar (spwSawInvalid w) True)
+                            Nothing -> pure ()
+                        Left _ -> pure ()
+                      readerLoop writeQ inFlightVar stalledVar nextHandlerId handlersVar revPendingVar
+                    else do
+                      mSpawned <- mask_ $ do
+                        admitted <- waitForSlot inFlightVar stalledVar
+                        if not admitted
+                          then pure Nothing
+                          else
+                            ( do
+                                hid <- atomically $ do
+                                  i <- readTVar nextHandlerId
+                                  writeTVar nextHandlerId (i + 1)
+                                  pure i
+                                doneVar <- newTVarIO False
+                                a <-
+                                  asyncWithUnmask $ \restoreChild ->
+                                    ( restoreChild $ do
+                                        mReply <- handlePacket raw `catchSync` (\_ -> pure Nothing)
+                                        case mReply of
+                                          Nothing -> pure ()
+                                          Just replyBytes -> do
+                                            enqueued <- atomically $ do
+                                              isStalled <- readTVar stalledVar
+                                              if isStalled
+                                                then pure False
+                                                else do
+                                                  full <- isFullTBQueue writeQ
+                                                  if full
+                                                    then do
+                                                      writeTVar stalledVar True
+                                                      pure False
+                                                    else do
+                                                      writeTBQueue writeQ replyBytes
+                                                      pure True
+                                            if enqueued
+                                              then pure ()
+                                              else bsClose stream `catchSync` (\_ -> pure ())
+                                    )
+                                      `finally` atomically
+                                        ( do
+                                            writeTVar doneVar True
+                                            modifyTVar' handlersVar (IntMap.delete hid)
+                                            modifyTVar' inFlightVar (\c -> max 0 (c - 1))
+                                        )
+                                shouldCancel <- atomically $ do
+                                  finished <- readTVar doneVar
+                                  isStalled <- readTVar stalledVar
+                                  if finished
+                                    then pure False
+                                    else
                                       if isStalled
-                                        then pure False
+                                        then pure True
                                         else do
-                                          full <- isFullTBQueue writeQ
-                                          if full
-                                            then do
-                                              writeTVar stalledVar True
-                                              pure False
-                                            else do
-                                              writeTBQueue writeQ replyBytes
-                                              pure True
-                                    if enqueued
-                                      then pure ()
-                                      else bsClose stream `catchSync` (\_ -> pure ())
+                                          modifyTVar' handlersVar (IntMap.insert hid a)
+                                          pure False
+                                if shouldCancel
+                                  then do
+                                    cancel a `catch` (\(_ :: SomeException) -> pure ())
+                                    pure Nothing
+                                  else pure (Just ())
                             )
-                              `finally` atomically
-                                ( do
-                                    writeTVar doneVar True
-                                    modifyTVar' handlersVar (IntMap.delete hid)
-                                    modifyTVar' inFlightVar (\c -> max 0 (c - 1))
-                                )
-                        shouldCancel <- atomically $ do
-                          finished <- readTVar doneVar
-                          isStalled <- readTVar stalledVar
-                          if finished
-                            then pure False
-                            else
-                              if isStalled
-                                then pure True
-                                else do
-                                  modifyTVar' handlersVar (IntMap.insert hid a)
-                                  pure False
-                        if shouldCancel
-                          then do
-                            cancel a `catch` (\(_ :: SomeException) -> pure ())
-                            pure Nothing
-                          else pure (Just ())
-                    )
-                      `onException` atomically (modifyTVar' inFlightVar (\c -> max 0 (c - 1)))
-              case mSpawned of
-                Nothing -> pure ()
-                Just () -> readerLoop writeQ inFlightVar stalledVar nextHandlerId handlersVar
+                              `onException` atomically (modifyTVar' inFlightVar (\c -> max 0 (c - 1)))
+                      case mSpawned of
+                        Nothing -> pure ()
+                        Just () -> readerLoop writeQ inFlightVar stalledVar nextHandlerId handlersVar revPendingVar
 
 -- O(1) 256-slot Packet ID bitmask allocator (bit=1 free, bit=0 in-use)
 
@@ -667,6 +813,7 @@ data StreamClientPool = StreamClientPool
   , scpGeneration :: !(TVar Word64)
   , scpClosed :: !(TVar Bool)
   , scpOnDrop :: !(Text -> IO ())
+  , scpOnReverseRequest :: !(Maybe (ByteString -> IO (Maybe ByteString)))
   }
 
 -- | Create a new 't:StreamClientPool' capped at @maxSlots@ concurrent connections using the given dial action.
@@ -687,7 +834,20 @@ newStreamClientPoolWithDropHook maxSlots =
 -- maximum packet length (clamped to @[4096..65535]@) for outbound encodes and
 -- inbound stream framing.
 newStreamClientPoolWithMaxLen :: Int -> Int -> (Text -> IO ()) -> IO (Either Text ByteStream) -> IO StreamClientPool
-newStreamClientPoolWithMaxLen maxSlots maxPktLen onDrop openAct = do
+newStreamClientPoolWithMaxLen maxSlots maxPktLen onDrop openAct =
+  newStreamClientPoolWithOptions maxSlots maxPktLen onDrop Nothing openAct
+
+-- | Like 'newStreamClientPoolWithMaxLen', additionally supporting an optional
+-- @draft-ietf-radext-reverse-coa-08@ inbound @CoA-Request@/@Disconnect-Request@
+-- handler on RadSec client connections.
+newStreamClientPoolWithOptions ::
+  Int ->
+  Int ->
+  (Text -> IO ()) ->
+  Maybe (ByteString -> IO (Maybe ByteString)) ->
+  IO (Either Text ByteStream) ->
+  IO StreamClientPool
+newStreamClientPoolWithOptions maxSlots maxPktLen onDrop mOnRevReq openAct = do
   slotsVar <- newTVarIO []
   pendingVar <- newTVarIO 0
   genVar <- newTVarIO 0
@@ -702,6 +862,7 @@ newStreamClientPoolWithMaxLen maxSlots maxPktLen onDrop openAct = do
       , scpGeneration = genVar
       , scpClosed = closedVar
       , scpOnDrop = onDrop
+      , scpOnReverseRequest = mOnRevReq
       }
 
 -- | Immediately close all active slots in a 't:StreamClientPool' and fail any pending requests.
@@ -955,7 +1116,7 @@ acquireSlotAndIdWithTimeout pool dialTimeoutMs retriesLeft = mask $ \restore -> 
               Right Nothing -> pure (Left "Stream dial timed out")
               Right (Just (Left err)) -> pure (Left err)
               Right (Just (Right bs)) -> do
-                slot <- buildStreamSlot (scpMaxPacketLength pool) bs (scpOnDrop pool)
+                slot <- buildStreamSlot (scpMaxPacketLength pool) bs (scpOnDrop pool) (scpOnReverseRequest pool)
                 mInsert <- atomically $ do
                   closed <- readTVar (scpClosed pool)
                   curGen <- readTVar (scpGeneration pool)
@@ -992,8 +1153,13 @@ acquireSlotAndIdWithTimeout pool dialTimeoutMs retriesLeft = mask $ \restore -> 
 defaultUpstreamSlotWriteTimeoutMs :: Int
 defaultUpstreamSlotWriteTimeoutMs = 10000
 
-buildStreamSlot :: Int -> ByteStream -> (Text -> IO ()) -> IO StreamSlot
-buildStreamSlot maxPktLen bs onDrop = do
+buildStreamSlot ::
+  Int ->
+  ByteStream ->
+  (Text -> IO ()) ->
+  Maybe (ByteString -> IO (Maybe ByteString)) ->
+  IO StreamSlot
+buildStreamSlot maxPktLen bs onDrop mOnRevReq = do
   freeVar <- newTVarIO fullIdMask
   nextIdVar <- newTVarIO (0 :: Word8)
   pendVar <- newTVarIO IntMap.empty
@@ -1004,7 +1170,7 @@ buildStreamSlot maxPktLen bs onDrop = do
         already <- atomicModifyIORef' closedRef (\c -> (True, c))
         unless already (bsClose bs `catchSync` (\_ -> pure ()))
   writer <- async (writerLoop bs writeQ pendVar aliveVar closeOnce)
-  reader <- async (readerLoop bs pendVar aliveVar closeOnce)
+  reader <- async (readerLoop bs writeQ pendVar aliveVar closeOnce)
   pure
     StreamSlot
       { ssFreeIds = freeVar
@@ -1044,7 +1210,7 @@ buildStreamSlot maxPktLen bs onDrop = do
                 Nothing -> pure ()
                 Just () -> go
 
-    readerLoop s pend alive closeOnce =
+    readerLoop s writeQ pend alive closeOnce =
       go
         `finally` do
           atomically (writeTVar alive False)
@@ -1059,16 +1225,33 @@ buildStreamSlot maxPktLen bs onDrop = do
               failPendingWith pend ("Stream closed: " <> err)
             Right raw -> do
               case decodePacketWithMaxLen maxPktLen raw of
-                Right pkt -> do
-                  mWaiter <- atomically $ IntMap.lookup (fromIntegral (pktId pkt)) <$> readTVar pend
-                  case mWaiter of
-                    Just w
-                      | spwValidate w pkt ->
-                          atomically (voidTryPut (spwRespVar w) (Right pkt))
-                      | otherwise -> do
-                          atomically (writeTVar (spwSawInvalid w) True)
-                          onDrop "invalid_authenticator" `catchSync` (\_ -> pure ())
-                    Nothing -> onDrop "unmatched_id" `catchSync` (\_ -> pure ())
+                Right pkt
+                  | pktCode pkt == CoARequest || pktCode pkt == DisconnectRequest ->
+                      case mOnRevReq of
+                        Nothing ->
+                          -- draft-ietf-radext-reverse-coa-08 §6.1: silently discard unexpected reverse CoA
+                          onDrop "unexpected_reverse_coa" `catchSync` (\_ -> pure ())
+                        Just revHandler -> do
+                          _ <- async $ do
+                            mReply <- revHandler raw `catchSync` (\_ -> pure Nothing)
+                            case mReply of
+                              Nothing -> pure ()
+                              Just replyWire ->
+                                atomically $ do
+                                  ok <- readTVar alive
+                                  full <- isFullTBQueue writeQ
+                                  when (ok && not full) (writeTBQueue writeQ replyWire)
+                          pure ()
+                  | otherwise -> do
+                      mWaiter <- atomically $ IntMap.lookup (fromIntegral (pktId pkt)) <$> readTVar pend
+                      case mWaiter of
+                        Just w
+                          | spwValidate w pkt ->
+                              atomically (voidTryPut (spwRespVar w) (Right pkt))
+                          | otherwise -> do
+                              atomically (writeTVar (spwSawInvalid w) True)
+                              onDrop "invalid_authenticator" `catchSync` (\_ -> pure ())
+                        Nothing -> onDrop "unmatched_id" `catchSync` (\_ -> pure ())
                 Left _ ->
                   onDrop "malformed" `catchSync` (\_ -> pure ())
               go

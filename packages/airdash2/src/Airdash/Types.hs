@@ -517,6 +517,8 @@ data ClientDef = ClientDef
   , cdSecret :: !SharedSecret
   , cdCertMatch :: !(Maybe CertMatchConfig)
   -- ^ Optional X.509 peer leaf certificate identity matcher (RadSec only; @Nothing@ = IP/CIDR matching only).
+  , cdReverseCoa :: !Bool
+  -- ^ @draft-ietf-radext-reverse-coa-08@: allow sending server-initiated @CoA-Request@ / @Disconnect-Request@ backwards over accepted RadSec TLS connections from this client (default @False@).
   }
   deriving stock (Eq, Show, Generic)
 
@@ -561,6 +563,7 @@ instance FromJSON ClientDef where
       <*> pure addr
       <*> pure (SharedSecret (TE.encodeUtf8 secTxt))
       <*> pure mCertMatch
+      <*> o .:? "reverse_coa" .!= False
 
 -- | Configured upstream RADIUS server target (UDP, TCP, or RadSec) with pooling,
 -- health probing, and RFC 5080 retransmission settings.
@@ -581,6 +584,8 @@ data UpstreamDef = UpstreamDef
   -- ^ Optional explicit RFC 5080 retransmission policy (overrides @timeout_ms@/@retries@ when present).
   , udMaxPacketLength :: !(Maybe Int)
   -- ^ Optional RFC 7930 maximum packet length override in octets for TCP/RadSec upstreams (@4096..65535@; @Nothing@ inherits @security.max_stream_packet_length@). UDP is always locked at @4096@.
+  , udReverseCoa :: !Bool
+  -- ^ @draft-ietf-radext-reverse-coa-08@: accept upstream-initiated reverse @CoA-Request@ / @Disconnect-Request@ frames arriving over this RadSec client pool (RadSec only; default @False@).
   }
   deriving stock (Eq, Show, Generic)
 
@@ -614,6 +619,7 @@ instance FromJSON UpstreamDef where
       <*> pure hc
       <*> o .:? "retransmit"
       <*> o .:? "max_packet_length"
+      <*> o .:? "reverse_coa" .!= False
 
 -- | Resolve the effective RFC 2865 / RFC 7930 maximum packet length in octets
 -- for an upstream target: strictly @4096@ for UDP, and @udMaxPacketLength@

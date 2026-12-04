@@ -31,6 +31,8 @@ module Airdash.Server
   , serverConfigStore
   , serverPoolManager
   , serverBackendRegistry
+  , sendReverseCoa
+  , serverReverseCoaConnCount
 
     -- * Pure RFC Validation Helpers
   , isPacketAllowedForRole
@@ -88,7 +90,19 @@ import Airdash.Telemetry
 import Airdash.Telemetry.Prometheus (packetCodeMetricLabel)
 import Airdash.Telemetry.Types (SpanContext, SpanKind (..), TelemetryConfig (..))
 import Airdash.Transport
-import Airdash.Transport.RadSec (RadSecServerContext, buildServerRadSecContext, startRadSecListenerDynamicWithPeerCert)
+import Airdash.Transport.RadSec
+  ( RadSecServerContext
+  , RadSecSessionInfo (..)
+  , buildServerRadSecContext
+  , startRadSecListenerBidirectional
+  )
+import Airdash.Transport.ReverseCoa
+  ( recordSessionAffinity
+  , registerReverseCoaConn
+  , reverseCoaActiveConnCount
+  , sendReverseCoaPacket
+  , unregisterReverseCoaConn
+  )
 import Airdash.Transport.Stream (StreamListenerLimits (..))
 import Airdash.Transport.TCP (startTcpListenerWithLimits)
 import Airdash.Transport.UDP (startUdpListenerWithCounter)
@@ -191,6 +205,27 @@ serverPoolManager = srvPoolMgr
 serverBackendRegistry :: AirdashServer -> BackendRegistry
 serverBackendRegistry = srvBackends
 
+-- | Send a server-originated @CoA-Request@ or @Disconnect-Request@ backwards
+-- over an active peer-initiated RadSec TLS connection for @cid@
+-- (@draft-ietf-radext-reverse-coa-08@).
+sendReverseCoa ::
+  AirdashServer ->
+  ClientId ->
+  Packet ->
+  Int ->
+  IO (Either Text Packet)
+sendReverseCoa srv cid reqPkt timeoutMs = do
+  rcfg <- readConfigStore (srvConfigStore srv)
+  case find (\c -> cdId c == cid) (cfgClients (rcfgRaw rcfg)) of
+    Nothing -> pure (Left ("Unknown reverse-CoA client: " <> unClientId cid))
+    Just client ->
+      sendReverseCoaPacket (mrReverseCoa (srvMux srv)) (rcfgDictionary rcfg) client reqPkt timeoutMs
+
+-- | Return the number of active reverse-CoA-capable RadSec connections registered
+-- for @cid@.
+serverReverseCoaConnCount :: AirdashServer -> ClientId -> IO Int
+serverReverseCoaConnCount srv = reverseCoaActiveConnCount (mrReverseCoa (srvMux srv))
+
 -- | Start an Airdash2 server using the routes compiled from an 't:AirdashConfig'.
 runServerFromConfig :: AirdashConfig -> IO (Either Text AirdashServer)
 runServerFromConfig cfg = startServer cfg Nothing
@@ -279,6 +314,7 @@ startServerWithDict dict cfg mCustomPolicy runner =
               bracketOnError (startHealthTracker dict poolMgr tel (cfgUpstreams cfg)) stopHealthTracker $ \health -> do
                 muxRt <- newMuxRuntime poolMgr health pinCache tel
                 setMuxSecurity muxRt (cfgSecurity cfg)
+                setMuxClients muxRt (cfgClients cfg)
 
                 inFlightVar <- newTVarIO (0 :: Int)
                 udpInFlightVar <- newTVarIO (0 :: Int)
@@ -286,6 +322,36 @@ startServerWithDict dict cfg mCustomPolicy runner =
                 drainingVar <- newTVarIO False
                 forceCloseVar <- newTVarIO False
                 trafficCtl <- newTrafficControl
+                setUpstreamReverseCoaHandler poolMgr $ \ud raw ->
+                  let upPeer = PeerAddr (T.pack (udHost ud)) (udPort ud)
+                      upClient =
+                        ClientDef
+                          { cdId = ClientId ("upstream:" <> unTargetId (udId ud))
+                          , cdName = "Upstream " <> unTargetId (udId ud)
+                          , cdAddress = "*"
+                          , cdSecret = upstreamSecret ud
+                          , cdCertMatch = Nothing
+                          , cdReverseCoa = True
+                          }
+                      upCtx =
+                        RequestContext
+                          { rcClient = upClient
+                          , rcPeer = upPeer
+                          , rcTransport = TransportRadSec
+                          , rcRole = RoleCoA
+                          }
+                      upLc =
+                        ListenerConfig
+                          { lcName = "upstream-reverse-coa:" <> unTargetId (udId ud)
+                          , lcHost = udHost ud
+                          , lcPort = udPort ud
+                          , lcTransport = TransportRadSec
+                          , lcRole = RoleCoA
+                          , lcTls = udTls ud
+                          , lcIpv6Only = Nothing
+                          , lcMaxPacketLength = udMaxPacketLength ud
+                          }
+                   in handleRawPacketWithContext store dedup muxRt backendReg tel inFlightVar trafficCtl runner upLc upPeer Nothing (Just upCtx) raw
                 startNs <- getMonotonicTimeNSec
                 bracketOnError (async (cacheSweeperLoop tel startNs dedup pinCache)) uninterruptibleCancel $ \sweeper -> do
                   eListeners <-
@@ -494,6 +560,7 @@ reloadServerLocked srv newCfg = do
                                 atomically $ mapM_ (uncurry writeTVar) srvTlsUpdates
                                 replaceBackendRegistry (srvBackends srv) newBackendsMap
                                 setMuxSecurity (srvMux srv) (cfgSecurity newCfg)
+                                setMuxClients (srvMux srv) (cfgClients newCfg)
                                 syncUpstreamPoolsWithConfig (srvPoolMgr srv) (cfgSecurity newCfg) (cfgUpstreams newCfg) cliTlsMap
                                 syncHealthTracker (srvHealth srv) (cfgUpstreams newCfg)
                                 flushDedup (srvDedup srv)
@@ -651,8 +718,8 @@ startOneListener ::
   IO (Either Text (Int, Socket, Async (), Maybe (TVar RadSecServerContext)))
 startOneListener store dedup muxRt reg tel inFlightVar udpInFlightVar shutdownVars@(drainingVar, _) trafficCtl runner lc =
   let handler peer raw = handleRawPacketWithCert store dedup muxRt reg tel inFlightVar trafficCtl runner lc peer Nothing raw
-      radSecHandler peer mLeafCert raw =
-        handleRawPacketWithCert store dedup muxRt reg tel inFlightVar trafficCtl runner lc peer mLeafCert raw
+      radSecHandler peer sessInfo raw =
+        handleRawPacketWithCert store dedup muxRt reg tel inFlightVar trafficCtl runner lc peer (rsiPeerLeafCert sessInfo) raw
       transportLabel :: Text
       transportLabel =
         case lcTransport lc of
@@ -669,11 +736,22 @@ startOneListener store dedup muxRt reg tel inFlightVar udpInFlightVar shutdownVa
               recordCounter tel "airdash.packets.unknown_client" 1 [("transport", "TransportUDP"), ("role", T.pack (show (lcRole lc)))]
               recordCounter tel "airdash.packets.dropped" 1 [("client", "unknown"), ("code", "unknown"), ("reason", "unknown_client")]
             pure ok
-      allowRadSecPeerCert peer mLeafCert = do
+      allowRadSecPeerSession peer sessInfo = do
         rcfg <- readConfigStore store
-        let ok = isJust (matchClientCert (cfgClients (rcfgRaw rcfg)) mLeafCert peer TransportRadSec (lcRole lc))
+        let ok = isJust (matchClientCert (cfgClients (rcfgRaw rcfg)) (rsiPeerLeafCert sessInfo) peer TransportRadSec (lcRole lc))
         when (not ok) $ recordCounter tel "airdash.connections.unauthorized" 1 []
         pure ok
+      onRadSecSession peer sessInfo handle = do
+        rcfg <- readConfigStore store
+        case matchClientCert (cfgClients (rcfgRaw rcfg)) (rsiPeerLeafCert sessInfo) peer TransportRadSec (lcRole lc) of
+          Just rc | cdReverseCoa (rcClient rc) -> do
+            let cid = cdId (rcClient rc)
+            connId <- registerReverseCoaConn (mrReverseCoa muxRt) cid handle
+            recordUpDownCounter tel "airdash.reverse_coa.connections" 1 [("client", unClientId cid)]
+            pure $ do
+              unregisterReverseCoaConn (mrReverseCoa muxRt) cid connId
+              recordUpDownCounter tel "airdash.reverse_coa.connections" (-1) [("client", unClientId cid)]
+          _ -> pure (pure ())
       getLimits = do
         rcfg <- readConfigStore store
         let sec = cfgSecurity (rcfgRaw rcfg)
@@ -695,7 +773,7 @@ startOneListener store dedup muxRt reg tel inFlightVar udpInFlightVar shutdownVa
                         -- On RadSec, allow any peer whose IP matches at least one ClientDef
                         -- (including cert-matched clients with address: "*") so the TLS
                         -- handshake can proceed; full certificate-identity authorization
-                        -- runs immediately post-handshake in allowRadSecPeerCert.
+                        -- runs immediately post-handshake in allowRadSecPeerSession.
                         TransportRadSec -> any (\c -> addressMatches (cdAddress c) (paHost peer)) clients
                         _ -> isJust (matchClient clients peer (lcTransport lc) (lcRole lc))
                 when (not ok) $ recordCounter tel "airdash.connections.unauthorized" 1 []
@@ -728,7 +806,7 @@ startOneListener store dedup muxRt reg tel inFlightVar udpInFlightVar shutdownVa
                 Right initCtx -> do
                   tlsVar <- newTVarIO initCtx
                   eStarted <-
-                    startRadSecListenerDynamicWithPeerCert (lcHost lc) (lcPort lc) tlsVar getLimits allowRadSecPeerCert radSecHandler
+                    startRadSecListenerBidirectional (lcHost lc) (lcPort lc) tlsVar getLimits allowRadSecPeerSession onRadSecSession radSecHandler
                       `catch` (\(ex :: IOException) -> pure (Left ("RadSec listener " <> lcName lc <> " failed to start: " <> T.pack (show ex))))
                   pure (fmap (\(p, s, w) -> (p, s, w, Just tlsVar)) eStarted)
 
@@ -868,7 +946,25 @@ handleRawPacketWithCert ::
   Maybe X509.SignedCertificate ->
   ByteString ->
   IO (Maybe ByteString)
-handleRawPacketWithCert store dedup muxRt reg tel inFlightVar trafficCtl runner lc peer mLeafCert raw = do
+handleRawPacketWithCert store dedup muxRt reg tel inFlightVar trafficCtl runner lc peer mLeafCert =
+  handleRawPacketWithContext store dedup muxRt reg tel inFlightVar trafficCtl runner lc peer mLeafCert Nothing
+
+handleRawPacketWithContext ::
+  ConfigStore ->
+  DedupCache ->
+  MuxRuntime ->
+  BackendRegistry ->
+  TelemetryHandle ->
+  TVar Int ->
+  TrafficControl ->
+  PolicyRunner ->
+  ListenerConfig ->
+  PeerAddr ->
+  Maybe X509.SignedCertificate ->
+  Maybe RequestContext ->
+  ByteString ->
+  IO (Maybe ByteString)
+handleRawPacketWithContext store dedup muxRt reg tel inFlightVar trafficCtl runner lc peer mLeafCert mExplicitCtx raw = do
   rcfg <- readConfigStore store
   let secCfg = cfgSecurity (rcfgRaw rcfg)
       maxInFlight = secMaxInFlightRequests secCfg
@@ -889,7 +985,7 @@ handleRawPacketWithCert store dedup muxRt reg tel inFlightVar trafficCtl runner 
       else
         ( do
             recordUpDownCounter tel "airdash.server.inflight_requests" 1 []
-            restore (handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner lc peer mLeafCert raw)
+            restore (handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner lc peer mLeafCert mExplicitCtx raw)
               `finally` recordUpDownCounter tel "airdash.server.inflight_requests" (-1) []
         )
           `finally` atomically (modifyTVar' inFlightVar (\n -> max 0 (n - 1)))
@@ -911,9 +1007,10 @@ handleRawPacketBody ::
   ListenerConfig ->
   PeerAddr ->
   Maybe X509.SignedCertificate ->
+  Maybe RequestContext ->
   ByteString ->
   IO (Maybe (ByteString, Bool))
-handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner lc peer mLeafCert raw = do
+handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner lc peer mLeafCert mExplicitCtx raw = do
   tStart <- getMonotonicTimeNSec
   let dict = rcfgDictionary rcfg
       clients = cfgClients (rcfgRaw rcfg)
@@ -923,7 +1020,11 @@ handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner lc peer mLeafCert
       activeLc = maybe lc id (find (\l -> lcName l == lcName lc) (cfgListeners (rcfgRaw rcfg)))
       maxPktLen = effectiveListenerMaxPacketLen secCfg activeLc
       allowProtocolError = transport /= TransportUDP && secEnableProtocolError secCfg
-  case matchClientCert clients mLeafCert peer transport role of
+      resolvedCtx =
+        case mExplicitCtx of
+          Just explicitCtx -> Just explicitCtx
+          Nothing -> matchClientCert clients mLeafCert peer transport role
+  case resolvedCtx of
     Nothing -> do
       recordCounter tel "airdash.packets.unknown_client" 1 [("transport", T.pack (show transport)), ("role", T.pack (show role))]
       recordCounter tel "airdash.packets.dropped" 1 [("client", "unknown"), ("code", "unknown"), ("reason", "unknown_client")]
@@ -1090,6 +1191,16 @@ handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner lc peer mLeafCert
                                       emitLog tel (Just spanCtx) LogWarn realmErr []
                                       pure Nothing
                                     Right () -> do
+                                      when
+                                        ( transport == TransportRadSec
+                                            && mExplicitCtx == Nothing
+                                            && cdReverseCoa (rcClient ctx)
+                                            && pktCode pkt `elem` [AccessRequest, AccountingRequest]
+                                        )
+                                        $ case getAttrByName dict "Acct-Session-Id" pkt of
+                                          Right (Just (ValText sid)) | not (T.null sid) ->
+                                            recordSessionAffinity (mrReverseCoa muxRt) sid cid
+                                          _ -> pure ()
                                       let dKey =
                                             DedupKey
                                               { dkClientAddr = paHost peer

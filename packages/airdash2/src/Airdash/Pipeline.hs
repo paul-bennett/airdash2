@@ -96,6 +96,9 @@ data RouteAction
       !Bool -- ^ stripDecoration
       !Bool -- ^ useStatePinning
       !Bool -- ^ addProxyState
+  | RouteReverseCoa
+      !(Maybe ClientId) -- ^ explicit target RadSec client ID (@Nothing@ = resolve via @Acct-Session-Id@ affinity)
+      !Int -- ^ reverse CoA response timeout in milliseconds
   deriving stock (Show)
 
 -- | Named declarative routing rule pairing a 'Predicate', pre-action
@@ -323,4 +326,22 @@ compileRoutes routes pkt = do
                             , mpUseStatePinning = usePin
                             , mpAddProxyState = addPS
                             }
+            RouteReverseCoa mCid timeoutMs ->
+              if pktCode transformed /= CoARequest && pktCode transformed /= DisconnectRequest
+                then do
+                  logEvent LogWarn "reverse_coa route received non-CoA/Disconnect packet; dropping" []
+                  pure (DecisionDrop "reverse_coa route only accepts CoA-Request or Disconnect-Request")
+                else do
+                  res <- forwardReverseCoa mCid timeoutMs transformed
+                  case res of
+                    Right respPkt -> pure (DecisionRespond respPkt)
+                    Left reason -> do
+                      logEvent LogWarn ("Reverse CoA unroutable: " <> reason) []
+                      incCounter "airdash.reverse_coa.unroutable" 1 []
+                      let nakCode = if pktCode transformed == DisconnectRequest then DisconnectNak else CoANak
+                          nakBase =
+                            either (const (Packet nakCode (pktId pkt) reqAuth [])) id $
+                              setAttrByName dict "Error-Cause" (ValWord32 502) $
+                                Packet nakCode (pktId pkt) reqAuth []
+                      pure (DecisionReject (pktAvps nakBase))
       | otherwise = go dict ctx rs
