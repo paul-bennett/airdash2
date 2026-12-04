@@ -18,7 +18,14 @@ import System.IO (hFlush, stderr)
 import Text.Printf (printf)
 import Airdash.Client
 import Airdash.Retransmit
-import Airdash.Types (TlsConfig (..), TransportKind (..), defaultTlsConfig, isPositiveResponse)
+import Airdash.Types
+  ( TlsConfig (..)
+  , TlsMinVersion (..)
+  , TransportKind (..)
+  , defaultRadSecAlpn
+  , defaultTlsConfig
+  , isPositiveResponse
+  )
 
 data ClientOpts = ClientOpts
   { coHost :: !String
@@ -43,6 +50,9 @@ data ClientOpts = ClientOpts
   , coCertFile :: !(Maybe FilePath)
   , coKeyFile :: !(Maybe FilePath)
   , coServerName :: !(Maybe String)
+  , coAlpn :: ![Text]
+  , coRequireAlpn :: !Bool
+  , coTls13 :: !Bool
   , coInsecure :: !Bool
   , coJson :: !Bool
   , coVerbose :: !Bool
@@ -203,6 +213,9 @@ clientOptsParser =
     <*> optional (strOption (long "cert-file" <> metavar "PEM" <> help "RadSec client certificate"))
     <*> optional (strOption (long "key-file" <> metavar "PEM" <> help "RadSec client private key"))
     <*> optional (strOption (long "server-name" <> metavar "SNI" <> help "RadSec TLS SNI server name"))
+    <*> many (strOption (long "alpn" <> metavar "PROTO" <> help "RadSec ALPN protocol to offer (repeatable, e.g. radius/1.1, radius/1.0)"))
+    <*> switch (long "require-alpn" <> help "Require the RadSec server to negotiate one of the offered ALPN protocols")
+    <*> switch (long "tls13" <> help "Require TLS 1.3 minimum version on RadSec (RFC 9765)")
     <*> switch (long "insecure" <> help "Disable RadSec server certificate verification (testing only)")
     <*> switch (long "json" <> help "Output responses as JSON")
     <*> switch (long "verbose" <> short 'v' <> help "Print send/retransmit progress and packet details to stderr")
@@ -214,7 +227,7 @@ main = do
       ( info
           (clientOptsParser <**> helper)
           ( fullDesc
-              <> progDesc "Craft and send RADIUS requests over UDP, TCP (RFC 6613), or RadSec (RFC 6614) with RFC 5080 retransmissions"
+              <> progDesc "Craft and send RADIUS requests over UDP, TCP (RFC 6613), or RadSec (RFC 6614 / RFC 9765) with RFC 5080 retransmissions"
               <> header "airdash2-client — Interactive & Scriptable RADIUS Client"
           )
       )
@@ -229,6 +242,7 @@ main = do
 
   batches <- loadPacketInputs opts
   let port = fromMaybe (defaultPortFor (coTransport opts) defaultCode) (coPort opts)
+      alpnList = if null (coAlpn opts) then defaultRadSecAlpn else coAlpn opts
       tlsCfg =
         if coTransport opts == TransportRadSec
           then
@@ -240,6 +254,9 @@ main = do
                 , tlsRequireClientCert = False
                 , tlsInsecureSkipVerify = coInsecure opts
                 , tlsServerName = coServerName opts
+                , tlsAlpnProtocols = alpnList
+                , tlsRequireAlpn = coRequireAlpn opts
+                , tlsMinVersion = if coTls13 opts then TlsMin13 else TlsMin12
                 }
           else Nothing
       target =
@@ -293,7 +310,8 @@ main = do
                 case getAttrByName dict "EAP-Message" req of
                   Right (Just _) -> True
                   _ -> False
-              needMa = coForceMa opts || pktCode req == StatusServer || hasEap
+              isR11 = ctTransport target == TransportRadSec && pktId req == 0 && not (hasMessageAuthenticator dict req)
+              needMa = not isR11 && (coForceMa opts || pktCode req == StatusServer || hasEap)
               maOk =
                 if needMa
                   then cerMessageAuthValid res == Just True

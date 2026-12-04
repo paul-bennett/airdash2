@@ -82,8 +82,16 @@ import Data.Word (Word16, Word64, Word8)
 import Network.ProtoDict.Compile (lookupByName)
 import Network.ProtoDict.Types (AttrDef (..), AttrFlags (..), AttrOid (..), Dictionary, EncryptMethod (..))
 import Network.Radius'.Attribute (getAttrByName, parseAttrValueText, setAttrByName)
-import Network.Radius'.Auth (extractPapPassword, verifyChap, verifyPap, verifyPasswordHash)
-import Network.Radius'.Crypto (md5, setEncryptedAttr)
+import Network.Radius'.Auth
+  ( extractPapPassword
+  , extractPapPasswordRadius11
+  , verifyChap
+  , verifyChapStrict
+  , verifyPap
+  , verifyPapRadius11
+  , verifyPasswordHash
+  )
+import Network.Radius'.Crypto (md5, setEncryptedAttr, setRadius11PlainAttr)
 import Network.Radius'.Types
 import Text.Printf (printf)
 import Text.Read (readMaybe)
@@ -495,11 +503,16 @@ routeWeighted hashAttrs healthAware wtargets pkt = do
 
 -- | Reusable pure end-server authentication policy supporting PAP and CHAP
 -- against either a 'LookupUser' store or a 'VerifyExternal' verifier.
+-- On RFC 9765 'Radius11' connections, uses MD5-free plaintext PAP extraction
+-- and requires explicit @CHAP-Challenge@ (rejecting local CHAP-MD5 completely
+-- when @security.fips_mode@ is enabled).
 authenticateLocally :: BackendId -> AuthMode -> [RawAvp] -> PolicyExt ext
 authenticateLocally bid mode extraAcceptAvps pkt = do
   dict <- getDictionary
   ctx <- getRequestContext
   let secret = cdSecret (rcClient ctx)
+      ver = rcProtocolVersion ctx
+      fips = rcFipsMode ctx
   case getAttrByName dict "User-Name" pkt of
     Right (Just (ValText uname)) -> do
       addSpanAttr "airdash.auth.backend" (unBackendId bid)
@@ -519,15 +532,15 @@ authenticateLocally bid mode extraAcceptAvps pkt = do
               | not (urEnabled urec) -> do
                   incCounter "airdash.auth.rejected" 1 [("reason", "disabled")]
                   pure (DecisionReject [RawAvp 18 "Authentication failed"])
-              | verifyUserRecord dict secret pkt urec -> do
+              | verifyUserRecord dict ver fips secret pkt urec -> do
                   incCounter "airdash.auth.accepted" 1 [("backend", unBackendId bid)]
-                  let userAvps = compileReplyAttrMap dict secret (pktAuthenticator pkt) (urReplyAttrs urec)
+                  let userAvps = compileReplyAttrMap dict ver secret (pktAuthenticator pkt) (urReplyAttrs urec)
                   pure (DecisionAccept (userAvps <> extraAcceptAvps))
               | otherwise -> do
                   incCounter "airdash.auth.rejected" 1 [("reason", "bad_credentials")]
                   pure (DecisionReject [RawAvp 18 "Authentication failed"])
         AuthModeExternalVerify ->
-          case buildExternalCheck dict secret uname pkt of
+          case buildExternalCheck dict ver fips secret uname pkt of
             Nothing -> do
               incCounter "airdash.auth.rejected" 1 [("reason", "missing_credentials")]
               pure (DecisionReject [RawAvp 18 "Missing PAP or CHAP credentials"])
@@ -540,7 +553,7 @@ authenticateLocally bid mode extraAcceptAvps pkt = do
                   pure (DecisionReject [RawAvp 18 "Authentication backend unavailable"])
                 Right (AuthAccepted replyMap) -> do
                   incCounter "airdash.auth.accepted" 1 [("backend", unBackendId bid)]
-                  let userAvps = compileReplyAttrMap dict secret (pktAuthenticator pkt) replyMap
+                  let userAvps = compileReplyAttrMap dict ver secret (pktAuthenticator pkt) replyMap
                   pure (DecisionAccept (userAvps <> extraAcceptAvps))
                 Right (AuthRejected mReason) -> do
                   incCounter "airdash.auth.rejected" 1 [("reason", "external_reject")]
@@ -548,52 +561,71 @@ authenticateLocally bid mode extraAcceptAvps pkt = do
                   pure (DecisionReject [RawAvp 18 (TE.encodeUtf8 msg)])
     _ -> pure (DecisionReject [RawAvp 18 "Missing User-Name"])
 
-verifyUserRecord :: Dictionary -> SharedSecret -> Packet -> UserRecord -> Bool
-verifyUserRecord dict secret pkt urec =
-  case extractPapPassword dict secret pkt of
-    Right (Just papPlain) ->
-      case (urPasswordHash urec, urPassword urec) of
-        (Just hashSpec, _) -> verifyPasswordHash hashSpec papPlain
-        (Nothing, Just plainPw) ->
-          either (const False) id (verifyPap dict secret pkt (TE.encodeUtf8 plainPw))
-        (Nothing, Nothing) -> False
-    _ ->
-      case urPassword urec of
-        Just plainPw -> verifyChap dict pkt (TE.encodeUtf8 plainPw)
-        Nothing -> False
+verifyUserRecord :: Dictionary -> RadiusProtocolVersion -> Bool -> SharedSecret -> Packet -> UserRecord -> Bool
+verifyUserRecord dict ver fips secret pkt urec =
+  let ePap =
+        case ver of
+          Radius11 -> extractPapPasswordRadius11 dict pkt
+          Radius10 -> extractPapPassword dict secret pkt
+   in case ePap of
+        Right (Just papPlain) ->
+          case (urPasswordHash urec, urPassword urec) of
+            (Just hashSpec, _) -> verifyPasswordHash hashSpec papPlain
+            (Nothing, Just plainPw) ->
+              case ver of
+                Radius11 -> either (const False) id (verifyPapRadius11 dict pkt (TE.encodeUtf8 plainPw))
+                Radius10 -> either (const False) id (verifyPap dict secret pkt (TE.encodeUtf8 plainPw))
+            (Nothing, Nothing) -> False
+        _
+          | fips -> False
+          | otherwise ->
+              case urPassword urec of
+                Just plainPw ->
+                  case ver of
+                    Radius11 -> verifyChapStrict dict pkt (TE.encodeUtf8 plainPw)
+                    Radius10 -> verifyChap dict pkt (TE.encodeUtf8 plainPw)
+                Nothing -> False
 
-buildExternalCheck :: Dictionary -> SharedSecret -> Text -> Packet -> Maybe ExternalAuthCheck
-buildExternalCheck dict secret uname pkt
+buildExternalCheck :: Dictionary -> RadiusProtocolVersion -> Bool -> SharedSecret -> Text -> Packet -> Maybe ExternalAuthCheck
+buildExternalCheck dict ver fips secret uname pkt
   | pktCode pkt /= AccessRequest = Nothing
   | otherwise =
-      case extractPapPassword dict secret pkt of
-        Right (Just papPlain) -> Just (CheckPapPassword uname papPlain)
-        Left _ -> Nothing
-        Right Nothing ->
-          let chapPwCode =
-                case lookupByName "CHAP-Password" dict of
-                  Just AttrDef {adOid = StandardAttr w} -> w
-                  _ -> 3
-              chapChalCode =
-                case lookupByName "CHAP-Challenge" dict of
-                  Just AttrDef {adOid = StandardAttr w} -> w
-                  _ -> 60
-              chapPws = [avpValue a | a <- pktAvps pkt, avpType a == chapPwCode]
-              chapChals = [avpValue a | a <- pktAvps pkt, avpType a == chapChalCode]
-              mChal =
-                case chapChals of
-                  [] ->
-                    let ra = unAuthenticator (pktAuthenticator pkt)
-                     in if BS.length ra == 16 then Just ra else Nothing
-                  [c] | not (BS.null c) -> Just c
-                  _ -> Nothing
-           in case (chapPws, mChal) of
-                ([raw], Just chal) | BS.length raw == 17 ->
-                  Just (CheckChapChallenge uname (BS.index raw 0) (BS.drop 1 raw) chal)
-                _ -> Nothing
+      let ePap =
+            case ver of
+              Radius11 -> extractPapPasswordRadius11 dict pkt
+              Radius10 -> extractPapPassword dict secret pkt
+       in case ePap of
+            Right (Just papPlain) -> Just (CheckPapPassword uname papPlain)
+            Left _ -> Nothing
+            Right Nothing
+              | fips -> Nothing
+              | otherwise ->
+                  let chapPwCode =
+                        case lookupByName "CHAP-Password" dict of
+                          Just AttrDef {adOid = StandardAttr w} -> w
+                          _ -> 3
+                      chapChalCode =
+                        case lookupByName "CHAP-Challenge" dict of
+                          Just AttrDef {adOid = StandardAttr w} -> w
+                          _ -> 60
+                      chapPws = [avpValue a | a <- pktAvps pkt, avpType a == chapPwCode]
+                      chapChals = [avpValue a | a <- pktAvps pkt, avpType a == chapChalCode]
+                      mChal =
+                        case chapChals of
+                          []
+                            | ver == Radius10 ->
+                                let ra = unAuthenticator (pktAuthenticator pkt)
+                                 in if BS.length ra == 16 then Just ra else Nothing
+                            | otherwise -> Nothing
+                          [c] | not (BS.null c) -> Just c
+                          _ -> Nothing
+                   in case (chapPws, mChal) of
+                        ([raw], Just chal) | BS.length raw == 17 ->
+                          Just (CheckChapChallenge uname (BS.index raw 0) (BS.drop 1 raw) chal)
+                        _ -> Nothing
 
-compileReplyAttrMap :: Dictionary -> SharedSecret -> Authenticator -> Map Text Text -> [RawAvp]
-compileReplyAttrMap dict secret reqAuth m =
+compileReplyAttrMap :: Dictionary -> RadiusProtocolVersion -> SharedSecret -> Authenticator -> Map Text Text -> [RawAvp]
+compileReplyAttrMap dict ver secret reqAuth m =
   let base = Packet AccessAccept 0 reqAuth []
       saltSeed = md5 (unSharedSecret secret <> unAuthenticator reqAuth <> "airdash-local-reply-salt")
       baseSalt15 :: Word16
@@ -611,9 +643,14 @@ compileReplyAttrMap dict secret reqAuth m =
                     Just (ValTagged _ inner) -> attrValToPlainBytes rawBodyTxt inner
                     Just av -> attrValToPlainBytes rawBodyTxt av
                     Nothing -> TE.encodeUtf8 rawBodyTxt
-                s15 = (baseSalt15 + fromIntegral idx) .&. 0x7fff
-                salt2 = BS.pack [0x80 .|. fromIntegral (s15 `shiftR` 8) :: Word8, fromIntegral (s15 .&. 0xff)]
-                p' = either (const p) id (setEncryptedAttr dict (adOid def) secret reqAuth salt2 mTag plainBytes p)
+                p' =
+                  case ver of
+                    Radius11 ->
+                      either (const p) id (setRadius11PlainAttr dict (adOid def) mTag plainBytes p)
+                    Radius10 ->
+                      let s15 = (baseSalt15 + fromIntegral idx) .&. 0x7fff
+                          salt2 = BS.pack [0x80 .|. fromIntegral (s15 `shiftR` 8) :: Word8, fromIntegral (s15 .&. 0xff)]
+                       in either (const p) id (setEncryptedAttr dict (adOid def) secret reqAuth salt2 mTag plainBytes p)
              in (idx + 1, p')
           _ ->
             case parseAttrValueText dict k v of

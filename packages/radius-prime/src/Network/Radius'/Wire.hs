@@ -20,9 +20,12 @@ module Network.Radius'.Wire
   , peekPacketLength
   , decodePacket
   , decodePacketWithMaxLen
+  , decodeRadius11PacketWithMaxLen
   , encodePacket
   , encodePacketStrict
   , encodePacketWithMaxLen
+  , encodeRadius11PacketWithMaxLen
+  , generateRadius11Token
 
     -- * VSA Framing (RFC 2865 §5.26)
   , extractVsaVendorId
@@ -109,6 +112,12 @@ decodePacketWithMaxLen maxLen bs
     actualLen = BS.length bs
     declLen = fromIntegral (getWord16BE bs 2)
 
+-- | Decode an RFC 9765 §4.1 RADIUS/1.1 packet (@Code (1B) | Reserved (1B) | Length (2B) | Token (16B)@).
+-- Per RFC 9765 §4.1, any value in the @Reserved@ byte is accepted on receipt and
+-- the 16-byte @Token@ is stored in 'pktAuthenticator'.
+decodeRadius11PacketWithMaxLen :: Int -> ByteString -> Either CodecError Packet
+decodeRadius11PacketWithMaxLen = decodePacketWithMaxLen
+
 decodeAvps :: ByteString -> Int -> Either CodecError [RawAvp]
 decodeAvps bs off
   | off == total = Right []
@@ -151,6 +160,23 @@ encodePacketWithMaxLen maxLen pkt
     validateAvps (RawAvp _ val : rest)
       | BS.length val > maxAvpValueLength = Left (CodecAvpValueTooLong (BS.length val))
       | otherwise = (BS.length val + 2 +) <$> validateAvps rest
+
+-- | Encode an RFC 9765 §4.1 RADIUS/1.1 packet, forcing header byte 1 (@Reserved@)
+-- to @0x00@ and validating the 16-byte @Token@ and RFC 7930 length cap.
+encodeRadius11PacketWithMaxLen :: Int -> Packet -> Either CodecError ByteString
+encodeRadius11PacketWithMaxLen maxLen pkt =
+  encodePacketWithMaxLen maxLen (pkt {pktId = 0})
+
+-- | Construct a unique 16-byte RFC 9765 'RadiusToken' from an 8-byte random
+-- per-connection prefix and a monotonic 64-bit packet sequence counter (zero MD5,
+-- zero per-packet CSPRNG overhead).
+generateRadius11Token :: ByteString -> Word64 -> RadiusToken
+generateRadius11Token connPrefix seqNo =
+  let prefix8 =
+        if BS.length connPrefix >= 8
+          then BS.take 8 connPrefix
+          else connPrefix <> BS.replicate (8 - BS.length connPrefix) 0
+   in Authenticator (prefix8 <> putWord64BE seqNo)
 
 -- | Hot-path packet encoder using 'Data.ByteString.Builder'.
 -- Validates authenticator length (16 bytes), per-AVP value length (<= 253 bytes),

@@ -60,6 +60,22 @@ module Network.Radius'.Crypto
   , rekeyResponsePure
   , rekeyRequest
   , rekeyResponse
+
+    -- * RFC 9765 RADIUS/1.1 MD5-Free Codecs & 1.0 <-> 1.1 Bridging
+  , stripMessageAuthenticator
+  , encodeRadius11PlainAttr
+  , decodeRadius11PlainAttr
+  , setRadius11PlainAttr
+  , addRadius11PlainAttr
+  , finalizeRadius11Response
+  , buildRadius11ProtocolError
+  , materializeChapChallenge
+  , bridgeRequestTo11
+  , bridgeRequestTo10Pure
+  , bridgeRequestTo10
+  , bridgeResponseTo11
+  , bridgeResponseTo10Pure
+  , bridgeResponseTo10
   ) where
 
 import Crypto.Hash (Digest, MD5 (..), hashWith)
@@ -710,6 +726,357 @@ rekeyAvpsFast dict oldSec oldReqAuth newSec newReqAuth saltSeed avps
       Left (CryptoInvalidAuthenticatorLength (BS.length (unAuthenticator oldReqAuth)))
   | BS.length (unAuthenticator newReqAuth) /= 16 =
       Left (CryptoInvalidAuthenticatorLength (BS.length (unAuthenticator newReqAuth)))
+  | otherwise =
+      transformEncryptedAvpsFast dict transformOne avps
+  where
+    baseSalt15 :: Word16
+    baseSalt15 = deriveBaseSalt15 saltSeed
+
+    transformOne def idx rawVal = do
+      (mTag, plain) <- decryptRawAttr def oldSec oldReqAuth rawVal
+      encryptRawAttr def newSec newReqAuth (deriveSaltFromBase baseSalt15 idx) mTag plain
+
+-- RFC 9765 RADIUS/1.1 MD5-Free Codecs & 1.0 <-> 1.1 Bridging
+
+-- | Remove all @Message-Authenticator@ (Attr 80) attributes from a packet.
+-- Per RFC 9765 §1, @Message-Authenticator@ is never sent in RADIUS/1.1 and
+-- MUST be stripped/ignored if received.
+stripMessageAuthenticator :: Dictionary -> Packet -> Packet
+stripMessageAuthenticator dict pkt =
+  let maCode = resolveMsgAuthCode dict
+   in pkt {pktAvps = filter (\a -> avpType a /= maCode) (pktAvps pkt)}
+
+-- | Encode a plaintext payload for a dictionary attribute in RFC 9765 RADIUS/1.1
+-- wire format (zero MD5):
+--
+--   * @encrypt=1@ (@User-Password@, RFC 9765 §5.1.1): raw 1..128 octets (no padding).
+--   * @encrypt=2@ tagged (@Tunnel-Password@, RFC 9765 §5.1.3): optional 1-byte tag
+--     followed by raw plaintext (no 2-byte Salt, no Data-Length, no MD5 XOR).
+--   * @encrypt=2@ untagged (@MS-MPPE-*@) & @encrypt=3@: raw plaintext octets.
+encodeRadius11PlainAttr ::
+  AttrDef ->
+  Maybe Word8 ->
+  ByteString ->
+  Either CryptoError ByteString
+encodeRadius11PlainAttr def mTag plain =
+  case flagEncrypt (adFlags def) of
+    EncryptNone -> Right plain
+    EncryptUserPassword
+      | BS.length plain > 128 ->
+          Left (CryptoInvalidCiphertext EncryptUserPassword "RADIUS/1.1 User-Password exceeds 128-octet limit")
+      | otherwise -> Right plain
+    EncryptTunnelPassword
+      | flagHasTag (adFlags def) ->
+          case mTag of
+            Just t
+              | t > 0x1f -> Left (CryptoInvalidCiphertext EncryptTunnelPassword "RFC 2868 tag must be in 0..31")
+              | t >= 1 -> Right (BS.cons t plain)
+              | otherwise ->
+                  Right $
+                    if not (BS.null plain) && BS.index plain 0 <= 0x1f
+                      then BS.cons 0 plain
+                      else plain
+            Nothing ->
+              Right $
+                if not (BS.null plain) && BS.index plain 0 <= 0x1f
+                  then BS.cons 0 plain
+                  else plain
+      | otherwise -> Right plain
+    EncryptAscend -> Right plain
+
+-- | Decode an RFC 9765 RADIUS/1.1 plaintext attribute value (zero MD5),
+-- recovering an optional RFC 2868 tag (@1..31@) for tagged @encrypt=2@ attributes.
+decodeRadius11PlainAttr ::
+  AttrDef ->
+  ByteString ->
+  Either CryptoError (Maybe Word8, ByteString)
+decodeRadius11PlainAttr def raw =
+  case flagEncrypt (adFlags def) of
+    EncryptNone -> Right (Nothing, raw)
+    EncryptUserPassword
+      | BS.length raw > 128 ->
+          Left (CryptoInvalidCiphertext EncryptUserPassword "RADIUS/1.1 User-Password exceeds 128-octet limit")
+      | otherwise -> Right (Nothing, raw)
+    EncryptTunnelPassword
+      | flagHasTag (adFlags def) ->
+          case BS.uncons raw of
+            Just (t, rest) | t <= 0x1f -> Right (if t == 0 then Nothing else Just t, rest)
+            _ -> Right (Nothing, raw)
+      | otherwise -> Right (Nothing, raw)
+    EncryptAscend -> Right (Nothing, raw)
+
+-- | Encode a plaintext payload for an encrypted dictionary attribute using RFC 9765
+-- RADIUS/1.1 wire format (zero MD5) and replace any existing occurrences in the packet.
+setRadius11PlainAttr ::
+  Dictionary ->
+  AttrOid ->
+  Maybe Word8 ->
+  ByteString ->
+  Packet ->
+  Either CodecError Packet
+setRadius11PlainAttr dict oid mTag plain pkt =
+  case lookupByOid oid dict of
+    Nothing -> Left (CodecOidNotFoundInDict oid)
+    Just def -> do
+      val <- either (Left . CodecCryptoError) Right (encodeRadius11PlainAttr def mTag plain)
+      newAvps <- encodeRawDefAvps dict def val
+      let cleaned = deleteAttrDef dict def pkt
+      Right cleaned {pktAvps = pktAvps cleaned <> newAvps}
+
+-- | Like 'setRadius11PlainAttr', appending the encoded AVP without removing existing ones.
+addRadius11PlainAttr ::
+  Dictionary ->
+  AttrOid ->
+  Maybe Word8 ->
+  ByteString ->
+  Packet ->
+  Either CodecError Packet
+addRadius11PlainAttr dict oid mTag plain pkt =
+  case lookupByOid oid dict of
+    Nothing -> Left (CodecOidNotFoundInDict oid)
+    Just def -> do
+      val <- either (Left . CodecCryptoError) Right (encodeRadius11PlainAttr def mTag plain)
+      newAvps <- encodeRawDefAvps dict def val
+      Right pkt {pktAvps = pktAvps pkt <> newAvps}
+
+-- | Finalize an RFC 9765 RADIUS/1.1 response packet (zero MD5): forces @Reserved = 0@,
+-- copies the originating request's 16-byte @Token@, and strips any @Message-Authenticator@.
+finalizeRadius11Response :: Dictionary -> RadiusToken -> Packet -> Packet
+finalizeRadius11Response dict reqToken pkt =
+  stripMessageAuthenticator dict $
+    pkt
+      { pktId = 0
+      , pktAuthenticator = reqToken
+      }
+
+-- | Build an MD5-free RFC 9765 / RFC 7930 @Protocol-Error@ (Code 52) packet
+-- (including RFC 9765 §3.3.1 zero-Token ALPN failure notifications when
+-- @reqToken = zeroAuthenticator@ and @mOrigCode = Nothing@).
+buildRadius11ProtocolError ::
+  Dictionary ->
+  RadiusToken ->
+  Maybe PacketCode ->
+  Word32 ->
+  [RawAvp] ->
+  Packet
+buildRadius11ProtocolError dict reqToken mOrigCode errorCause extraAvps =
+  let origCodeAvps =
+        case mOrigCode of
+          Nothing -> []
+          Just code ->
+            let origCode = fromIntegral (codeToWord8 code) :: Word32
+             in case lookupByName "Original-Packet-Code" dict of
+                  Just def ->
+                    case encodeRawDefAvps dict def (putWord32BE origCode) of
+                      Right avps -> avps
+                      Left _ -> [RawAvp 241 (BS.cons 4 (putWord32BE origCode))]
+                  Nothing -> [RawAvp 241 (BS.cons 4 (putWord32BE origCode))]
+      errCauseAvps =
+        case lookupByName "Error-Cause" dict of
+          Just def ->
+            case encodeRawDefAvps dict def (putWord32BE errorCause) of
+              Right avps -> avps
+              Left _ -> [RawAvp 101 (putWord32BE errorCause)]
+          Nothing -> [RawAvp 101 (putWord32BE errorCause)]
+   in finalizeRadius11Response dict reqToken $
+        Packet
+          { pktCode = ProtocolError
+          , pktId = 0
+          , pktAuthenticator = reqToken
+          , pktAvps = origCodeAvps <> errCauseAvps <> extraAvps
+          }
+
+-- | Per RFC 9765 §5.1.2, when bridging a RADIUS/1.0 @Access-Request@ carrying
+-- @CHAP-Password@ (Attr 3) without an explicit @CHAP-Challenge@ (Attr 60) into
+-- RADIUS/1.1, materialize @CHAP-Challenge := reqAuth10@ so downstream CHAP
+-- verification succeeds without relying on the RADIUS/1.0 Request Authenticator.
+materializeChapChallenge :: Dictionary -> Authenticator -> Packet -> Packet
+materializeChapChallenge dict (Authenticator reqAuth10) pkt
+  | pktCode pkt /= AccessRequest || BS.length reqAuth10 /= 16 = pkt
+  | otherwise =
+      let chapPwCode =
+            case lookupByName "CHAP-Password" dict of
+              Just AttrDef {adOid = StandardAttr w} -> w
+              _ -> 3
+          chapChalCode =
+            case lookupByName "CHAP-Challenge" dict of
+              Just AttrDef {adOid = StandardAttr w} -> w
+              _ -> 60
+          hasChapPw = any (\a -> avpType a == chapPwCode) (pktAvps pkt)
+          hasChapChal = any (\a -> avpType a == chapChalCode) (pktAvps pkt)
+       in if hasChapPw && not hasChapChal
+            then pkt {pktAvps = pktAvps pkt <> [RawAvp chapChalCode reqAuth10]}
+            else pkt
+
+-- | Bridge a RADIUS/1.0 request packet into an RFC 9765 RADIUS/1.1 request:
+-- decrypts @encrypt=1..3@ attributes under @(secret10, reqAuth10)@ to RFC 9765
+-- plaintext, materializes @CHAP-Challenge@ if needed, strips @Message-Authenticator@,
+-- and sets @Reserved = 0@ with @newToken@.
+bridgeRequestTo11 ::
+  Dictionary ->
+  SharedSecret ->
+  Authenticator ->
+  RadiusToken ->
+  Packet ->
+  Either CryptoError Packet
+bridgeRequestTo11 dict secret10 reqAuth10 newToken pkt
+  | BS.length (unAuthenticator reqAuth10) /= 16 =
+      Left (CryptoInvalidAuthenticatorLength (BS.length (unAuthenticator reqAuth10)))
+  | BS.length (unAuthenticator newToken) /= 16 =
+      Left (CryptoInvalidAuthenticatorLength (BS.length (unAuthenticator newToken)))
+  | otherwise = do
+      (encCount, avps') <- transformEncryptedAvpsFast dict decryptTo11 (pktAvps pkt)
+      if usesZeroAuthRequestHash (pktCode pkt) && encCount > 0
+        then
+          Left
+            ( CryptoCodecError
+                "Cannot bridge encrypted attributes in RADIUS/1.0 Accounting/CoA/Disconnect requests"
+            )
+        else
+          let materialized = materializeChapChallenge dict reqAuth10 (pkt {pktAvps = avps'})
+              stripped = stripMessageAuthenticator dict materialized
+           in Right stripped {pktId = 0, pktAuthenticator = newToken}
+  where
+    decryptTo11 def _ rawVal = do
+      (mTag, plain) <- decryptRawAttr def secret10 reqAuth10 rawVal
+      encodeRadius11PlainAttr def mTag plain
+
+-- | Pure bridge from an RFC 9765 RADIUS/1.1 request into a RADIUS/1.0 request:
+-- encrypts any @encrypt=1..3@ attributes under @(secret10, newReqAuth10, saltSeed)@
+-- and signs the RADIUS/1.0 Request Authenticator / @Message-Authenticator@.
+bridgeRequestTo10Pure ::
+  Dictionary ->
+  SharedSecret ->
+  PacketId ->
+  Authenticator ->
+  ByteString ->
+  Bool ->
+  Packet ->
+  Either CryptoError Packet
+bridgeRequestTo10Pure dict secret10 newPid newReqAuth10 saltSeed includeMa pkt
+  | BS.length (unAuthenticator newReqAuth10) /= 16 =
+      Left (CryptoInvalidAuthenticatorLength (BS.length (unAuthenticator newReqAuth10)))
+  | otherwise = do
+      (encCount, avps') <- transformEncryptedAvpsFast dict encryptFrom11 (pktAvps pkt)
+      if usesZeroAuthRequestHash (pktCode pkt) && encCount > 0
+        then
+          Left
+            ( CryptoCodecError
+                "Cannot bridge encrypted attributes into RADIUS/1.0 Accounting/CoA/Disconnect requests"
+            )
+        else
+          let base =
+                pkt
+                  { pktId = newPid
+                  , pktAuthenticator =
+                      if usesZeroAuthRequestHash (pktCode pkt)
+                        then zeroAuthenticator
+                        else newReqAuth10
+                  , pktAvps = avps'
+                  }
+           in Right (finalizeRequest dict secret10 includeMa base)
+  where
+    baseSalt15 = deriveBaseSalt15 saltSeed
+    encryptFrom11 def idx rawVal = do
+      (mTag, plain) <- decodeRadius11PlainAttr def rawVal
+      encryptRawAttr def secret10 newReqAuth10 (deriveSaltFromBase baseSalt15 idx) mTag plain
+
+-- | IO wrapper around 'bridgeRequestTo10Pure' drawing a fresh CSPRNG salt seed.
+bridgeRequestTo10 ::
+  Dictionary ->
+  SharedSecret ->
+  PacketId ->
+  Authenticator ->
+  Bool ->
+  Packet ->
+  IO (Either CryptoError Packet)
+bridgeRequestTo10 dict secret10 newPid newReqAuth10 includeMa pkt = do
+  saltSeed <- getRandomBytes 8
+  pure (bridgeRequestTo10Pure dict secret10 newPid newReqAuth10 saltSeed includeMa pkt)
+
+-- | Bridge a RADIUS/1.0 response packet into an RFC 9765 RADIUS/1.1 response:
+-- decrypts reply @encrypt=1..3@ attributes (e.g. @Tunnel-Password@, @MS-MPPE-*@)
+-- under @(upSecret10, upReqAuth10)@ to RFC 9765 plaintext, strips
+-- @Message-Authenticator@, and echoes @clientToken@.
+bridgeResponseTo11 ::
+  Dictionary ->
+  SharedSecret ->
+  Authenticator ->
+  RadiusToken ->
+  Packet ->
+  Either CryptoError Packet
+bridgeResponseTo11 dict upSecret10 upReqAuth10 clientToken pkt
+  | BS.length (unAuthenticator upReqAuth10) /= 16 =
+      Left (CryptoInvalidAuthenticatorLength (BS.length (unAuthenticator upReqAuth10)))
+  | BS.length (unAuthenticator clientToken) /= 16 =
+      Left (CryptoInvalidAuthenticatorLength (BS.length (unAuthenticator clientToken)))
+  | otherwise = do
+      (_, avps') <- transformEncryptedAvpsFast dict decryptTo11 (pktAvps pkt)
+      Right (finalizeRadius11Response dict clientToken (pkt {pktAvps = avps'}))
+  where
+    decryptTo11 def _ rawVal = do
+      (mTag, plain) <- decryptRawAttr def upSecret10 upReqAuth10 rawVal
+      encodeRadius11PlainAttr def mTag plain
+
+-- | Pure bridge from an RFC 9765 RADIUS/1.1 response into a RADIUS/1.0 response:
+-- encrypts reply @encrypt=1..3@ attributes under @(clientSec10, clientReqAuth10, saltSeed)@
+-- and signs the RADIUS/1.0 Response Authenticator / @Message-Authenticator@.
+bridgeResponseTo10Pure ::
+  Dictionary ->
+  SharedSecret ->
+  PacketId ->
+  Authenticator ->
+  ByteString ->
+  Bool ->
+  Packet ->
+  Either CryptoError Packet
+bridgeResponseTo10Pure dict clientSec10 clientPid clientReqAuth10 saltSeed includeMa pkt
+  | BS.length (unAuthenticator clientReqAuth10) /= 16 =
+      Left (CryptoInvalidAuthenticatorLength (BS.length (unAuthenticator clientReqAuth10)))
+  | otherwise = do
+      (_, avps') <- transformEncryptedAvpsFast dict encryptFrom11 (pktAvps pkt)
+      let base = pkt {pktId = clientPid, pktAvps = avps'}
+      Right (finalizeResponse dict clientSec10 clientReqAuth10 includeMa base)
+  where
+    baseSalt15 = deriveBaseSalt15 saltSeed
+    encryptFrom11 def idx rawVal = do
+      (mTag, plain) <- decodeRadius11PlainAttr def rawVal
+      encryptRawAttr def clientSec10 clientReqAuth10 (deriveSaltFromBase baseSalt15 idx) mTag plain
+
+-- | IO wrapper around 'bridgeResponseTo10Pure' drawing a fresh CSPRNG salt seed.
+bridgeResponseTo10 ::
+  Dictionary ->
+  SharedSecret ->
+  PacketId ->
+  Authenticator ->
+  Bool ->
+  Packet ->
+  IO (Either CryptoError Packet)
+bridgeResponseTo10 dict clientSec10 clientPid clientReqAuth10 includeMa pkt = do
+  saltSeed <- getRandomBytes 8
+  pure (bridgeResponseTo10Pure dict clientSec10 clientPid clientReqAuth10 saltSeed includeMa pkt)
+
+-- Derive a single random 15-bit starting salt per packet and increment
+-- monotonically across every re-keyed attribute and packed VSA sub-attribute
+-- (guaranteeing zero collisions for up to 32,768 attributes per packet,
+-- per RFC 2868 §3.5 / RFC 2548 §2.4.2).
+deriveBaseSalt15 :: ByteString -> Word16
+deriveBaseSalt15 saltSeed =
+  let h = md5 saltSeed
+   in ((fromIntegral (BS.index h 0) `shiftL` 8) .|. fromIntegral (BS.index h 1)) .&. 0x7fff
+
+deriveSaltFromBase :: Word16 -> Int -> ByteString
+deriveSaltFromBase baseSalt15 idx =
+  let s :: Word16
+      s = ((baseSalt15 + fromIntegral idx) .&. 0x7fff) .|. 0x8000
+   in BS.pack [fromIntegral (s `shiftR` 8), fromIntegral (s .&. 0xff)]
+
+transformEncryptedAvpsFast ::
+  Dictionary ->
+  (AttrDef -> Int -> ByteString -> Either CryptoError ByteString) ->
+  [RawAvp] ->
+  Either CryptoError (Int, [RawAvp])
+transformEncryptedAvpsFast dict transformOne avps
   | Set.null (dictEncryptedOids dict) = Right (0, avps)
   | not (any mayBeEncrypted avps) = Right (0, avps)
   | otherwise = go (0 :: Int) avps
@@ -733,21 +1100,6 @@ rekeyAvpsFast dict oldSec oldReqAuth newSec newReqAuth saltSeed avps
         || isEncryptedOid (StandardAttr ty) dict
         || hasEncryptedDescendant (StandardAttr ty)
 
-    -- Derive a single random 15-bit starting salt per packet and increment
-    -- monotonically across every re-keyed attribute and packed VSA sub-attribute
-    -- (guaranteeing zero collisions for up to 32,768 attributes per packet,
-    -- per RFC 2868 §3.5 / RFC 2548 §2.4.2).
-    baseSalt15 :: Word16
-    baseSalt15 =
-      let h = md5 saltSeed
-       in ((fromIntegral (BS.index h 0) `shiftL` 8) .|. fromIntegral (BS.index h 1)) .&. 0x7fff
-
-    deriveSalt :: Int -> ByteString
-    deriveSalt idx =
-      let s :: Word16
-          s = ((baseSalt15 + fromIntegral idx) .&. 0x7fff) .|. 0x8000
-       in BS.pack [fromIntegral (s `shiftR` 8), fromIntegral (s .&. 0xff)]
-
     mapCodecErr :: Either CodecError a -> Either CryptoError a
     mapCodecErr = either (Left . CryptoCodecError . T.pack . show) Right
 
@@ -755,9 +1107,8 @@ rekeyAvpsFast dict oldSec oldReqAuth newSec newReqAuth saltSeed avps
     rekeyPayload oid idx rawVal =
       case lookupByOid oid dict of
         Just def | flagEncrypt (adFlags def) /= EncryptNone -> do
-          (mTag, plain) <- decryptRawAttr def oldSec oldReqAuth rawVal
-          enc <- encryptRawAttr def newSec newReqAuth (deriveSalt idx) mTag plain
-          Right (idx + 1, enc)
+          outVal <- transformOne def idx rawVal
+          Right (idx + 1, outVal)
         Just _ | hasEncryptedDescendant oid ->
           rekeyTlvBody oid idx rawVal
         _ -> Right (idx, rawVal)

@@ -19,6 +19,7 @@ module Airdash.Pipeline
   , applyTransform
   , applyTransforms
   , applyReplyTransforms
+  , applyReplyTransformsFor
   , compileRoutes
   ) where
 
@@ -39,7 +40,13 @@ import Network.Radius'.Attribute
   , parseAttrValueText
   , setAttrByName
   )
-import Network.Radius'.Crypto (addEncryptedAttr, md5, setEncryptedAttr)
+import Network.Radius'.Crypto
+  ( addEncryptedAttr
+  , addRadius11PlainAttr
+  , md5
+  , setEncryptedAttr
+  , setRadius11PlainAttr
+  )
 import Network.Radius'.NAI (formatNai, naiRoutingRealm, normalizeNai, parseNai, stripDecoration)
 import Network.Radius'.Types
 import Text.Read (readMaybe)
@@ -188,12 +195,25 @@ applyTransform dict tr pkt =
 applyTransforms :: Dictionary -> [AttrTransform] -> Packet -> Packet
 applyTransforms dict trs pkt = foldl (flip (applyTransform dict)) pkt trs
 
--- | Apply an ordered list of reply 'AttrTransform' mutations, encrypting any
--- attribute whose dictionary definition specifies @encrypt=1..3@ using the
--- client 't:SharedSecret', inbound Request 't:Authenticator', and strictly
--- unique derived RFC 2868 salts.
+-- | Apply an ordered list of reply 'AttrTransform' mutations for RADIUS/1.0,
+-- encrypting any attribute whose dictionary definition specifies @encrypt=1..3@
+-- using the client 't:SharedSecret', inbound Request 't:Authenticator', and
+-- strictly unique derived RFC 2868 salts.
 applyReplyTransforms :: Dictionary -> SharedSecret -> Authenticator -> [AttrTransform] -> Packet -> Packet
-applyReplyTransforms dict secret reqAuth trs pkt0 = snd (foldl step (0 :: Int, pkt0) trs)
+applyReplyTransforms = applyReplyTransformsFor Radius10
+
+-- | Protocol-version-aware variant of 'applyReplyTransforms': encrypts
+-- @encrypt=1..3@ attributes on 'Radius10' and encodes them in MD5-free RFC 9765
+-- plaintext format on 'Radius11'.
+applyReplyTransformsFor ::
+  RadiusProtocolVersion ->
+  Dictionary ->
+  SharedSecret ->
+  Authenticator ->
+  [AttrTransform] ->
+  Packet ->
+  Packet
+applyReplyTransformsFor protoVer dict secret reqAuth trs pkt0 = snd (foldl step (0 :: Int, pkt0) trs)
   where
     saltSeed = md5 (unSharedSecret secret <> unAuthenticator reqAuth <> "airdash-route-reply-salt")
     baseSalt15 :: Word16
@@ -222,7 +242,7 @@ applyReplyTransforms dict secret reqAuth trs pkt0 = snd (foldl step (0 :: Int, p
                     _ -> (Nothing, txt)
             _ -> (Nothing, txt)
 
-    applyEncrypted encFn idx p aName raw =
+    applyEncrypted encFn10 encFn11 idx p aName raw =
       case lookupByName aName dict of
         Just def | flagEncrypt (adFlags def) /= EncryptNone ->
           let (mTag, rawBodyTxt) = splitTagPrefix def raw
@@ -231,16 +251,20 @@ applyReplyTransforms dict secret reqAuth trs pkt0 = snd (foldl step (0 :: Int, p
                   Just (ValTagged _ inner) -> attrValToPlainBytes rawBodyTxt inner
                   Just av -> attrValToPlainBytes rawBodyTxt av
                   Nothing -> TE.encodeUtf8 rawBodyTxt
-              salt2 = nextSalt2 idx
-           in Just (idx + 1, either (const p) id (encFn dict (adOid def) secret reqAuth salt2 mTag plainBytes p))
+           in case protoVer of
+                Radius11 ->
+                  Just (idx + 1, either (const p) id (encFn11 dict (adOid def) mTag plainBytes p))
+                Radius10 ->
+                  let salt2 = nextSalt2 idx
+                   in Just (idx + 1, either (const p) id (encFn10 dict (adOid def) secret reqAuth salt2 mTag plainBytes p))
         _ -> Nothing
 
     step (idx, p) tr =
       case tr of
         TransformSet aName raw ->
-          maybe (idx, applyTransform dict tr p) id (applyEncrypted setEncryptedAttr idx p aName raw)
+          maybe (idx, applyTransform dict tr p) id (applyEncrypted setEncryptedAttr setRadius11PlainAttr idx p aName raw)
         TransformAdd aName raw ->
-          maybe (idx, applyTransform dict tr p) id (applyEncrypted addEncryptedAttr idx p aName raw)
+          maybe (idx, applyTransform dict tr p) id (applyEncrypted addEncryptedAttr addRadius11PlainAttr idx p aName raw)
         _ -> (idx, applyTransform dict tr p)
 
 -- | Compile an ordered list of declarative 't:Route's directly into a pure 'PolicyExt'.
@@ -261,17 +285,18 @@ compileRoutes routes pkt = do
           let transformed = applyTransforms dict (routeTransforms r) pkt
               clientSec = cdSecret (rcClient ctx)
               reqAuth = pktAuthenticator pkt
+              ver = rcProtocolVersion ctx
           case routeAction r of
             RouteAccept replyTrs -> do
-              let replyPkt = applyReplyTransforms dict clientSec reqAuth replyTrs (Packet AccessAccept (pktId pkt) reqAuth [])
+              let replyPkt = applyReplyTransformsFor ver dict clientSec reqAuth replyTrs (Packet AccessAccept (pktId pkt) reqAuth [])
               pure (DecisionAccept (pktAvps replyPkt))
             RouteReject replyTrs -> do
-              let replyPkt = applyReplyTransforms dict clientSec reqAuth replyTrs (Packet AccessReject (pktId pkt) reqAuth [])
+              let replyPkt = applyReplyTransformsFor ver dict clientSec reqAuth replyTrs (Packet AccessReject (pktId pkt) reqAuth [])
               pure (DecisionReject (pktAvps replyPkt))
             RouteDrop reason ->
               pure (DecisionDrop reason)
             RouteAuthenticate bid mode extraTrs -> do
-              let extraPkt = applyReplyTransforms dict clientSec reqAuth extraTrs (Packet AccessAccept (pktId pkt) reqAuth [])
+              let extraPkt = applyReplyTransformsFor ver dict clientSec reqAuth extraTrs (Packet AccessAccept (pktId pkt) reqAuth [])
               authenticateLocally bid mode (pktAvps extraPkt) transformed
             RouteMux targets respPol postMode stripDec usePin addPS ->
               pure $

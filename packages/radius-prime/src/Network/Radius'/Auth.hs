@@ -9,13 +9,16 @@
 -- Pure, constant-time RFC 2865 §5.2 PAP and §5.3 CHAP credential verification
 -- helpers together with SHA-256 / salted-SHA-256 stored password hash checks.
 module Network.Radius'.Auth
-  ( -- * Pure PAP Authentication (RFC 2865 §5.2)
+  ( -- * Pure PAP Authentication (RFC 2865 §5.2 & RFC 9765 §5.1.1)
     extractPapPassword
+  , extractPapPasswordRadius11
   , verifyPap
+  , verifyPapRadius11
 
-    -- * Pure CHAP Authentication (RFC 2865 §5.3)
+    -- * Pure CHAP Authentication (RFC 2865 §5.3 & RFC 9765 §5.1.2)
   , computeChapResponse
   , verifyChap
+  , verifyChapStrict
 
     -- * Pure Stored Password Hash Verification
   , sha256Hex
@@ -31,7 +34,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Word (Word8)
 import Network.ProtoDict.Compile (lookupByName)
-import Network.ProtoDict.Types (AttrDef (..), AttrOid (..), Dictionary)
+import Network.ProtoDict.Types (AttrDef (..), AttrOid (..), Dictionary, EncryptMethod (..))
 import Network.Radius'.Crypto (constTimeEq, getDecryptedAttrs, md5)
 import Network.Radius'.Types
 import Numeric (showHex)
@@ -59,6 +62,26 @@ extractPapPassword dict secret pkt
             Right [(_, plain)] -> Right (Just plain)
             Right _ -> Left (CryptoCodecError "Duplicate User-Password attribute in Access-Request")
 
+-- | Extract the single plaintext PAP @User-Password@ (Attr 2) from an RFC 9765
+-- RADIUS/1.1 @Access-Request@ (zero MD5; RFC 9765 §5.1.1 permits 1..128 octets
+-- directly inside TLS 1.3).
+extractPapPasswordRadius11 ::
+  Dictionary ->
+  Packet ->
+  Either CryptoError (Maybe ByteString)
+extractPapPasswordRadius11 dict pkt
+  | pktCode pkt /= AccessRequest = Right Nothing
+  | otherwise =
+      let pwCode = resolveStdCode dict "User-Password" 2
+          vals = [avpValue a | a <- pktAvps pkt, avpType a == pwCode]
+       in case vals of
+            [] -> Right Nothing
+            [plain]
+              | BS.length plain > 128 ->
+                  Left (CryptoInvalidCiphertext EncryptUserPassword "RADIUS/1.1 User-Password exceeds 128-octet limit")
+              | otherwise -> Right (Just plain)
+            _ -> Left (CryptoCodecError "Duplicate User-Password attribute in Access-Request")
+
 -- | Pure RFC 2865 §5.2 PAP verification against an expected cleartext password
 -- using constant-time equality. Requires @Access-Request@ packet code and at most
 -- one @User-Password@ attribute.
@@ -76,6 +99,20 @@ verifyPap dict secret pkt expectedPlain
         Nothing -> False
         Just provided -> constTimeEq provided expectedPlain
 
+-- | Pure RFC 9765 §5.1.1 MD5-free PAP verification for RADIUS/1.1 over TLS 1.3.
+verifyPapRadius11 ::
+  Dictionary ->
+  Packet ->
+  ByteString ->
+  Either CryptoError Bool
+verifyPapRadius11 dict pkt expectedPlain
+  | pktCode pkt /= AccessRequest = Right False
+  | otherwise = do
+      mPlain <- extractPapPasswordRadius11 dict pkt
+      pure $ case mPlain of
+        Nothing -> False
+        Just provided -> constTimeEq provided expectedPlain
+
 -- | Compute the 16-byte MD5 CHAP response per RFC 2865 §5.3:
 -- @MD5(CHAP-Ident || secret || CHAP-Challenge)@.
 computeChapResponse :: Word8 -> ByteString -> ByteString -> ByteString
@@ -87,7 +124,16 @@ computeChapResponse chapId secret challenge =
 -- and at most one non-empty @CHAP-Challenge@ (falling back to the 16-byte Request
 -- Authenticator if Attr 60 is absent).
 verifyChap :: Dictionary -> Packet -> ByteString -> Bool
-verifyChap dict pkt expectedSecret
+verifyChap = verifyChapWith True
+
+-- | Pure RFC 9765 §5.1.2 strict CHAP verification requiring an explicit
+-- @CHAP-Challenge@ (Attr 60) attribute (never falling back to the 16-byte
+-- RADIUS/1.1 Token).
+verifyChapStrict :: Dictionary -> Packet -> ByteString -> Bool
+verifyChapStrict = verifyChapWith False
+
+verifyChapWith :: Bool -> Dictionary -> Packet -> ByteString -> Bool
+verifyChapWith allowReqAuthFallback dict pkt expectedSecret
   | pktCode pkt /= AccessRequest = False
   | otherwise =
       let chapPwCode = resolveStdCode dict "CHAP-Password" 3
@@ -96,9 +142,11 @@ verifyChap dict pkt expectedSecret
           chapChals = [avpValue a | a <- pktAvps pkt, avpType a == chapChalCode]
           mChallenge =
             case chapChals of
-              [] ->
-                let ra = unAuthenticator (pktAuthenticator pkt)
-                 in if BS.length ra == 16 then Just ra else Nothing
+              []
+                | allowReqAuthFallback ->
+                    let ra = unAuthenticator (pktAuthenticator pkt)
+                     in if BS.length ra == 16 then Just ra else Nothing
+                | otherwise -> Nothing
               [c] | not (BS.null c) -> Just c
               _ -> Nothing
        in case (chapPws, mChallenge) of

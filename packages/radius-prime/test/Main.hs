@@ -29,6 +29,7 @@ main =
       , extendedAndTlvTests
       , naiTests
       , thCodegenTests
+      , rfc9765Tests
       , propertyTests
       ]
 
@@ -717,3 +718,106 @@ prop_naiRoundTrip = property $ do
   naiHomeRealm parsed === naiHomeRealm nai0
   naiVisitedRealms parsed === naiVisitedRealms nai0
   naiDecorated parsed === naiDecorated nai0
+
+rfc9765Tests :: TestTree
+rfc9765Tests =
+  testGroup
+    "RFC 9765 RADIUS/1.1"
+    [ testCase "Wire format forces Reserved=0 on encode, accepts arbitrary Reserved on decode, and preserves 16-byte Token" $ do
+        let tok = generateRadius11Token "conn1234" 42
+            pkt = Packet AccessRequest 0xAB tok [RawAvp 1 "alice@example.com", RawAvp 2 "secret-pw"]
+        BS.length (unAuthenticator tok) @?= 16
+        wire <- either (assertFailure . show) pure (encodeRadius11PacketWithMaxLen maxStreamPacketLength pkt)
+        -- Header byte 1 MUST be forced to 0x00
+        BS.index wire 1 @?= 0x00
+        BS.take 16 (BS.drop 4 wire) @?= unAuthenticator tok
+        dec <- either (assertFailure . show) pure (decodeRadius11PacketWithMaxLen maxStreamPacketLength wire)
+        pktCode dec @?= AccessRequest
+        pktAuthenticator dec @?= tok
+        pktAvps dec @?= pktAvps pkt
+        -- Non-zero Reserved byte on receipt MUST be accepted per RFC 9765 §4.1
+        let wireNonZeroRes = BS.take 1 wire <> BS.singleton 0x7F <> BS.drop 2 wire
+        decNonZero <- either (assertFailure . show) pure (decodeRadius11PacketWithMaxLen maxStreamPacketLength wireNonZeroRes)
+        pktAuthenticator decNonZero @?= tok
+        pktAvps decNonZero @?= pktAvps pkt
+    , testCase "MD5-free PAP, Tunnel-Password, MS-MPPE, and CHAP-Challenge bridging (1.0 <-> 1.1)" $ do
+        let dict = GB.radiusDictionary
+            sec10 = SharedSecret "legacy-shared-secret"
+            reqAuth10 = Authenticator (BS.pack [1 .. 16])
+            tok11 = generateRadius11Token "tokprefx" 99
+            pwPlain = "s3cr3t-password!"
+        -- Build RADIUS/1.0 Access-Request with encrypted User-Password + Message-Authenticator
+        encReq0 <-
+          either (assertFailure . show) pure $
+            setAttrByName dict "User-Name" (ValText "alice@example.com") (Packet AccessRequest 7 reqAuth10 [])
+              >>= setEncryptedAttr dict (StandardAttr 2) sec10 reqAuth10 (BS.pack [0x81, 0x01]) Nothing pwPlain
+        let req10 = finalizeRequest dict sec10 True encReq0
+        assertBool "1.0 request has Message-Authenticator" (hasMessageAuthenticator dict req10)
+        -- Bridge 1.0 -> 1.1
+        req11 <- either (assertFailure . show) pure (bridgeRequestTo11 dict sec10 reqAuth10 tok11 req10)
+        pktId req11 @?= 0
+        pktAuthenticator req11 @?= tok11
+        assertBool "1.1 request strips Message-Authenticator" (not (hasMessageAuthenticator dict req11))
+        extractPapPasswordRadius11 dict req11 @?= Right (Just pwPlain)
+        verifyPapRadius11 dict req11 pwPlain @?= Right True
+        -- Bridge 1.1 -> 1.0
+        let newAuth10 = Authenticator (BS.pack [17 .. 32])
+        req10Back <- either (assertFailure . show) pure (bridgeRequestTo10Pure dict sec10 55 newAuth10 "saltseed" True req11)
+        pktId req10Back @?= 55
+        assertBool "Bridged-back 1.0 request has Message-Authenticator" (hasMessageAuthenticator dict req10Back)
+        verifyPap dict sec10 req10Back pwPlain @?= Right True
+
+        -- CHAP-Challenge materialization on 1.0 -> 1.1
+        let chapSecret = "chap-pw"
+            chapId = 5
+            chapHash = computeChapResponse chapId chapSecret (unAuthenticator reqAuth10)
+            chapReq10 = Packet AccessRequest 8 reqAuth10 [RawAvp 1 "bob", RawAvp 3 (BS.cons chapId chapHash)]
+        assertBool "1.0 CHAP verifies via Request Authenticator fallback" (verifyChap dict chapReq10 chapSecret)
+        assertBool "Strict CHAP rejects without explicit CHAP-Challenge" (not (verifyChapStrict dict chapReq10 chapSecret))
+        chapReq11 <- either (assertFailure . show) pure (bridgeRequestTo11 dict sec10 reqAuth10 tok11 chapReq10)
+        assertBool "1.1 bridged CHAP verifies with materialized explicit CHAP-Challenge" (verifyChapStrict dict chapReq11 chapSecret)
+
+        -- Reply bridging: tagged Tunnel-Password (Attr 69) + untagged MS-MPPE-Send-Key (VSA 311.16)
+        let mppeOid = VsaAttr 311 16
+            tunPwOid = StandardAttr 69
+            tunSecret = "tunnel-pass-xyz"
+            mppeKey = BS.replicate 32 0xAB
+        resp11Base <-
+          either (assertFailure . show) pure $
+            setRadius11PlainAttr dict tunPwOid (Just 3) tunSecret (Packet AccessAccept 0 tok11 [])
+              >>= setRadius11PlainAttr dict mppeOid Nothing mppeKey
+        -- Bridge 1.1 response -> 1.0 response
+        resp10 <- either (assertFailure . show) pure (bridgeResponseTo10Pure dict sec10 7 reqAuth10 "rsalt123" True resp11Base)
+        assertBool "1.0 response authenticator valid" (verifyResponseAuth sec10 reqAuth10 resp10)
+        decTun <- either (assertFailure . show) pure (getDecryptedAttr dict tunPwOid sec10 reqAuth10 resp10)
+        decTun @?= Just (Just 3, tunSecret)
+        decMppe <- either (assertFailure . show) pure (getDecryptedAttr dict mppeOid sec10 reqAuth10 resp10)
+        decMppe @?= Just (Nothing, mppeKey)
+        -- Bridge 1.0 response -> 1.1 response
+        resp11Back <- either (assertFailure . show) pure (bridgeResponseTo11 dict sec10 reqAuth10 tok11 resp10)
+        assertBool "1.1 response has no Message-Authenticator" (not (hasMessageAuthenticator dict resp11Back))
+        pktAuthenticator resp11Back @?= tok11
+        -- Verify raw 1.1 AVP values match original 1.1 plaintext format
+        pktAvps resp11Back @?= pktAvps resp11Base
+    , testProperty "RFC 9765 wire round-trip & Tunnel-Password 1.0 <-> 1.1 bridging equivalence" $
+        property $ do
+          let dict = GB.radiusDictionary
+          secret <- SharedSecret <$> forAll (Gen.bytes (Range.linear 1 32))
+          reqAuth10 <- Authenticator <$> forAll (Gen.bytes (Range.singleton 16))
+          prefix <- forAll (Gen.bytes (Range.singleton 8))
+          seqNo <- forAll (Gen.word64 Range.constantBounded)
+          tag <- forAll (Gen.word8 (Range.linear 1 31))
+          plain <- forAll (Gen.bytes (Range.linear 1 80))
+          let tok = generateRadius11Token prefix seqNo
+          pkt11 <- evalEither (setRadius11PlainAttr dict (StandardAttr 69) (Just tag) plain (Packet AccessAccept 0 tok []))
+          wire <- evalEither (encodeRadius11PacketWithMaxLen maxStreamPacketLength pkt11)
+          BS.index wire 1 === 0
+          dec11 <- evalEither (decodeRadius11PacketWithMaxLen maxStreamPacketLength wire)
+          pktAuthenticator dec11 === tok
+          resp10 <- evalEither (bridgeResponseTo10Pure dict secret 1 reqAuth10 "seed1234" False dec11)
+          decFrom10 <- evalEither (getDecryptedAttr dict (StandardAttr 69) secret reqAuth10 resp10)
+          decFrom10 === Just (Just tag, plain)
+          back11 <- evalEither (bridgeResponseTo11 dict secret reqAuth10 tok resp10)
+          pktAvps back11 === pktAvps pkt11
+    ]
+

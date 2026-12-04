@@ -98,6 +98,8 @@ sampleContext =
     , rcPeer = PeerAddr "127.0.0.1" 50000
     , rcTransport = TransportUDP
     , rcRole = RoleAuth
+    , rcProtocolVersion = Radius10
+    , rcFipsMode = False
     }
 
 sampleTime :: UTCTime
@@ -3819,7 +3821,7 @@ liveIntegrationTests dict =
           Right () -> assertFailure "Expected backslash-escaped NAI to fail closed under allowed_realms"
         -- PredRealmSuffix enforces dot-label boundaries (rejects evilcorp.com for corp.com and .corp.com)
         let dummyClient = ClientDef (ClientId "c1") "NAS" "127.0.0.1" (SharedSecret "secret1234567890") Nothing False
-            ctx = RequestContext dummyClient (PeerAddr "127.0.0.1" 1812) TransportUDP RoleAuth
+            ctx = RequestContext dummyClient (PeerAddr "127.0.0.1" 1812) TransportUDP RoleAuth Radius10 False
             pktExact = reqWith [RawAvp 1 "alice@corp.com"]
             pktSub = reqWith [RawAvp 1 "alice@wifi.corp.com"]
             pktEvil = reqWith [RawAvp 1 "alice@evilcorp.com"]
@@ -3919,7 +3921,7 @@ liveIntegrationTests dict =
         -- 2. Local auth & RouteAccept encrypt Tunnel-Password (encrypt=2) and MS-MPPE-Send-Key (encrypt=2)
         let clientSec = SharedSecret "reply-enc-secret-1234"
             reqAuth = Authenticator (BS.pack [10 .. 25])
-            ctx = RequestContext (ClientDef (ClientId "c1") "NAS" "127.0.0.1" clientSec Nothing False) (PeerAddr "127.0.0.1" 1812) TransportUDP RoleAuth
+            ctx = RequestContext (ClientDef (ClientId "c1") "NAS" "127.0.0.1" clientSec Nothing False) (PeerAddr "127.0.0.1" 1812) TransportUDP RoleAuth Radius10 False
             nowTs = UTCTime (fromGregorian 2026 1 1) 0
             aliceRec =
               UserRecord
@@ -4306,7 +4308,7 @@ liveIntegrationTests dict =
                     mr <- newMuxRuntime pm ht pinCache tel
                     let reqAuth = Authenticator (BS.replicate 16 0x33)
                         reqPkt = finalizeRequest dict cliSec True (Packet AccessRequest 7 reqAuth [RawAvp 1 "alice"])
-                        rctx = RequestContext (ClientDef (ClientId "c-mux") "c-mux" "127.0.0.1/32" cliSec Nothing False) (PeerAddr "127.0.0.1" 12345) TransportUDP RoleAuth
+                        rctx = RequestContext (ClientDef (ClientId "c-mux") "c-mux" "127.0.0.1/32" cliSec Nothing False) (PeerAddr "127.0.0.1" 12345) TransportUDP RoleAuth Radius10 False
                         planWin =
                           MuxPlan
                             { mpTargets = [TargetId "up-ch", TargetId "up-acc"]
@@ -5859,6 +5861,8 @@ liveIntegrationTests dict =
                     , rcPeer = PeerAddr "127.0.0.1" 18120
                     , rcTransport = TransportUDP
                     , rcRole = RoleAuth
+                    , rcProtocolVersion = Radius10
+                    , rcFipsMode = False
                     }
             ( do
                 mapM_
@@ -7255,6 +7259,577 @@ liveIntegrationTests dict =
                 getAttrByName dict "Reply-Message" mhReply @?= Right (Just (ValText "leaf-multihop-ack"))
                 saw <- readTVarIO leafSawDisc
                 assertBool "Expected leaf NAS to receive multi-hop Disconnect-Request" saw
+    , testCase "Issue #18: RFC 9765 RADIUS/1.1 over TLS 1.3, 16-byte Token multiplexing, 1.0<->1.1 bridging, and zero-MD5 FIPS mode" $ do
+        -- 1. Strict zero-MD5 FIPS mode YAML config validation
+        let fipsBadUdp =
+              BS8.unlines
+                [ "security:"
+                , "  fips_mode: true"
+                , "listeners:"
+                , "  - name: udp-bad"
+                , "    host: 127.0.0.1"
+                , "    port: 1812"
+                , "    transport: udp"
+                , "    role: auth"
+                ]
+        case parseConfigYaml fipsBadUdp of
+          Left err -> assertBool ("Expected FIPS UDP error, got: " <> T.unpack err) ("fips" `T.isInfixOf` T.toLower err)
+          Right _ -> assertFailure "Expected fips_mode: true to reject UDP listener"
+
+        let fipsBadTls12 =
+              BS8.unlines
+                [ "security:"
+                , "  fips_mode: true"
+                , "listeners:"
+                , "  - name: radsec-12"
+                , "    host: 127.0.0.1"
+                , "    port: 2083"
+                , "    transport: radsec"
+                , "    role: radsec"
+                , "    tls:"
+                , "      cert_file: /tmp/c.pem"
+                , "      key_file: /tmp/k.pem"
+                , "      min_version: \"1.2\""
+                , "      require_alpn: true"
+                , "      alpn_protocols: [\"radius/1.1\"]"
+                ]
+        case parseConfigYaml fipsBadTls12 of
+          Left err -> assertBool ("Expected FIPS TLS 1.3 error, got: " <> T.unpack err) ("1.3" `T.isInfixOf` err)
+          Right _ -> assertFailure "Expected fips_mode: true to reject min_version: 1.2"
+
+        let fipsBadNoRequireAlpn =
+              BS8.unlines
+                [ "security:"
+                , "  fips_mode: true"
+                , "listeners:"
+                , "  - name: radsec-no-req-alpn"
+                , "    host: 127.0.0.1"
+                , "    port: 2083"
+                , "    transport: radsec"
+                , "    role: radsec"
+                , "    tls:"
+                , "      cert_file: /tmp/c.pem"
+                , "      key_file: /tmp/k.pem"
+                , "      min_version: \"1.3\""
+                , "      require_alpn: false"
+                , "      alpn_protocols: [\"radius/1.1\"]"
+                ]
+        case parseConfigYaml fipsBadNoRequireAlpn of
+          Left err -> assertBool ("Expected FIPS require_alpn error, got: " <> T.unpack err) ("require_alpn" `T.isInfixOf` T.toLower err)
+          Right _ -> assertFailure "Expected fips_mode: true to reject require_alpn: false"
+
+        let fipsBadMixedAlpn =
+              BS8.unlines
+                [ "security:"
+                , "  fips_mode: true"
+                , "listeners:"
+                , "  - name: radsec-mixed"
+                , "    host: 127.0.0.1"
+                , "    port: 2083"
+                , "    transport: radsec"
+                , "    role: radsec"
+                , "    tls:"
+                , "      cert_file: /tmp/c.pem"
+                , "      key_file: /tmp/k.pem"
+                , "      min_version: \"1.3\""
+                , "      require_alpn: true"
+                , "      alpn_protocols: [\"radius/1.1\", \"radius/1.0\"]"
+                ]
+        case parseConfigYaml fipsBadMixedAlpn of
+          Left err -> assertBool ("Expected FIPS radius/1.1-only ALPN error, got: " <> T.unpack err) ("radius/1.1" `T.isInfixOf` T.toLower err)
+          Right _ -> assertFailure "Expected fips_mode: true to reject radius/1.0 in alpn_protocols"
+
+        let fipsBadUpstream =
+              BS8.unlines
+                [ "security:"
+                , "  fips_mode: true"
+                , "upstreams:"
+                , "  - id: bad-tcp-up"
+                , "    host: 127.0.0.1"
+                , "    port: 1812"
+                , "    transport: tcp"
+                , "    secret: \"1234567890abcdef\""
+                ]
+        case parseConfigYaml fipsBadUpstream of
+          Left err -> assertBool ("Expected FIPS non-RadSec upstream error, got: " <> T.unpack err) ("fips" `T.isInfixOf` T.toLower err)
+          Right _ -> assertFailure "Expected fips_mode: true to reject TCP upstream"
+
+        withSystemTempDirectory "airdash2-rfc9765-18" $ \tmpDir -> do
+          (caCert, srvCert, srvKey, cliACert, cliAKey, _, _, _, _) <- generateTestCaAndPeers tmpDir Nothing
+          let mkSrvTls minV reqAlpn alpns =
+                defaultTlsConfig
+                  { tlsCertFile = Just srvCert
+                  , tlsKeyFile = Just srvKey
+                  , tlsCaFile = Just caCert
+                  , tlsRequireClientCert = True
+                  , tlsMinVersion = minV
+                  , tlsRequireAlpn = reqAlpn
+                  , tlsAlpnProtocols = alpns
+                  }
+              mkCliTls minV reqAlpn alpns =
+                defaultTlsConfig
+                  { tlsCertFile = Just cliACert
+                  , tlsKeyFile = Just cliAKey
+                  , tlsCaFile = Just caCert
+                  , tlsRequireClientCert = False
+                  , tlsServerName = Just "localhost"
+                  , tlsMinVersion = minV
+                  , tlsRequireAlpn = reqAlpn
+                  , tlsAlpnProtocols = alpns
+                  }
+              srvTls11 = mkSrvTls TlsMin13 True ["radius/1.1"]
+              cliTls11 = mkCliTls TlsMin13 True ["radius/1.1"]
+              cliTls10 = mkCliTls TlsMin12 True ["radius/1.0"]
+              nasSec = SharedSecret "radsec"
+              tunPwDef = maybe (error "Tunnel-Password missing from dict") id (lookupByName "Tunnel-Password" dict)
+              mppeSendDef = maybe (error "MS-MPPE-Send-Key missing from dict") id (lookupByName "MS-MPPE-Send-Key" dict)
+
+          -- 2. Pure RADIUS/1.1 over TLS 1.3 + strict FIPS mode (MD5-free PAP succeeds, local CHAP-MD5 rejected)
+          let usersYaml = tmpDir </> "r11-users.yaml"
+          BS8.writeFile
+            usersYaml
+            ( BS8.unlines
+                [ "users:"
+                , "  alice@r11.test:"
+                , "    password: \"r11-secret-pw\""
+                , "    enabled: true"
+                , "    reply_attrs:"
+                , "      Reply-Message: \"r11-fips-ok\""
+                , "      Tunnel-Password: \"vlan-pw-11\""
+                ]
+            )
+          let fipsSrvCfg =
+                AirdashConfig
+                  { cfgDictionaries = []
+                  , cfgListeners = [ListenerConfig "radsec-fips" "127.0.0.1" 0 TransportRadSec RoleRadSec (Just srvTls11) Nothing Nothing]
+                  , cfgClients = [ClientDef (ClientId "nas-11") "R11 NAS" "127.0.0.1" nasSec Nothing False]
+                  , cfgUpstreams = []
+                  , cfgBackends = [BackendFile (BackendId "r11-users") usersYaml]
+                  , cfgRoutes =
+                      [ RouteConfig
+                          "r11-auth"
+                          (RouteMatchConfig (Just ["access-request"]) Nothing Nothing Nothing [] Map.empty)
+                          []
+                          (ActionAuthenticate (BackendId "r11-users") AuthModeLookup [])
+                      ]
+                  , cfgDedup = defaultDedupConfig
+                  , cfgStatePin = defaultStatePinConfig
+                  , cfgSecurity = defaultSecurityConfig {secFipsMode = True}
+                  , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                  }
+          Right fipsSrv <- runServerFromConfig fipsSrvCfg
+          flip finally (stopServer fipsSrv) $ do
+            let fipsPort = serverBoundPorts fipsSrv Map.! "radsec-fips"
+                target11 = ClientTarget "127.0.0.1" fipsPort nasSec TransportRadSec (Just cliTls11)
+
+            -- 2a. Valid PAP over RADIUS/1.1 + TLS 1.3 succeeds with zero MD5
+            Right papRes <-
+              sendClientRequest
+                dict
+                target11
+                (singleShotPolicy 3000)
+                (Just 42)
+                True
+                AccessRequest
+                [("User-Name", "alice@r11.test"), ("User-Password", "r11-secret-pw")]
+                (\_ _ -> pure ())
+            let papResp = cerResponse papRes
+                papReq = cerRequest papRes
+            pktCode papResp @?= AccessAccept
+            pktId papResp @?= 0
+            pktAuthenticator papResp @?= pktAuthenticator papReq
+            assertBool "RADIUS/1.1 response MUST NOT carry Message-Authenticator" (not (hasMessageAuthenticator dict papResp))
+            cerResponseAuthValid papRes @?= True
+            cerMessageAuthValid papRes @?= Nothing
+            getAttrByName dict "Reply-Message" papResp @?= Right (Just (ValText "r11-fips-ok"))
+            case [avpValue a | a <- pktAvps papResp, avpType a == 69] of
+              [rawTun] -> decodeRadius11PlainAttr tunPwDef rawTun @?= Right (Nothing, "vlan-pw-11")
+              other -> assertFailure ("Expected single plaintext Tunnel-Password in RADIUS/1.1 response, got: " <> show other)
+
+            -- 2b. Wrong PAP password returns MD5-free Access-Reject
+            Right badPapRes <-
+              sendClientRequest
+                dict
+                target11
+                (singleShotPolicy 3000)
+                Nothing
+                True
+                AccessRequest
+                [("User-Name", "alice@r11.test"), ("User-Password", "wrong-pw")]
+                (\_ _ -> pure ())
+            pktCode (cerResponse badPapRes) @?= AccessReject
+            pktId (cerResponse badPapRes) @?= 0
+            assertBool "RADIUS/1.1 reject MUST NOT carry Message-Authenticator" (not (hasMessageAuthenticator dict (cerResponse badPapRes)))
+
+            -- 2c. Local CHAP-MD5 MUST be rejected when security.fips_mode == True (even with explicit CHAP-Challenge)
+            Right rcc11 <- buildClientRadSecContext "127.0.0.1" fipsPort (Just cliTls11)
+            ctxVar11 <- newTVarIO (Right rcc11)
+            chapPool <- newRadSecClientPoolDynamicWithContext "127.0.0.1" fipsPort 1 65535 ctxVar11 (\_ -> pure ())
+            flip finally (closeStreamClientPool chapPool) $ do
+              let chapChal = BS.pack [1 .. 16]
+                  chapRespHash = computeChapResponse 7 "r11-secret-pw" chapChal
+                  chapAvp = RawAvp 3 (BS.cons 7 chapRespHash)
+              Right (ver, chapReply) <-
+                sendViaStreamPoolVersioned chapPool 3000 (\_ req resp -> pktAuthenticator req == pktAuthenticator resp) $ \_ _ mTok -> do
+                  let tok = maybe zeroAuthenticator id mTok
+                  pure $
+                    Packet
+                      { pktCode = AccessRequest
+                      , pktId = 0
+                      , pktAuthenticator = tok
+                      , pktAvps = [RawAvp 1 "alice@r11.test", chapAvp, RawAvp 60 chapChal]
+                      }
+              ver @?= Radius11
+              pktCode chapReply @?= AccessReject
+              pktId chapReply @?= 0
+              assertBool "FIPS CHAP reject MUST NOT carry Message-Authenticator" (not (hasMessageAuthenticator dict chapReply))
+
+            -- 2d. RFC 9765 §3.3.1: TLS 1.3 client omitting ALPN against require_alpn + radius/1.1 server
+            -- receives a best-effort zero-Token Protocol-Error before connection close
+            Right noAlpnParams <- buildClientTlsParams "127.0.0.1" fipsPort (Just (mkCliTls TlsMin13 False []))
+            let hints = Sock.defaultHints {addrSocketType = Stream}
+            aiFips <- resolveAddrOne hints "127.0.0.1" (show fipsPort)
+            mPePkt <-
+              bracket (Sock.openSocket aiFips) Sock.close $ \sock -> do
+                Sock.connect sock (addrAddress aiFips)
+                tlsCtx <- TLS.contextNew sock noAlpnParams
+                TLS.handshake tlsCtx
+                rawChunk <- timeout 2_000_000 (TLS.recvData tlsCtx) `catch` (\(_ :: SomeException) -> pure Nothing)
+                pure $ case rawChunk of
+                  Just bs | not (BS.null bs) -> either (const Nothing) Just (decodeRadius11PacketWithMaxLen maxStreamPacketLength bs)
+                  _ -> Nothing
+            case mPePkt of
+              Nothing -> assertFailure "Expected RFC 9765 §3.3.1 zero-Token Protocol-Error when peer omits ALPN"
+              Just pePkt -> do
+                pktCode pePkt @?= ProtocolError
+                pktId pePkt @?= 0
+                pktAuthenticator pePkt @?= zeroAuthenticator
+                getAttrByName dict "Error-Cause" pePkt @?= Right (Just (ValWord32 404))
+
+          -- 3. Single-connection >256 concurrent in-flight multiplexing via 16-byte Tokens (320 simultaneous requests)
+          curInFlightVar <- newTVarIO (0 :: Int)
+          peakInFlightVar <- newTVarIO (0 :: Int)
+          let muxCfg =
+                AirdashConfig
+                  { cfgDictionaries = []
+                  , cfgListeners = [ListenerConfig "radsec-mux" "127.0.0.1" 0 TransportRadSec RoleRadSec (Just srvTls11) Nothing Nothing]
+                  , cfgClients = [ClientDef (ClientId "nas-mux") "Mux NAS" "127.0.0.1" nasSec Nothing False]
+                  , cfgUpstreams = []
+                  , cfgBackends = []
+                  , cfgRoutes = []
+                  , cfgDedup = defaultDedupConfig
+                  , cfgStatePin = defaultStatePinConfig
+                  , cfgSecurity = defaultSecurityConfig {secMaxInFlightRequests = 1024}
+                  , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                  }
+              slowEchoPol :: PolicyExt IO
+              slowEchoPol pkt = do
+                liftExt $ do
+                  atomically $ do
+                    cur <- readTVar curInFlightVar
+                    let next = cur + 1
+                    writeTVar curInFlightVar next
+                    pk <- readTVar peakInFlightVar
+                    when (next > pk) (writeTVar peakInFlightVar next)
+                  threadDelay 60_000
+                  atomically (modifyTVar' curInFlightVar (\n -> max 0 (n - 1)))
+                d <- getDictionary
+                case getAttrByName d "User-Name" pkt of
+                  Right (Just (ValText u)) -> pure (DecisionAccept [RawAvp 18 (TE.encodeUtf8 u)])
+                  _ -> pure (DecisionReject [])
+          Right muxSrv <- runServerWithPolicyExt muxCfg id slowEchoPol
+          flip finally (stopServer muxSrv) $ do
+            let muxPort = serverBoundPorts muxSrv Map.! "radsec-mux"
+            Right rccMux <- buildClientRadSecContext "127.0.0.1" muxPort (Just cliTls11)
+            ctxVarMux <- newTVarIO (Right rccMux)
+            muxPool <- newRadSecClientPoolDynamicWithContext "127.0.0.1" muxPort 4 65535 ctxVarMux (\_ -> pure ())
+            flip finally (closeStreamClientPool muxPool) $ do
+              -- Warm the single TLS 1.3 connection first so all 320 concurrent requests share slot 1
+              Right (warmVer, warmResp) <-
+                sendViaStreamPoolVersioned muxPool 5000 (\_ req resp -> pktAuthenticator req == pktAuthenticator resp) $ \_ _ mTok ->
+                  pure (Packet AccessRequest 0 (maybe zeroAuthenticator id mTok) [RawAvp 1 "warmup"])
+              warmVer @?= Radius11
+              pktCode warmResp @?= AccessAccept
+
+              results <-
+                mapConcurrently
+                  ( \(idx :: Int) -> do
+                      let uTxt = "user-" <> T.pack (show idx)
+                      eRes <-
+                        sendViaStreamPoolVersioned muxPool 10000 (\_ req resp -> pktAuthenticator req == pktAuthenticator resp) $ \_ _ mTok ->
+                          pure (Packet AccessRequest 0 (maybe zeroAuthenticator id mTok) [RawAvp 1 (TE.encodeUtf8 uTxt)])
+                      pure (uTxt, eRes)
+                  )
+                  [1 .. 320]
+              mapM_
+                ( \(uTxt, eRes) ->
+                    case eRes of
+                      Left err -> assertFailure ("Concurrent RADIUS/1.1 request " <> T.unpack uTxt <> " failed: " <> T.unpack err)
+                      Right (v, resp) -> do
+                        v @?= Radius11
+                        pktCode resp @?= AccessAccept
+                        pktId resp @?= 0
+                        getAttrByName dict "Reply-Message" resp @?= Right (Just (ValText uTxt))
+                )
+                results
+              slotsUsed <- streamPoolSlotCount muxPool
+              slotsUsed @?= 1
+              peakInFlight <- readTVarIO peakInFlightVar
+              assertBool ("Expected >256 simultaneous in-flight RADIUS/1.1 packets on 1 TLS 1.3 conn, observed peak=" <> show peakInFlight) (peakInFlight > 256)
+
+          -- 4. Dual-version ALPN listener (["radius/1.1", "radius/1.0"]) + RFC 9765 §3.4 TLS 1.2 rejection for radius/1.1
+          let dualSrvTls = mkSrvTls TlsMin12 True ["radius/1.1", "radius/1.0"]
+              dualCfg =
+                AirdashConfig
+                  { cfgDictionaries = []
+                  , cfgListeners = [ListenerConfig "radsec-dual" "127.0.0.1" 0 TransportRadSec RoleRadSec (Just dualSrvTls) Nothing Nothing]
+                  , cfgClients = [ClientDef (ClientId "nas-dual") "Dual NAS" "127.0.0.1" nasSec Nothing False]
+                  , cfgUpstreams = []
+                  , cfgBackends = []
+                  , cfgRoutes = [RouteConfig "dual-ok" (RouteMatchConfig Nothing Nothing Nothing Nothing [] Map.empty) [] (ActionAccept [AttrMutation "set" "Reply-Message" (Just "dual-accepted")])]
+                  , cfgDedup = defaultDedupConfig
+                  , cfgStatePin = defaultStatePinConfig
+                  , cfgSecurity = defaultSecurityConfig
+                  , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                  }
+          Right dualSrv <- runServerFromConfig dualCfg
+          flip finally (stopServer dualSrv) $ do
+            let dualPort = serverBoundPorts dualSrv Map.! "radsec-dual"
+            -- 4a. radius/1.1 client over TLS 1.3 succeeds (MD5-free)
+            Right d11 <-
+              sendClientRequest dict (ClientTarget "127.0.0.1" dualPort nasSec TransportRadSec (Just cliTls11)) (singleShotPolicy 3000) (Just 5) True AccessRequest [("User-Name", "dual11")] (\_ _ -> pure ())
+            pktCode (cerResponse d11) @?= AccessAccept
+            pktId (cerResponse d11) @?= 0
+            assertBool "Dual listener radius/1.1 response must omit Message-Authenticator" (not (hasMessageAuthenticator dict (cerResponse d11)))
+
+            -- 4b. radius/1.0 client over TLS 1.2/1.3 succeeds (legacy MD5 signed)
+            Right d10 <-
+              sendClientRequest dict (ClientTarget "127.0.0.1" dualPort nasSec TransportRadSec (Just cliTls10)) (singleShotPolicy 3000) (Just 7) True AccessRequest [("User-Name", "dual10")] (\_ _ -> pure ())
+            pktCode (cerResponse d10) @?= AccessAccept
+            pktId (cerResponse d10) @?= 7
+            cerResponseAuthValid d10 @?= True
+            assertBool "Dual listener radius/1.0 response must include Message-Authenticator" (hasMessageAuthenticator dict (cerResponse d10))
+
+            -- 4c. RFC 9765 §3.4: TLS 1.2-only client requesting ALPN radius/1.1 MUST be rejected by the server
+            Right baseCli12R11 <- buildClientTlsParams "127.0.0.1" dualPort (Just (mkCliTls TlsMin12 True ["radius/1.1"]))
+            let tls12R11Params =
+                  baseCli12R11
+                    { TLS.clientSupported = (TLS.clientSupported baseCli12R11) {TLS.supportedVersions = [TLS.TLS12]}
+                    }
+                hints = Sock.defaultHints {addrSocketType = Stream}
+            aiDual <- resolveAddrOne hints "127.0.0.1" (show dualPort)
+            eTls12R11 <-
+              try @SomeException $
+                bracket (Sock.openSocket aiDual) Sock.close $ \sock -> do
+                  Sock.connect sock (addrAddress aiDual)
+                  tlsCtx <- TLS.contextNew sock tls12R11Params
+                  TLS.handshake tlsCtx
+                  let probe = either (error . show) id (encodeRadius11PacketWithMaxLen maxStreamPacketLength (Packet AccessRequest 0 (Authenticator (BS.replicate 16 0x99)) [RawAvp 1 "bad12"]))
+                  TLS.sendData tlsCtx (BL.fromStrict probe)
+                  chunk <- TLS.recvData tlsCtx
+                  if BS.null chunk
+                    then fail "server closed connection on TLS 1.2 + radius/1.1"
+                    else pure chunk
+            assertBool ("Expected server to reject TLS 1.2 + ALPN radius/1.1 per RFC 9765 §3.4, got: " <> show eTls12R11) (either (const True) (const False) eTls12R11)
+
+          -- 5. Transparent 1.0 -> 1.1 Proxying (PAP decryption + CHAP-Challenge materialization + reply encryption)
+          let up11Policy :: Policy
+              up11Policy pkt = do
+                d <- getDictionary
+                ctx <- getRequestContext
+                if rcProtocolVersion ctx /= Radius11
+                  then pure (DecisionReject [RawAvp 18 "expected-radius-11"])
+                  else case getAttrByName d "User-Name" pkt of
+                    Right (Just (ValText "pap-user")) ->
+                      case verifyPapRadius11 d pkt "secret-pap-10-to-11" of
+                        Right True -> do
+                          let basePkt = Packet AccessAccept 0 (pktAuthenticator pkt) []
+                              withAttrs =
+                                either (error . show) id $
+                                  setRadius11PlainAttr d (adOid tunPwDef) Nothing "tun-from-11" basePkt
+                                    >>= setRadius11PlainAttr d (adOid mppeSendDef) Nothing "mppe-key-from-11"
+                          pure (DecisionAccept (pktAvps withAttrs))
+                        _ -> pure (DecisionReject [RawAvp 18 "pap-11-failed"])
+                    Right (Just (ValText "chap-user")) ->
+                      if verifyChapStrict d pkt "secret-chap-10-to-11"
+                        then pure (DecisionAccept [RawAvp 18 "chap-11-strict-ok"])
+                        else pure (DecisionReject [RawAvp 18 "chap-11-failed"])
+                    _ -> pure (DecisionReject [])
+              up11Cfg =
+                AirdashConfig
+                  { cfgDictionaries = []
+                  , cfgListeners = [ListenerConfig "up-r11" "127.0.0.1" 0 TransportRadSec RoleRadSec (Just srvTls11) Nothing Nothing]
+                  , cfgClients = [ClientDef (ClientId "proxy-10-11") "Proxy" "127.0.0.1" nasSec Nothing False]
+                  , cfgUpstreams = []
+                  , cfgBackends = []
+                  , cfgRoutes = []
+                  , cfgDedup = defaultDedupConfig
+                  , cfgStatePin = defaultStatePinConfig
+                  , cfgSecurity = defaultSecurityConfig
+                  , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                  }
+          Right up11Srv <- runServerWithPolicy up11Cfg up11Policy
+          flip finally (stopServer up11Srv) $ do
+            let up11Port = serverBoundPorts up11Srv Map.! "up-r11"
+                udpCliSec = SharedSecret "udp-10-client-secret-18"
+                proxy10To11Cfg =
+                  AirdashConfig
+                    { cfgDictionaries = []
+                    , cfgListeners = [ListenerConfig "udp-in" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]
+                    , cfgClients = [ClientDef (ClientId "udp-nas") "UDP NAS" "127.0.0.1" udpCliSec Nothing False]
+                    , cfgUpstreams =
+                        [ UpstreamDef
+                            { udId = TargetId "up-11"
+                            , udHost = "127.0.0.1"
+                            , udPort = up11Port
+                            , udTransport = TransportRadSec
+                            , udSecret = Nothing
+                            , udTimeoutMs = 3000
+                            , udRetries = 0
+                            , udMinPoolSize = 1
+                            , udMaxPoolSize = 2
+                            , udTls = Just cliTls11
+                            , udStatusServerProbe = defaultHealthCheckConfig
+                            , udRetransmit = Nothing
+                            , udMaxPacketLength = Nothing
+                            , udReverseCoa = False
+                            }
+                        ]
+                    , cfgBackends = []
+                    , cfgRoutes =
+                        [ RouteConfig
+                            "fwd-10-to-11"
+                            (RouteMatchConfig Nothing Nothing Nothing Nothing [] Map.empty)
+                            []
+                            (ActionForward (ForwardActionConfig [TargetId "up-11"] (RpcPrimaryOnly Nothing) AmcFromPrimary PdcCancelRemaining False False True))
+                        ]
+                    , cfgDedup = defaultDedupConfig
+                    , cfgStatePin = defaultStatePinConfig
+                    , cfgSecurity = defaultSecurityConfig
+                    , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                    }
+            Right proxy10To11 <- runServerFromConfig proxy10To11Cfg
+            flip finally (stopServer proxy10To11) $ do
+              let udpInPort = serverBoundPorts proxy10To11 Map.! "udp-in"
+              -- 5a. Legacy UDP/1.0 PAP -> RadSec/1.1 -> Legacy UDP/1.0 encrypted Tunnel-Password & MS-MPPE-Send-Key
+              let reqAuthPap = Authenticator (BS.pack [101 .. 116])
+                  upwDef = maybe (error "User-Password missing from dict") id (lookupByName "User-Password" dict)
+                  pap10Req =
+                    finalizeRequest dict udpCliSec True $
+                      either (error . show) id $
+                        setEncryptedAttr dict (adOid upwDef) udpCliSec reqAuthPap (BS.pack [0x80, 0x01]) Nothing "secret-pap-10-to-11" $
+                          Packet AccessRequest 21 reqAuthPap [RawAvp 1 "pap-user"]
+              pap10Resp <- sendUdpOnce udpInPort (encodePacket pap10Req)
+              pktCode pap10Resp @?= AccessAccept
+              assertBool "1.0->1.1 PAP response authenticator valid" (verifyResponseAuth udpCliSec reqAuthPap pap10Resp)
+              assertBool "1.0->1.1 PAP response has Message-Authenticator" (hasMessageAuthenticator dict pap10Resp)
+              getDecryptedAttr dict (adOid tunPwDef) udpCliSec reqAuthPap pap10Resp @?= Right (Just (Just 0, "tun-from-11"))
+              getDecryptedAttr dict (adOid mppeSendDef) udpCliSec reqAuthPap pap10Resp @?= Right (Just (Nothing, "mppe-key-from-11"))
+
+              -- 5b. Legacy UDP/1.0 CHAP WITHOUT CHAP-Challenge -> Proxy materializes CHAP-Challenge -> RadSec/1.1 verifyChapStrict succeeds!
+              let reqAuthChap = Authenticator (BS.pack [121 .. 136])
+                  chapHash = computeChapResponse 9 "secret-chap-10-to-11" (unAuthenticator reqAuthChap)
+                  chap10Req =
+                    finalizeRequest dict udpCliSec True $
+                      Packet AccessRequest 22 reqAuthChap [RawAvp 1 "chap-user", RawAvp 3 (BS.cons 9 chapHash)]
+              chap10Resp <- sendUdpOnce udpInPort (encodePacket chap10Req)
+              pktCode chap10Resp @?= AccessAccept
+              assertBool "1.0->1.1 CHAP response authenticator valid" (verifyResponseAuth udpCliSec reqAuthChap chap10Resp)
+              getAttrByName dict "Reply-Message" chap10Resp @?= Right (Just (ValText "chap-11-strict-ok"))
+
+          -- 6. Transparent 1.1 -> 1.0 Proxying (plaintext User-Password -> MD5 1.0 upstream -> plaintext 1.1 Tunnel-Password)
+          let up10Sec = SharedSecret "up-udp-10-secret-18"
+              up10Policy :: Policy
+              up10Policy pkt = do
+                d <- getDictionary
+                ctx <- getRequestContext
+                if rcProtocolVersion ctx /= Radius10
+                  then pure (DecisionReject [RawAvp 18 "expected-radius-10"])
+                  else
+                    if not (hasMessageAuthenticator d pkt)
+                      then pure (DecisionReject [RawAvp 18 "missing-ma"])
+                      else case verifyPap d up10Sec pkt "secret-11-to-10" of
+                        Right True -> do
+                          let basePkt = Packet AccessAccept (pktId pkt) (pktAuthenticator pkt) [RawAvp 18 "up10-verified-ok"]
+                              withTun =
+                                either (error . show) id $
+                                  setEncryptedAttr d (adOid tunPwDef) up10Sec (pktAuthenticator pkt) (BS.pack [0x80, 0x05]) Nothing "tun-from-10" basePkt
+                          pure (DecisionAccept (pktAvps withTun))
+                        _ -> pure (DecisionReject [RawAvp 18 "pap-10-failed"])
+              up10Cfg =
+                AirdashConfig
+                  { cfgDictionaries = []
+                  , cfgListeners = [ListenerConfig "up-udp-10" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]
+                  , cfgClients = [ClientDef (ClientId "proxy-11-10") "Proxy" "127.0.0.1" up10Sec Nothing False]
+                  , cfgUpstreams = []
+                  , cfgBackends = []
+                  , cfgRoutes = []
+                  , cfgDedup = defaultDedupConfig
+                  , cfgStatePin = defaultStatePinConfig
+                  , cfgSecurity = defaultSecurityConfig
+                  , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                  }
+          Right up10Srv <- runServerWithPolicy up10Cfg up10Policy
+          flip finally (stopServer up10Srv) $ do
+            let up10Port = serverBoundPorts up10Srv Map.! "up-udp-10"
+                proxy11To10Cfg =
+                  AirdashConfig
+                    { cfgDictionaries = []
+                    , cfgListeners = [ListenerConfig "r11-in" "127.0.0.1" 0 TransportRadSec RoleRadSec (Just srvTls11) Nothing Nothing]
+                    , cfgClients = [ClientDef (ClientId "r11-nas") "R11 NAS" "127.0.0.1" nasSec Nothing False]
+                    , cfgUpstreams =
+                        [ UpstreamDef
+                            { udId = TargetId "up-10"
+                            , udHost = "127.0.0.1"
+                            , udPort = up10Port
+                            , udTransport = TransportUDP
+                            , udSecret = Just up10Sec
+                            , udTimeoutMs = 3000
+                            , udRetries = 0
+                            , udMinPoolSize = 1
+                            , udMaxPoolSize = 2
+                            , udTls = Nothing
+                            , udStatusServerProbe = defaultHealthCheckConfig
+                            , udRetransmit = Nothing
+                            , udMaxPacketLength = Nothing
+                            , udReverseCoa = False
+                            }
+                        ]
+                    , cfgBackends = []
+                    , cfgRoutes =
+                        [ RouteConfig
+                            "fwd-11-to-10"
+                            (RouteMatchConfig Nothing Nothing Nothing Nothing [] Map.empty)
+                            []
+                            (ActionForward (ForwardActionConfig [TargetId "up-10"] (RpcPrimaryOnly Nothing) AmcFromPrimary PdcCancelRemaining False False True))
+                        ]
+                    , cfgDedup = defaultDedupConfig
+                    , cfgStatePin = defaultStatePinConfig
+                    , cfgSecurity = defaultSecurityConfig
+                    , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                    }
+            Right proxy11To10 <- runServerFromConfig proxy11To10Cfg
+            flip finally (stopServer proxy11To10) $ do
+              let r11InPort = serverBoundPorts proxy11To10 Map.! "r11-in"
+              Right res11To10 <-
+                sendClientRequest
+                  dict
+                  (ClientTarget "127.0.0.1" r11InPort nasSec TransportRadSec (Just cliTls11))
+                  (singleShotPolicy 3000)
+                  Nothing
+                  True
+                  AccessRequest
+                  [("User-Name", "bob@r11.test"), ("User-Password", "secret-11-to-10")]
+                  (\_ _ -> pure ())
+              let resp11 = cerResponse res11To10
+              pktCode resp11 @?= AccessAccept
+              pktId resp11 @?= 0
+              pktAuthenticator resp11 @?= pktAuthenticator (cerRequest res11To10)
+              assertBool "1.1->1.0 response MUST NOT carry Message-Authenticator" (not (hasMessageAuthenticator dict resp11))
+              getAttrByName dict "Reply-Message" resp11 @?= Right (Just (ValText "up10-verified-ok"))
+              case [avpValue a | a <- pktAvps resp11, avpType a == 69] of
+                [rawTun] -> decodeRadius11PlainAttr tunPwDef rawTun @?= Right (Nothing, "tun-from-10")
+                other -> assertFailure ("Expected single plaintext Tunnel-Password in 1.1->1.0 response, got: " <> show other)
     ]
   where
     sendUdpOnceMaybe _ port wire =

@@ -40,7 +40,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.X509 qualified as X509
-import Network.Radius'.Types (IPv4 (..), IPv6 (..), parseIPv4, parseIPv6)
+import Network.Radius'.Types (IPv4 (..), IPv6 (..), RadiusProtocolVersion (..), parseIPv4, parseIPv6)
 import Airdash.Types
 
 -- | Normalize a user-supplied SHA-256 certificate fingerprint string into a
@@ -243,10 +243,10 @@ matchClientCertWith addrMatch clients mLeafCert peer transport role =
               )
               clients
        in case certMatched of
-            Just c -> Just (RequestContext c peer transport role)
+            Just c -> Just (RequestContext c peer transport role Radius10 False)
             Nothing -> matchIpOnly
     _ -> matchIpOnly
   where
     matchIpOnly =
-      fmap (\c -> RequestContext c peer transport role) $
+      fmap (\c -> RequestContext c peer transport role Radius10 False) $
         find (\c -> maybe True (const False) (cdCertMatch c) && addrMatch (cdAddress c) (paHost peer)) clients

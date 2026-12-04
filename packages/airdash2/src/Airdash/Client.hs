@@ -22,6 +22,7 @@ module Airdash.Client
   , extractPacketTypeOverride
   , buildClientRequest
   , buildClientRequestWithMaxLen
+  , buildClientRequestRadius11WithMaxLen
 
     -- * Response Formatting (Text & JSON)
   , formatResponseText
@@ -57,7 +58,11 @@ import Text.Printf (printf)
 import Text.Read (readMaybe)
 import Airdash.Retransmit
 import Airdash.Transport.Dial (dialTcpHappyEyeballs, dialUdpHappyEyeballs)
-import Airdash.Transport.RadSec (buildClientRadSecContext, connectRadSecWithContext)
+import Airdash.Transport.RadSec
+  ( buildClientRadSecContext
+  , connectRadSecWithSessionInfo
+  , radSecProtocolVersion
+  )
 import Airdash.Transport.Stream (ByteStream (..), recvFramedRadiusWithMaxLen, sendFramedRadius, socketToByteStream)
 import Airdash.Types (TlsConfig (..), TransportKind (..))
 
@@ -399,9 +404,63 @@ buildClientRequestWithMaxLen maxLen dict secret code pid reqAuth forceMa rawPair
     mapLeft f (Left e) = Left (f e)
     mapLeft _ (Right x) = Right x
 
--- | Send a crafted RADIUS request to a server over UDP, TCP (RFC 6613), or RadSec (RFC 6614),
+-- | Purely construct an MD5-free RFC 9765 RADIUS/1.1 request packet with
+-- @Reserved = 0x00@, 16-byte @Token@, plaintext @encrypt=1..3@ attributes,
+-- and zero @Message-Authenticator@.
+buildClientRequestRadius11WithMaxLen ::
+  Int ->
+  Dictionary ->
+  PacketCode ->
+  RadiusToken ->
+  [(Text, Text)] ->
+  Either Text Packet
+buildClientRequestRadius11WithMaxLen maxLen dict code reqTok rawPairs = do
+  let effMax = min maxStreamPacketLength (max maxPacketLength maxLen)
+  (finalCode, pairs) <- extractPacketTypeOverride code rawPairs
+  pktWithAvps <- foldM addOneAttr (Packet finalCode 0 reqTok []) pairs
+  let finalPkt = (stripMessageAuthenticator dict pktWithAvps) {pktId = 0, pktAuthenticator = reqTok}
+  case encodeRadius11PacketWithMaxLen effMax finalPkt of
+    Left (CodecPacketTooLong wireLen) ->
+      Left ("Crafted RADIUS/1.1 packet exceeds " <> T.pack (show effMax) <> "-byte maximum (" <> T.pack (show wireLen) <> " bytes)")
+    Left err ->
+      Left ("Failed to encode crafted RADIUS/1.1 packet: " <> T.pack (show err))
+    Right _ -> Right finalPkt
+  where
+    foldM _ z [] = Right z
+    foldM f z (x : xs) = f z x >>= \z' -> foldM f z' xs
+
+    addOneAttr pkt (attrName, valTxt) =
+      case lookupByName attrName dict of
+        Nothing -> Left ("Unknown RADIUS attribute in dictionary: " <> attrName)
+        Just ad ->
+          case flagEncrypt (adFlags ad) of
+            EncryptNone ->
+              case parseAttrValueText dict (adName ad) valTxt of
+                Nothing ->
+                  Left ("Invalid value '" <> valTxt <> "' for attribute " <> adName ad <> " (" <> T.pack (show (adType ad)) <> ")")
+                Just av ->
+                  either (Left . T.pack . show) Right (addAttrByName dict (adName ad) av pkt)
+            _ ->
+              let (mTag, plainTxt) =
+                    if flagHasTag (adFlags ad)
+                      then splitTagPrefix valTxt
+                      else (Nothing, valTxt)
+               in either (Left . T.pack . show) Right (addRadius11PlainAttr dict (adOid ad) mTag (TE.encodeUtf8 plainTxt) pkt)
+
+    splitTagPrefix :: Text -> (Maybe Word8, Text)
+    splitTagPrefix txt =
+      case T.breakOn ":" txt of
+        (tagPart, rest)
+          | not (T.null rest) ->
+              case readMaybe (T.unpack tagPart) :: Maybe Int of
+                Just n | n >= 1 && n <= 31 -> (Just (fromIntegral n), T.drop 1 rest)
+                _ -> (Nothing, txt)
+        _ -> (Nothing, txt)
+
+-- | Send a crafted RADIUS request to a server over UDP, TCP (RFC 6613), or RadSec (RFC 6614 / RFC 9765),
 -- applying an RFC 5080 't:RetransmitPolicy' (with preserved 'PacketId' & 't:Authenticator' across
--- UDP retransmissions), and verify the server's Response Authenticator and Message-Authenticator.
+-- UDP retransmissions), and verify the server's Response Authenticator and Message-Authenticator
+-- (or 16-byte Token correlation when ALPN @radius/1.1@ is negotiated).
 sendClientRequest ::
   Dictionary ->
   ClientTarget ->
@@ -419,38 +478,51 @@ sendClientRequest dict target policy mFixedId forceMa code pairs onAttempt = do
         case ctTransport target of
           TransportUDP -> maxPacketLength
           _ -> maxStreamPacketLength
-  case buildClientRequestWithMaxLen maxLen dict (ctSecret target) code pid reqAuth forceMa pairs of
+      buildForVer ver =
+        case ver of
+          Radius11 ->
+            buildClientRequestRadius11WithMaxLen maxLen dict code reqAuth pairs
+          Radius10 ->
+            buildClientRequestWithMaxLen maxLen dict (ctSecret target) code pid reqAuth forceMa pairs
+  t0 <- getMonotonicTimeNSec
+  eRes <-
+    case ctTransport target of
+      TransportUDP ->
+        case buildForVer Radius10 of
+          Left err -> pure (Left err)
+          Right reqPkt0 -> fmap (\(s, r, n) -> (Radius10, s, r, n)) <$> sendUdpClient dict target policy reqPkt0 forceMa onAttempt
+      TransportTCP ->
+        sendStreamClientVersioned target policy buildForVer onAttempt (fmap (fmap (,Radius10)) . openTcpStream)
+      TransportRadSec ->
+        sendStreamClientVersioned target policy buildForVer onAttempt openRadSecStreamVersioned
+  t1 <- getMonotonicTimeNSec
+  let elapsedMs = if t1 >= t0 then fromIntegral (t1 - t0) / 1_000_000.0 else 0.0
+  case eRes of
     Left err -> pure (Left err)
-    Right reqPkt0 -> do
-      t0 <- getMonotonicTimeNSec
-      eRes <-
-        case ctTransport target of
-          TransportUDP -> sendUdpClient dict target policy reqPkt0 forceMa onAttempt
-          TransportTCP -> fmap (\(p, n) -> (reqPkt0, p, n)) <$> sendStreamClient target policy reqPkt0 onAttempt openTcpStream
-          TransportRadSec -> fmap (\(p, n) -> (reqPkt0, p, n)) <$> sendStreamClient target policy reqPkt0 onAttempt openRadSecStream
-      t1 <- getMonotonicTimeNSec
-      let elapsedMs = if t1 >= t0 then fromIntegral (t1 - t0) / 1_000_000.0 else 0.0
-      case eRes of
-        Left err -> pure (Left err)
-        Right (sentReqPkt, respPkt, retxCount) -> do
-          let respAuthOk = verifyResponseAuth (ctSecret target) (pktAuthenticator sentReqPkt) respPkt
-              respCodeOk = pktCode respPkt `elem` expectedResponseCodes (pktCode sentReqPkt)
-              maValid =
-                if hasMessageAuthenticator dict respPkt
-                  then Just (verifyMessageAuthenticator dict (ctSecret target) (pktAuthenticator sentReqPkt) respPkt)
-                  else Nothing
-          pure $
-            Right
-              ClientExchangeResult
-                { cerRequest = sentReqPkt
-                , cerResponse = respPkt
-                , cerAttempts = retxCount + 1
-                , cerRetransmits = retxCount
-                , cerElapsedMs = elapsedMs
-                , cerResponseAuthValid = respAuthOk
-                , cerResponseCodeValid = respCodeOk
-                , cerMessageAuthValid = maValid
-                }
+    Right (ver, sentReqPkt, respPkt, retxCount) -> do
+      let respCodeOk = pktCode respPkt `elem` expectedResponseCodes (pktCode sentReqPkt)
+          (respAuthOk, maValid) =
+            case ver of
+              Radius11 ->
+                (pktAuthenticator respPkt == pktAuthenticator sentReqPkt, Nothing)
+              Radius10 ->
+                ( verifyResponseAuth (ctSecret target) (pktAuthenticator sentReqPkt) respPkt
+                , if hasMessageAuthenticator dict respPkt
+                    then Just (verifyMessageAuthenticator dict (ctSecret target) (pktAuthenticator sentReqPkt) respPkt)
+                    else Nothing
+                )
+      pure $
+        Right
+          ClientExchangeResult
+            { cerRequest = sentReqPkt
+            , cerResponse = respPkt
+            , cerAttempts = retxCount + 1
+            , cerRetransmits = retxCount
+            , cerElapsedMs = elapsedMs
+            , cerResponseAuthValid = respAuthOk
+            , cerResponseCodeValid = respCodeOk
+            , cerMessageAuthValid = maValid
+            }
 
 trySync :: IO a -> IO (Either SomeException a)
 trySync act = do
@@ -561,11 +633,11 @@ openTcpStreamWithTimeout connectTimeoutMs target = mask $ \restore -> do
         Left ex -> Left ("TCP stream setup failed: " <> T.pack (show ex))
         Right bs -> Right bs
 
-openRadSecStream :: ClientTarget -> IO (Either Text ByteStream)
-openRadSecStream = openRadSecStreamWithTimeout 10000
+openRadSecStreamVersioned :: ClientTarget -> IO (Either Text (ByteStream, RadiusProtocolVersion))
+openRadSecStreamVersioned = openRadSecStreamVersionedWithTimeout 10000
 
-openRadSecStreamWithTimeout :: Int -> ClientTarget -> IO (Either Text ByteStream)
-openRadSecStreamWithTimeout connectTimeoutMs target = do
+openRadSecStreamVersionedWithTimeout :: Int -> ClientTarget -> IO (Either Text (ByteStream, RadiusProtocolVersion))
+openRadSecStreamVersionedWithTimeout connectTimeoutMs target = do
   eCtx <- buildClientRadSecContext (ctHost target) (ctPort target) (ctTls target)
   case eCtx of
     Left err -> pure (Left err)
@@ -576,27 +648,24 @@ openRadSecStreamWithTimeout connectTimeoutMs target = do
         Right (sock, _) -> do
           let closeQuietly s = Sock.close s `catchSync` (\_ -> pure ())
           eRes <- trySync $
-            restore (connectRadSecWithContext connectTimeoutMs clientCtx sock (T.pack (ctHost target)))
+            restore (connectRadSecWithSessionInfo connectTimeoutMs clientCtx sock (T.pack (ctHost target)))
               `onException` closeQuietly sock
           pure $ case eRes of
             Left ex -> Left ("RadSec connect failed: " <> T.pack (show ex))
-            Right bs -> Right bs
+            Right (bs, info) -> Right (bs, radSecProtocolVersion info)
 
-sendStreamClient ::
+sendStreamClientVersioned ::
   ClientTarget ->
   RetransmitPolicy ->
-  Packet ->
+  (RadiusProtocolVersion -> Either Text Packet) ->
   (Int -> Int -> IO ()) ->
-  (ClientTarget -> IO (Either Text ByteStream)) ->
-  IO (Either Text (Packet, Int))
-sendStreamClient target policy reqPkt onAttempt openFn =
-  case encodePacketWithMaxLen maxStreamPacketLength reqPkt of
-    Left err -> pure (Left ("Invalid stream request packet: " <> T.pack (show err)))
-    Right wire -> do
-      startNs <- getMonotonicTimeNSec
-      loop wire startNs 1 0 Nothing
+  (ClientTarget -> IO (Either Text (ByteStream, RadiusProtocolVersion))) ->
+  IO (Either Text (RadiusProtocolVersion, Packet, Packet, Int))
+sendStreamClientVersioned target policy buildForVer onAttempt openFn = do
+  startNs <- getMonotonicTimeNSec
+  loop startNs 1 0 Nothing
   where
-    loop wire startNs attempt prevDelay mLastErr = do
+    loop startNs attempt prevDelay mLastErr = do
       nowNs <- getMonotonicTimeNSec
       let elapsedMs :: Int
           elapsedMs = if nowNs >= startNs then fromIntegral ((nowNs - startNs) `div` 1_000_000) else 0
@@ -609,30 +678,44 @@ sendStreamClient target policy reqPkt onAttempt openFn =
             Nothing -> pure (Left (fromMaybe "Stream request reached MRD" mLastErr))
             Just waitMs -> do
               onAttempt attempt waitMs
-              eOne <- tryOnce wire waitMs
+              eOne <- tryOnce waitMs
               case eOne of
-                Right pkt -> pure (Right (pkt, attempt - 1))
-                Left err -> loop wire startNs (attempt + 1) plannedMs (Just err)
+                Right (ver, reqPkt, respPkt) -> pure (Right (ver, reqPkt, respPkt, attempt - 1))
+                Left err -> loop startNs (attempt + 1) plannedMs (Just err)
 
-    tryOnce wire waitMs = do
+    tryOnce waitMs = do
       mRes <- timeout (max 50 waitMs * 1000) $
         bracket
           (openFn target)
-          (either (const (pure ())) (\s -> bsClose s `catchSync` (\_ -> pure ())))
+          (either (const (pure ())) (\(s, _) -> bsClose s `catchSync` (\_ -> pure ())))
           $ \eConn ->
             case eConn of
               Left err -> pure (Left err)
-              Right s -> do
-                eIo <- trySync $ do
-                  sendFramedRadius s wire
-                  recvFramedRadiusWithMaxLen maxStreamPacketLength s
-                case eIo of
-                  Left ex -> pure (Left ("Stream I/O failed: " <> T.pack (show ex)))
-                  Right (Left err) -> pure (Left err)
-                  Right (Right raw) ->
-                    case decodePacketWithMaxLen maxStreamPacketLength raw of
-                      Left err -> pure (Left ("Invalid RADIUS response: " <> T.pack (show err)))
-                      Right pkt -> pure (Right pkt)
+              Right (s, ver) ->
+                case buildForVer ver of
+                  Left err -> pure (Left err)
+                  Right reqPkt ->
+                    let eWire =
+                          case ver of
+                            Radius11 -> encodeRadius11PacketWithMaxLen maxStreamPacketLength reqPkt
+                            Radius10 -> encodePacketWithMaxLen maxStreamPacketLength reqPkt
+                     in case eWire of
+                          Left err -> pure (Left ("Invalid stream request packet: " <> T.pack (show err)))
+                          Right wire -> do
+                            eIo <- trySync $ do
+                              sendFramedRadius s wire
+                              recvFramedRadiusWithMaxLen maxStreamPacketLength s
+                            case eIo of
+                              Left ex -> pure (Left ("Stream I/O failed: " <> T.pack (show ex)))
+                              Right (Left err) -> pure (Left err)
+                              Right (Right raw) ->
+                                let eDec =
+                                      case ver of
+                                        Radius11 -> decodeRadius11PacketWithMaxLen maxStreamPacketLength raw
+                                        Radius10 -> decodePacketWithMaxLen maxStreamPacketLength raw
+                                 in case eDec of
+                                      Left err -> pure (Left ("Invalid RADIUS response: " <> T.pack (show err)))
+                                      Right pkt -> pure (Right (ver, reqPkt, pkt))
       pure $ case mRes of
         Nothing -> Left "Stream request timed out"
         Just res -> res

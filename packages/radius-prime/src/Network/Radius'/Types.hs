@@ -20,8 +20,10 @@ module Network.Radius'.Types
   , expectedResponseCodes
 
     -- * Core Wire Types
+  , RadiusProtocolVersion (..)
   , PacketId
   , Authenticator (..)
+  , RadiusToken
   , zeroAuthenticator
   , mkAuthenticator
   , SharedSecret (..)
@@ -159,12 +161,24 @@ expectedResponseCodes DisconnectRequest = [DisconnectAck, DisconnectNak, Protoco
 expectedResponseCodes CoARequest = [CoAAck, CoANak, ProtocolError]
 expectedResponseCodes _ = []
 
+-- | Negotiated RADIUS wire protocol version.
+data RadiusProtocolVersion
+  = Radius10
+  -- ^ Classic RADIUS/1.0 (RFC 2865 / RFC 6613 / RFC 6614; 8-bit ID, MD5 authenticators, @radius/1.0@ ALPN).
+  | Radius11
+  -- ^ Modern RADIUS/1.1 over TLS 1.3 (RFC 9765; 16-byte opaque Token, zero MD5, @radius/1.1@ ALPN).
+  deriving stock (Eq, Ord, Show, Generic)
+
 -- | 1-octet RADIUS packet identifier (@0..255@) used to correlate requests and responses.
 type PacketId = Word8
 
--- | 16-octet RADIUS Request or Response Authenticator.
+-- | 16-octet RADIUS Request or Response Authenticator (or RFC 9765 16-byte Token).
 newtype Authenticator = Authenticator {unAuthenticator :: ByteString}
   deriving stock (Eq, Ord, Show, Generic)
+
+-- | RFC 9765 §4.1 16-octet opaque packet correlation Token (occupies the 16-byte
+-- header slot previously used by the RADIUS/1.0 Authenticator).
+type RadiusToken = Authenticator
 
 -- | All-zero 16-octet 't:Authenticator' used during RFC 2866 / RFC 5176 request hashing.
 zeroAuthenticator :: Authenticator

@@ -53,7 +53,13 @@ import Network.Radius'.Attribute (getAttrByName, setAttrByName)
 import Network.Radius'.Crypto
 import Network.Radius'.NAI (formatNai, parseNai, stripDecoration)
 import Network.Radius'.Types
-import Network.Radius'.Wire (encodePacketWithMaxLen, maxAvpValueLength, maxPacketLength, maxStreamPacketLength)
+import Network.Radius'.Wire
+  ( encodePacketWithMaxLen
+  , encodeRadius11PacketWithMaxLen
+  , maxAvpValueLength
+  , maxPacketLength
+  , maxStreamPacketLength
+  )
 import Text.Printf (printf)
 import Airdash.Auth.Backend (AuthBackendDriver (..), BackendRegistry, withBackend)
 import Airdash.Mux.ChallengePin (ChallengePinCache, insertChallengePinForClient, lookupChallengePinForClient)
@@ -63,7 +69,7 @@ import Airdash.StatusServer (HealthTracker, getTargetHealth, recordTargetOutcome
 import Airdash.Telemetry
 import Airdash.Telemetry.Prometheus (packetCodeMetricLabel)
 import Airdash.Telemetry.Types (SpanContext, SpanKind (..))
-import Airdash.Transport (UpstreamPoolManager, sendToUpstreamWithRetransmit)
+import Airdash.Transport (UpstreamPoolManager, sendToUpstreamWithRetransmitVersioned)
 import Airdash.Transport.ReverseCoa
   ( ReverseCoaRegistry
   , lookupSessionClient
@@ -385,19 +391,26 @@ realizeDecision dict upMap mr ctx spanCtx req decision = do
       cidTxt = unClientId (cdId (rcClient ctx))
       reqCodeTxt = packetCodeMetricLabel (pktCode req)
       reqAuth = pktAuthenticator req
+      isRadius11 = rcProtocolVersion ctx == Radius11
       isStream = rcTransport ctx /= TransportUDP
       maxTransportLen = if isStream then maxStreamPacketLength else maxPacketLength
       needMa =
-        hasMessageAuthenticator dict req
-          || secRequireMessageAuthenticator secCfg
-          || secRequireMessageAuthenticatorAll secCfg
+        not isRadius11
+          && ( hasMessageAuthenticator dict req
+                || secRequireMessageAuthenticator secCfg
+                || secRequireMessageAuthenticatorAll secCfg
+             )
       handleOversized wireLen =
         if isStream && secEnableProtocolError secCfg
           then do
             recordCounter (mrTelemetry mr) "airdash.packets.oversized_response" 1 []
             recordCounter (mrTelemetry mr) "airdash.packets.protocol_error" 1 [("client", cidTxt), ("error_cause", "601")]
             emitLog (mrTelemetry mr) (Just spanCtx) LogWarn ("Outbound response exceeded stream limit (" <> T.pack (show wireLen) <> " bytes); returning RFC 7930 Protocol-Error (601)") []
-            pure (Just (buildProtocolError dict secret req 601 []))
+            pure $
+              Just $
+                if isRadius11
+                  then buildRadius11ProtocolError dict reqAuth (Just (pktCode req)) 601 (echoInboundProxyState dict req [])
+                  else buildProtocolError dict secret req 601 []
           else do
             emitLog (mrTelemetry mr) (Just spanCtx) LogError ("Outbound response exceeded " <> T.pack (show maxTransportLen) <> "-byte limit (" <> T.pack (show wireLen) <> " bytes)") []
             recordCounter (mrTelemetry mr) "airdash.packets.oversized_response" 1 []
@@ -410,13 +423,22 @@ realizeDecision dict upMap mr ctx spanCtx req decision = do
             recordCounter (mrTelemetry mr) "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "encode_error")]
             pure Nothing
           else
-            let rawPkt = Packet code (pktId req) reqAuth avps
-                willNeedMa = needMa || hasEapMessage dict rawPkt || code == ProtocolError || hasMessageAuthenticator dict rawPkt
-                withoutMaLen = sum [BS.length (avpValue a) + 2 | a <- avps, avpType a /= 80]
-                estLen = 20 + withoutMaLen + (if willNeedMa then 18 else 0)
-             in if estLen > maxTransportLen
-                  then handleOversized estLen
-                  else pure (Just (finalizeResponse dict secret reqAuth needMa rawPkt))
+            if isRadius11
+              then
+                let rawPkt = Packet code 0 reqAuth avps
+                    withoutMaLen = sum [BS.length (avpValue a) + 2 | a <- avps, avpType a /= 80]
+                    estLen = 20 + withoutMaLen
+                 in if estLen > maxTransportLen
+                      then handleOversized estLen
+                      else pure (Just (finalizeRadius11Response dict reqAuth rawPkt))
+              else
+                let rawPkt = Packet code (pktId req) reqAuth avps
+                    willNeedMa = needMa || hasEapMessage dict rawPkt || code == ProtocolError || hasMessageAuthenticator dict rawPkt
+                    withoutMaLen = sum [BS.length (avpValue a) + 2 | a <- avps, avpType a /= 80]
+                    estLen = 20 + withoutMaLen + (if willNeedMa then 18 else 0)
+                 in if estLen > maxTransportLen
+                      then handleOversized estLen
+                      else pure (Just (finalizeResponse dict secret reqAuth needMa rawPkt))
   mPkt <-
     case decision of
       DecisionDrop reason -> do
@@ -460,13 +482,17 @@ realizeDecision dict upMap mr ctx spanCtx req decision = do
   case mPkt of
     Nothing -> pure Nothing
     Just resp ->
-      case encodePacketWithMaxLen maxTransportLen resp of
-        Left (CodecPacketTooLong wireLen) -> handleOversized wireLen
-        Left err -> do
-          emitLog (mrTelemetry mr) (Just spanCtx) LogError ("Outbound response failed wire encoding: " <> T.pack (show err)) []
-          recordCounter (mrTelemetry mr) "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "encode_error")]
-          pure Nothing
-        Right _ -> pure (Just resp)
+      let eEncoded =
+            if isRadius11
+              then encodeRadius11PacketWithMaxLen maxTransportLen resp
+              else encodePacketWithMaxLen maxTransportLen resp
+       in case eEncoded of
+            Left (CodecPacketTooLong wireLen) -> handleOversized wireLen
+            Left err -> do
+              emitLog (mrTelemetry mr) (Just spanCtx) LogError ("Outbound response failed wire encoding: " <> T.pack (show err)) []
+              recordCounter (mrTelemetry mr) "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "encode_error")]
+              pure Nothing
+            Right _ -> pure (Just resp)
 
 catchSync :: IO a -> (SomeException -> IO a) -> IO a
 catchSync act handler =
@@ -544,28 +570,31 @@ executeMux mr dict upMap ctx mSpanCtx plan = do
                         Nothing -> fst <$> find (\(_, p) -> pktCode p == AccessChallenge) orderedResps
                  in maybe (pure ()) (insertChallengePinForClient (mrChallengePin mr) cid stBytes) mWinTid
               _ -> pure ()
-          secCfg <- readTVarIO (mrSecurity mr)
-          let clientSec = cdSecret (rcClient ctx)
-              clientReqAuth = pktAuthenticator (mpRequestPacket plan)
-              maCode =
-                case lookupByName "Message-Authenticator" dict of
-                  Just AttrDef {adOid = StandardAttr w} -> w
-                  _ -> 80
-              isAccessResp = pktCode winningPkt `elem` [AccessAccept, AccessReject, AccessChallenge]
-              needMa =
-                hasMessageAuthenticator dict winningPkt
-                  || hasMessageAuthenticator dict (mpRequestPacket plan)
-                  || secRequireMessageAuthenticatorAll secCfg
-                  || (isAccessResp && secRequireMessageAuthenticator secCfg)
-              cleanedAvps = filter (\a -> avpType a /= maCode) (pktAvps winningPkt)
-              finalPkt =
-                finalizeResponse
-                  dict
-                  clientSec
-                  clientReqAuth
-                  needMa
-                  winningPkt {pktId = pktId (mpRequestPacket plan), pktAvps = cleanedAvps}
-          pure (Right finalPkt)
+          let clientReqAuth = pktAuthenticator (mpRequestPacket plan)
+          if rcProtocolVersion ctx == Radius11
+            then pure (Right (finalizeRadius11Response dict clientReqAuth winningPkt))
+            else do
+              secCfg <- readTVarIO (mrSecurity mr)
+              let clientSec = cdSecret (rcClient ctx)
+                  maCode =
+                    case lookupByName "Message-Authenticator" dict of
+                      Just AttrDef {adOid = StandardAttr w} -> w
+                      _ -> 80
+                  isAccessResp = pktCode winningPkt `elem` [AccessAccept, AccessReject, AccessChallenge]
+                  needMa =
+                    hasMessageAuthenticator dict winningPkt
+                      || hasMessageAuthenticator dict (mpRequestPacket plan)
+                      || secRequireMessageAuthenticatorAll secCfg
+                      || (isAccessResp && secRequireMessageAuthenticator secCfg)
+                  cleanedAvps = filter (\a -> avpType a /= maCode) (pktAvps winningPkt)
+                  finalPkt =
+                    finalizeResponse
+                      dict
+                      clientSec
+                      clientReqAuth
+                      needMa
+                      winningPkt {pktId = pktId (mpRequestPacket plan), pktAvps = cleanedAvps}
+              pure (Right finalPkt)
         Nothing
           | completed ->
               let summary =
@@ -667,6 +696,7 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
                       recordHistogram tel "airdash.upstream.latency_ms" durMs [("target", tidTxt)]
                       pure (OutcomeOk tid clientResp durMs)
   where
+    inVer = rcProtocolVersion ctx
     proxyStateCode =
       case lookupByName "Proxy-State" dict of
         Just AttrDef {adOid = StandardAttr w} -> w
@@ -695,38 +725,67 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
             when (attempt > 1) $
               recordCounter tel "airdash.upstream.retransmits" 1 [("target", tidTxt)]
       eResp <-
-        sendToUpstreamWithRetransmit (mrPoolMgr mr) tid retxPolicy onAttempt (\pid elapsedSec -> do
+        sendToUpstreamWithRetransmitVersioned (mrPoolMgr mr) tid retxPolicy onAttempt (\outVer pid mTok elapsedSec -> do
           let pktForAttempt =
                 if elapsedSec > 0 && rpUpdateAcctDelayTime retxPolicy
                   then applyAcctDelayTime dict (fromIntegral elapsedSec) (pktWithProxy {pktId = pid})
                   else pktWithProxy {pktId = pid}
-          eRekeyed <- rekeyRequest dict clientSec clientReqAuth upSec upReqAuth pktForAttempt
-          case eRekeyed of
-            Left err -> ioError (userError ("Re-key request failed: " <> show err))
-            Right rekeyed -> do
-              let needOutMa =
-                    not (hasMessageAuthenticator dict rekeyed)
-                      && ( secRequireMessageAuthenticatorAll secCfg
-                            || ( pktCode rekeyed == AccessRequest
-                                  && (secRequireMessageAuthenticator secCfg || addProxyState)
-                               )
-                         )
-                  finalReq =
-                    if needOutMa
-                      then finalizeRequest dict upSec True rekeyed
-                      else rekeyed
+              needOutMa =
+                secRequireMessageAuthenticatorAll secCfg
+                  || ( pktCode pktForAttempt == AccessRequest
+                        && (secRequireMessageAuthenticator secCfg || addProxyState)
+                     )
+          case (inVer, outVer) of
+            (Radius11, Radius11) -> do
+              let upTok = maybe upReqAuth id mTok
+                  finalReq = (stripMessageAuthenticator dict pktForAttempt) {pktId = 0, pktAuthenticator = upTok}
               atomically $ do
-                writeTVar sentAuthVar (pktAuthenticator finalReq)
-                writeTVar sentOutMaVar (hasMessageAuthenticator dict finalReq)
+                writeTVar sentAuthVar upTok
+                writeTVar sentOutMaVar False
               pure finalReq
+            (Radius10, Radius11) -> do
+              let upTok = maybe upReqAuth id mTok
+              case bridgeRequestTo11 dict clientSec clientReqAuth upTok pktForAttempt of
+                Left err -> ioError (userError ("Re-key 1.0->1.1 request failed: " <> show err))
+                Right finalReq -> do
+                  atomically $ do
+                    writeTVar sentAuthVar upTok
+                    writeTVar sentOutMaVar False
+                  pure finalReq
+            (Radius11, Radius10) -> do
+              eBridged <- bridgeRequestTo10 dict upSec pid upReqAuth needOutMa pktForAttempt
+              case eBridged of
+                Left err -> ioError (userError ("Re-key 1.1->1.0 request failed: " <> show err))
+                Right finalReq -> do
+                  atomically $ do
+                    writeTVar sentAuthVar (pktAuthenticator finalReq)
+                    writeTVar sentOutMaVar (hasMessageAuthenticator dict finalReq)
+                  pure finalReq
+            (Radius10, Radius10) -> do
+              eRekeyed <- rekeyRequest dict clientSec clientReqAuth upSec upReqAuth pktForAttempt
+              case eRekeyed of
+                Left err -> ioError (userError ("Re-key request failed: " <> show err))
+                Right rekeyed -> do
+                  let addExtraMa = not (hasMessageAuthenticator dict rekeyed) && needOutMa
+                      finalReq =
+                        if addExtraMa
+                          then finalizeRequest dict upSec True rekeyed
+                          else rekeyed
+                  atomically $ do
+                    writeTVar sentAuthVar (pktAuthenticator finalReq)
+                    writeTVar sentOutMaVar (hasMessageAuthenticator dict finalReq)
+                  pure finalReq
         )
           `catchSync` (\ex -> pure (Left (T.pack (show ex))))
       case eResp of
         Left err -> pure (Left (classifyTransportError err, err))
-        Right (upResp, retxCount) -> do
+        Right (outVer, upResp, retxCount) -> do
           (actualUpAuth, sentOutMa) <- atomically $ (,) <$> readTVar sentAuthVar <*> readTVar sentOutMaVar
           let codeOk = pktCode upResp `elem` expectedResponseCodes (pktCode reqPkt)
-              authOk = verifyResponseAuth upSec actualUpAuth upResp
+              authOk =
+                case outVer of
+                  Radius11 -> pktAuthenticator upResp == actualUpAuth
+                  Radius10 -> verifyResponseAuth upSec actualUpAuth upResp
               reqUpMaAccess =
                 secRequireMessageAuthenticator secCfg
                   || (sentOutMa && pktCode reqPkt == AccessRequest)
@@ -734,9 +793,12 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
                 secRequireMessageAuthenticatorAll secCfg
                   || (sentOutMa && pktCode reqPkt /= AccessRequest)
               maOk =
-                case validateStrictMessageAuthenticator dict upSec actualUpAuth reqUpMaAccess reqUpMaAll False upResp of
-                  Right () -> True
-                  Left _ -> False
+                case outVer of
+                  Radius11 -> True
+                  Radius10 ->
+                    case validateStrictMessageAuthenticator dict upSec actualUpAuth reqUpMaAccess reqUpMaAll False upResp of
+                      Right () -> True
+                      Left _ -> False
           if not codeOk
             then pure (Left ("unknown_code", "Unexpected upstream response code " <> T.pack (show (pktCode upResp)) <> " for " <> T.pack (show (pktCode reqPkt))))
             else
@@ -754,12 +816,29 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
                               else Right upResp
                       case eStripped of
                         Left errPair -> pure (Left errPair)
-                        Right strippedResp -> do
-                          let respWithClientId = strippedResp {pktId = pktId reqPkt}
-                          eCliResp <- rekeyResponse dict upSec actualUpAuth clientSec clientReqAuth respWithClientId
-                          case eCliResp of
-                            Left err -> pure (Left ("rekey_error", "Re-key response failed: " <> T.pack (show err)))
-                            Right cliResp -> pure (Right (cliResp, retxCount))
+                        Right strippedResp ->
+                          case (outVer, inVer) of
+                            (Radius11, Radius11) ->
+                              pure (Right (finalizeRadius11Response dict clientReqAuth strippedResp, retxCount))
+                            (Radius11, Radius10) -> do
+                              let needCliMa =
+                                    hasMessageAuthenticator dict reqPkt
+                                      || secRequireMessageAuthenticatorAll secCfg
+                                      || (pktCode strippedResp `elem` [AccessAccept, AccessReject, AccessChallenge] && secRequireMessageAuthenticator secCfg)
+                              eCliResp <- bridgeResponseTo10 dict clientSec (pktId reqPkt) clientReqAuth needCliMa strippedResp
+                              case eCliResp of
+                                Left err -> pure (Left ("rekey_error", "Re-key 1.1->1.0 response failed: " <> T.pack (show err)))
+                                Right cliResp -> pure (Right (cliResp, retxCount))
+                            (Radius10, Radius11) ->
+                              case bridgeResponseTo11 dict upSec actualUpAuth clientReqAuth strippedResp of
+                                Left err -> pure (Left ("rekey_error", "Re-key 1.0->1.1 response failed: " <> T.pack (show err)))
+                                Right cliResp -> pure (Right (cliResp, retxCount))
+                            (Radius10, Radius10) -> do
+                              let respWithClientId = strippedResp {pktId = pktId reqPkt}
+                              eCliResp <- rekeyResponse dict upSec actualUpAuth clientSec clientReqAuth respWithClientId
+                              case eCliResp of
+                                Left err -> pure (Left ("rekey_error", "Re-key response failed: " <> T.pack (show err)))
+                                Right cliResp -> pure (Right (cliResp, retxCount))
 
 -- | Verify that an upstream response echoed our appended @Proxy-State@ tag per
 -- RFC 2865 §5.33 and strip only our tag while preserving any downstream NAS

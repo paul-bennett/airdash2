@@ -22,7 +22,9 @@ module Airdash.Transport
   , syncUpstreamPoolsWithTls
   , syncUpstreamPoolsWithConfig
   , sendToUpstream
+  , sendToUpstreamVersioned
   , sendToUpstreamWithRetransmit
+  , sendToUpstreamWithRetransmitVersioned
   , upstreamPoolSlotCount
   ) where
 
@@ -35,7 +37,7 @@ import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Network.Radius'.Crypto (verifyResponseAuth)
-import Network.Radius'.Types (Packet (..), PacketId)
+import Network.Radius'.Types (Packet (..), PacketId, RadiusProtocolVersion (..), RadiusToken)
 import Airdash.Retransmit (RetransmitPolicy)
 import Airdash.Transport.RadSec (RadSecClientContext, buildClientRadSecContext, newRadSecClientPoolDynamicWithReverseCoa)
 import Airdash.Transport.Stream
@@ -241,14 +243,31 @@ sendToUpstream ::
   Int ->
   (PacketId -> IO Packet) ->
   IO (Either Text Packet)
-sendToUpstream mgr tid timeoutMs buildPkt = do
+sendToUpstream mgr tid timeoutMs buildPkt =
+  fmap snd <$> sendToUpstreamVersioned mgr tid timeoutMs (\_ pid _ -> buildPkt pid)
+
+-- | Version-aware variant of 'sendToUpstream', passing the upstream connection's
+-- negotiated 'RadiusProtocolVersion' and allocated 'PacketId' or 16-byte 'RadiusToken'.
+-- On RFC 9765 'Radius11' RadSec connections, skips MD5 response verification and
+-- validates exact 16-byte Token correlation instead.
+sendToUpstreamVersioned ::
+  UpstreamPoolManager ->
+  TargetId ->
+  Int ->
+  (RadiusProtocolVersion -> PacketId -> Maybe RadiusToken -> IO Packet) ->
+  IO (Either Text (RadiusProtocolVersion, Packet))
+sendToUpstreamVersioned mgr tid timeoutMs buildPkt = do
   mPool <- Map.lookup tid <$> readTVarIO (upmPools mgr)
-  let verifyFor ud req resp = verifyResponseAuth (upstreamSecret ud) (pktAuthenticator req) resp
+  let verifyFor ud Radius10 req resp = verifyResponseAuth (upstreamSecret ud) (pktAuthenticator req) resp
+      verifyFor _ Radius11 req resp = pktAuthenticator req == pktAuthenticator resp
   case mPool of
     Nothing -> pure (Left ("Unknown upstream target: " <> unTargetId tid))
-    Just (PoolUDP ud p) -> sendViaUdpPoolVerified p timeoutMs (verifyFor ud) buildPkt
-    Just (PoolTCP ud p) -> sendViaStreamPoolVerified p timeoutMs (verifyFor ud) buildPkt
-    Just (PoolRadSec ud _ p) -> sendViaStreamPoolVerified p timeoutMs (verifyFor ud) buildPkt
+    Just (PoolUDP ud p) ->
+      fmap (Radius10,) <$> sendViaUdpPoolVerified p timeoutMs (verifyFor ud Radius10) (\pid -> buildPkt Radius10 pid Nothing)
+    Just (PoolTCP ud p) ->
+      sendViaStreamPoolVersioned p timeoutMs (verifyFor ud) buildPkt
+    Just (PoolRadSec ud _ p) ->
+      sendViaStreamPoolVersioned p timeoutMs (verifyFor ud) buildPkt
 
 -- | Send a request to an upstream using an RFC 5080 'RetransmitPolicy',
 -- authenticating each candidate reply against the upstream's shared secret before resolving.
@@ -262,14 +281,32 @@ sendToUpstreamWithRetransmit ::
   (Int -> Int -> IO ()) ->
   (PacketId -> Int -> IO Packet) ->
   IO (Either Text (Packet, Int))
-sendToUpstreamWithRetransmit mgr tid policy onAttempt buildPkt = do
+sendToUpstreamWithRetransmit mgr tid policy onAttempt buildPkt =
+  fmap (\(_, p, n) -> (p, n))
+    <$> sendToUpstreamWithRetransmitVersioned mgr tid policy onAttempt (\_ pid _ elapsed -> buildPkt pid elapsed)
+
+-- | Version-aware variant of 'sendToUpstreamWithRetransmit' returning
+-- @(negotiatedVersion, responsePacket, retransmitCount)@.
+sendToUpstreamWithRetransmitVersioned ::
+  UpstreamPoolManager ->
+  TargetId ->
+  RetransmitPolicy ->
+  (Int -> Int -> IO ()) ->
+  (RadiusProtocolVersion -> PacketId -> Maybe RadiusToken -> Int -> IO Packet) ->
+  IO (Either Text (RadiusProtocolVersion, Packet, Int))
+sendToUpstreamWithRetransmitVersioned mgr tid policy onAttempt buildPkt = do
   mPool <- Map.lookup tid <$> readTVarIO (upmPools mgr)
-  let verifyFor ud req resp = verifyResponseAuth (upstreamSecret ud) (pktAuthenticator req) resp
+  let verifyFor ud Radius10 req resp = verifyResponseAuth (upstreamSecret ud) (pktAuthenticator req) resp
+      verifyFor _ Radius11 req resp = pktAuthenticator req == pktAuthenticator resp
   case mPool of
     Nothing -> pure (Left ("Unknown upstream target: " <> unTargetId tid))
-    Just (PoolUDP ud p) -> sendViaUdpPoolWithRetransmitVerified p policy (verifyFor ud) onAttempt buildPkt
-    Just (PoolTCP ud p) -> sendViaStreamPoolWithRetransmitVerified p policy (verifyFor ud) onAttempt buildPkt
-    Just (PoolRadSec ud _ p) -> sendViaStreamPoolWithRetransmitVerified p policy (verifyFor ud) onAttempt buildPkt
+    Just (PoolUDP ud p) ->
+      fmap (\(resp, n) -> (Radius10, resp, n))
+        <$> sendViaUdpPoolWithRetransmitVerified p policy (verifyFor ud Radius10) onAttempt (\pid elapsed -> buildPkt Radius10 pid Nothing elapsed)
+    Just (PoolTCP ud p) ->
+      sendViaStreamPoolWithRetransmitVersioned p policy (verifyFor ud) onAttempt buildPkt
+    Just (PoolRadSec ud _ p) ->
+      sendViaStreamPoolWithRetransmitVersioned p policy (verifyFor ud) onAttempt buildPkt
 
 -- | Return the current number of active socket/connection slots for the given upstream target.
 upstreamPoolSlotCount :: UpstreamPoolManager -> TargetId -> IO Int

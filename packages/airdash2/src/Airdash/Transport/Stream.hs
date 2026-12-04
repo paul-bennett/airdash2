@@ -38,6 +38,7 @@ module Airdash.Transport.Stream
   , runStreamServerLoopWithDrain
   , runStreamServerLoopWithOptions
   , runBidirectionalStreamLoop
+  , runBidirectionalStreamLoopWithVersion
 
     -- * Auto-Scaling Multiplexed Stream Client Pool
   , IdMask256 (..)
@@ -50,12 +51,15 @@ module Airdash.Transport.Stream
   , newStreamClientPoolWithDropHook
   , newStreamClientPoolWithMaxLen
   , newStreamClientPoolWithOptions
+  , newStreamClientPoolWithVersion
   , closeStreamClientPool
   , retireStreamPoolSlots
   , sendViaStreamPool
   , sendViaStreamPoolVerified
+  , sendViaStreamPoolVersioned
   , sendViaStreamPoolWithRetransmit
   , sendViaStreamPoolWithRetransmitVerified
+  , sendViaStreamPoolWithRetransmitVersioned
   , streamPoolSlotCount
   ) where
 
@@ -64,20 +68,33 @@ import Control.Concurrent.Async (Async, async, asyncThreadId, asyncWithUnmask, c
 import Control.Concurrent.STM
 import Control.Exception (SomeAsyncException, SomeException, bracket, catch, finally, fromException, mask, mask_, onException, throwIO, try)
 import Control.Monad (unless, when)
+import Crypto.Random (getRandomBytes)
 import Data.Bits (clearBit, countTrailingZeros, setBit, shiftL, (.&.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.IORef
 import Data.IntMap.Strict (IntMap)
 import Data.IntMap.Strict qualified as IntMap
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Word (Word64, Word8)
 import GHC.Clock (getMonotonicTimeNSec)
-import Network.Radius'.Types (Packet (..), PacketCode (..), PacketId, word8ToCode)
+import Network.Radius'.Types
+  ( Authenticator (..)
+  , Packet (..)
+  , PacketCode (..)
+  , PacketId
+  , RadiusProtocolVersion (..)
+  , RadiusToken
+  , word8ToCode
+  )
 import Network.Radius'.Wire
   ( decodePacketWithMaxLen
   , encodePacketWithMaxLen
+  , encodeRadius11PacketWithMaxLen
+  , generateRadius11Token
   , maxPacketLength
   , maxStreamPacketLength
   , minPacketLength
@@ -401,8 +418,26 @@ runBidirectionalStreamLoop ::
   (BidirectionalStreamHandle -> IO (IO ())) ->
   (ByteString -> IO (Maybe ByteString)) ->
   IO ()
-runBidirectionalStreamLoop maxPktLen readTimeoutMs writeTimeoutMs mShutdown peerAddr stream onReady handlePacket = do
-  writeQ <- newTBQueueIO 256
+runBidirectionalStreamLoop = runBidirectionalStreamLoopWithVersion Radius10
+
+-- | Like 'runBidirectionalStreamLoop', parameterized by negotiated
+-- 'RadiusProtocolVersion'. On RFC 9765 'Radius11' streams, raises per-connection
+-- concurrency to 4,096 in-flight packets (lifting the 8-bit 256-ID ceiling).
+runBidirectionalStreamLoopWithVersion ::
+  RadiusProtocolVersion ->
+  Int ->
+  Int ->
+  Int ->
+  Maybe (TVar Bool, TVar Bool) ->
+  PeerAddr ->
+  ByteStream ->
+  (BidirectionalStreamHandle -> IO (IO ())) ->
+  (ByteString -> IO (Maybe ByteString)) ->
+  IO ()
+runBidirectionalStreamLoopWithVersion protoVer maxPktLen readTimeoutMs writeTimeoutMs mShutdown peerAddr stream onReady handlePacket = do
+  let maxInFlight = if protoVer == Radius11 then 4096 else maxStreamInFlightPerConn
+      writeQCap = if protoVer == Radius11 then 4096 else 256
+  writeQ <- newTBQueueIO writeQCap
   inFlightVar <- newTVarIO (0 :: Int)
   stalledVar <- newTVarIO False
   writerIdleVar <- newTVarIO True
@@ -489,7 +524,7 @@ runBidirectionalStreamLoop maxPktLen readTimeoutMs writeTimeoutMs mShutdown peer
       (\cleanup -> cleanup `catchSync` (\_ -> pure ()))
       ( \_ ->
           ( do
-              readerLoop writeQ inFlightVar stalledVar nextHandlerId handlersVar revPendingVar
+              readerLoop maxInFlight writeQ inFlightVar stalledVar nextHandlerId handlersVar revPendingVar
               case mShutdown of
                 Nothing -> pure ()
                 Just (drainingVar, forceCloseVar) -> do
@@ -558,14 +593,14 @@ runBidirectionalStreamLoop maxPktLen readTimeoutMs writeTimeoutMs mShutdown peer
                 Left () -> Left "Listener draining"
                 Right res -> res
 
-    waitForSlot inFlightVar stalledVar = do
+    waitForSlot maxInFlight inFlightVar stalledVar = do
       mFast <- atomically $ do
         isStalled <- readTVar stalledVar
         if isStalled
           then pure (Just False)
           else do
             cur <- readTVar inFlightVar
-            if cur >= maxStreamInFlightPerConn
+            if cur >= maxInFlight
               then pure Nothing
               else do
                 writeTVar inFlightVar (cur + 1)
@@ -580,7 +615,7 @@ runBidirectionalStreamLoop maxPktLen readTimeoutMs writeTimeoutMs mShutdown peer
                 then pure False
                 else do
                   cur <- readTVar inFlightVar
-                  if cur >= maxStreamInFlightPerConn
+                  if cur >= maxInFlight
                     then retry
                     else do
                       writeTVar inFlightVar (cur + 1)
@@ -593,7 +628,7 @@ runBidirectionalStreamLoop maxPktLen readTimeoutMs writeTimeoutMs mShutdown peer
                   then pure False
                   else do
                     cur <- readTVar inFlightVar
-                    if cur < maxStreamInFlightPerConn
+                    if cur < maxInFlight
                       then do
                         writeTVar inFlightVar (cur + 1)
                         pure True
@@ -601,7 +636,7 @@ runBidirectionalStreamLoop maxPktLen readTimeoutMs writeTimeoutMs mShutdown peer
                         timedOut <- readTVar timedOutVar
                         if timedOut then pure False else retry
 
-    readerLoop writeQ inFlightVar stalledVar nextHandlerId handlersVar revPendingVar = do
+    readerLoop maxInFlight writeQ inFlightVar stalledVar nextHandlerId handlersVar revPendingVar = do
       stalled <- readTVarIO stalledVar
       draining <- maybe (pure False) (\(dv, _) -> readTVarIO dv) mShutdown
       if stalled || draining
@@ -625,10 +660,10 @@ runBidirectionalStreamLoop maxPktLen readTimeoutMs writeTimeoutMs mShutdown peer
                                   atomically (writeTVar (spwSawInvalid w) True)
                             Nothing -> pure ()
                         Left _ -> pure ()
-                      readerLoop writeQ inFlightVar stalledVar nextHandlerId handlersVar revPendingVar
+                      readerLoop maxInFlight writeQ inFlightVar stalledVar nextHandlerId handlersVar revPendingVar
                     else do
                       mSpawned <- mask_ $ do
-                        admitted <- waitForSlot inFlightVar stalledVar
+                        admitted <- waitForSlot maxInFlight inFlightVar stalledVar
                         if not admitted
                           then pure Nothing
                           else
@@ -688,7 +723,7 @@ runBidirectionalStreamLoop maxPktLen readTimeoutMs writeTimeoutMs mShutdown peer
                               `onException` atomically (modifyTVar' inFlightVar (\c -> max 0 (c - 1)))
                       case mSpawned of
                         Nothing -> pure ()
-                        Just () -> readerLoop writeQ inFlightVar stalledVar nextHandlerId handlersVar revPendingVar
+                        Just () -> readerLoop maxInFlight writeQ inFlightVar stalledVar nextHandlerId handlersVar revPendingVar
 
 -- O(1) 256-slot Packet ID bitmask allocator (bit=1 free, bit=0 in-use)
 
@@ -784,7 +819,7 @@ freeIdInMask pid (IdMask256 w0 w1 w2 w3)
   where
     i = fromIntegral pid :: Int
 
--- Auto-scaling multiplexed stream client pool (>256 concurrent in-flight IDs)
+-- Auto-scaling multiplexed stream client pool (>256 concurrent in-flight IDs on 1.0, unlimited Token mux on 1.1)
 
 data StreamPendingWaiter = StreamPendingWaiter
   { spwValidate :: !(Packet -> Bool)
@@ -792,10 +827,17 @@ data StreamPendingWaiter = StreamPendingWaiter
   , spwRespVar :: !(TMVar (Either Text Packet))
   }
 
+data SlotMode
+  = SlotMode10 !(TVar IdMask256) !(TVar Word8) !(TVar (IntMap StreamPendingWaiter))
+  | SlotMode11 !ByteString !(TVar Word64) !(TVar (Map ByteString StreamPendingWaiter))
+
+data SlotLease
+  = Lease10 !PacketId
+  | Lease11 !RadiusToken
+
 data StreamSlot = StreamSlot
-  { ssFreeIds :: !(TVar IdMask256)
-  , ssNextId :: !(TVar Word8)
-  , ssPending :: !(TVar (IntMap StreamPendingWaiter))
+  { ssMode :: !SlotMode
+  , ssVersion :: !RadiusProtocolVersion
   , ssAlive :: !(TVar Bool)
   , ssWriteQ :: !(TBQueue ByteString)
   , ssClose :: IO ()
@@ -803,9 +845,10 @@ data StreamSlot = StreamSlot
   }
 
 -- | Auto-scaling multiplexed pool of TCP / RadSec upstream connections supporting
--- more than 256 concurrent in-flight requests per target.
+-- more than 256 concurrent in-flight requests per target (and unlimited
+-- single-connection 16-byte Token multiplexing on RFC 9765 RADIUS/1.1).
 data StreamClientPool = StreamClientPool
-  { scpOpenStream :: IO (Either Text ByteStream)
+  { scpOpenStream :: IO (Either Text (ByteStream, RadiusProtocolVersion))
   , scpMaxSlots :: !Int
   , scpMaxPacketLength :: !Int
   , scpSlots :: !(TVar [StreamSlot])
@@ -847,7 +890,21 @@ newStreamClientPoolWithOptions ::
   Maybe (ByteString -> IO (Maybe ByteString)) ->
   IO (Either Text ByteStream) ->
   IO StreamClientPool
-newStreamClientPoolWithOptions maxSlots maxPktLen onDrop mOnRevReq openAct = do
+newStreamClientPoolWithOptions maxSlots maxPktLen onDrop mOnRevReq openAct =
+  newStreamClientPoolWithVersion maxSlots maxPktLen onDrop mOnRevReq (fmap (fmap (,Radius10)) openAct)
+
+-- | Create a protocol-version-aware 't:StreamClientPool' whose dialer returns
+-- the negotiated 'RadiusProtocolVersion' ('Radius10' or RFC 9765 'Radius11').
+-- 'Radius11' slots multiplex arbitrary numbers of concurrent in-flight packets
+-- over a single TLS 1.3 connection via unique 16-byte Tokens.
+newStreamClientPoolWithVersion ::
+  Int ->
+  Int ->
+  (Text -> IO ()) ->
+  Maybe (ByteString -> IO (Maybe ByteString)) ->
+  IO (Either Text (ByteStream, RadiusProtocolVersion)) ->
+  IO StreamClientPool
+newStreamClientPoolWithVersion maxSlots maxPktLen onDrop mOnRevReq openAct = do
   slotsVar <- newTVarIO []
   pendingVar <- newTVarIO 0
   genVar <- newTVarIO 0
@@ -864,6 +921,12 @@ newStreamClientPoolWithOptions maxSlots maxPktLen onDrop mOnRevReq openAct = do
       , scpOnDrop = onDrop
       , scpOnReverseRequest = mOnRevReq
       }
+
+slotPendingNullSTM :: StreamSlot -> STM Bool
+slotPendingNullSTM slot =
+  case ssMode slot of
+    SlotMode10 _ _ pendVar -> IntMap.null <$> readTVar pendVar
+    SlotMode11 _ _ pendVar -> Map.null <$> readTVar pendVar
 
 -- | Immediately close all active slots in a 't:StreamClientPool' and fail any pending requests.
 closeStreamClientPool :: StreamClientPool -> IO ()
@@ -890,7 +953,7 @@ retireStreamPoolSlots pool = do
   mapM_ retireOne slots
   where
     retireOne slot = do
-      idle <- atomically (IntMap.null <$> readTVar (ssPending slot))
+      idle <- atomically (slotPendingNullSTM slot)
       if idle
         then closeStreamSlot slot
         else do
@@ -898,8 +961,8 @@ retireStreamPoolSlots pool = do
             _ <-
               timeout 5_000_000 $
                 atomically $ do
-                  p <- readTVar (ssPending slot)
-                  if IntMap.null p then pure () else retry
+                  done <- slotPendingNullSTM slot
+                  if done then pure () else retry
             closeStreamSlot slot
           pure ()
 
@@ -917,13 +980,22 @@ closeStreamSlot slot = do
     (\w -> unless (asyncThreadId w == selfTid) (cancel w `catch` (\(_ :: SomeException) -> pure ())))
     (ssWorkers slot)
 
-failAllPending :: StreamSlot -> Text -> IO ()
-failAllPending slot reason = do
-  waiters <- atomically $ do
-    m <- readTVar (ssPending slot)
-    writeTVar (ssPending slot) IntMap.empty
-    pure (IntMap.elems m)
+failAllPendingMode :: SlotMode -> Text -> IO ()
+failAllPendingMode mode reason = do
+  waiters <- atomically $
+    case mode of
+      SlotMode10 _ _ pendVar -> do
+        m <- readTVar pendVar
+        writeTVar pendVar IntMap.empty
+        pure (IntMap.elems m)
+      SlotMode11 _ _ pendVar -> do
+        m <- readTVar pendVar
+        writeTVar pendVar Map.empty
+        pure (Map.elems m)
   mapM_ (\w -> atomically (voidTryPut (spwRespVar w) (Left reason))) waiters
+
+failAllPending :: StreamSlot -> Text -> IO ()
+failAllPending slot = failAllPendingMode (ssMode slot)
 
 voidTryPut :: TMVar a -> a -> STM ()
 voidTryPut mv x = do
@@ -947,23 +1019,50 @@ sendViaStreamPoolVerified ::
   (Packet -> Packet -> Bool) ->
   (PacketId -> IO Packet) ->
   IO (Either Text Packet)
-sendViaStreamPoolVerified pool timeoutMs validateResp buildPkt = do
+sendViaStreamPoolVerified pool timeoutMs validateResp buildPkt =
+  fmap snd <$> sendViaStreamPoolVersioned pool timeoutMs (\_ -> validateResp) (\_ pid _ -> buildPkt pid)
+
+-- | Send a single RADIUS request over a 't:StreamClientPool', passing the
+-- connection's negotiated 'RadiusProtocolVersion', allocated 'PacketId' (for
+-- 'Radius10'), and allocated 16-byte 'RadiusToken' (for 'Radius11') into @buildPkt@.
+sendViaStreamPoolVersioned ::
+  StreamClientPool ->
+  Int ->
+  (RadiusProtocolVersion -> Packet -> Packet -> Bool) ->
+  (RadiusProtocolVersion -> PacketId -> Maybe RadiusToken -> IO Packet) ->
+  IO (Either Text (RadiusProtocolVersion, Packet))
+sendViaStreamPoolVersioned pool timeoutMs validateResp buildPkt = do
   let boundedMs = max 50 timeoutMs
   bracket
-    (acquireSlotAndIdWithTimeout pool boundedMs 1)
-    (either (const (pure ())) (\(slot, pid, _, _) -> releaseSlotId slot pid))
+    (acquireSlotAndLeaseWithTimeout pool boundedMs 1)
+    (either (const (pure ())) (\(slot, lease, _, _) -> releaseSlotLease slot lease))
     $ \eLease ->
       case eLease of
         Left err -> pure (Left err)
-        Right (slot, pid, sawBadVar, respVar) -> do
-          pkt <- buildPkt pid
+        Right (slot, lease, sawBadVar, respVar) -> do
+          let ver = ssVersion slot
+          pkt <-
+            case lease of
+              Lease10 pid -> buildPkt Radius10 pid Nothing
+              Lease11 tok -> buildPkt Radius11 0 (Just tok)
           atomically $ do
             alive <- readTVar (ssAlive slot)
             unless (not alive) $
-              modifyTVar'
-                (ssPending slot)
-                (IntMap.insert (fromIntegral pid) (StreamPendingWaiter (validateResp pkt) sawBadVar respVar))
-          case encodePacketWithMaxLen (scpMaxPacketLength pool) pkt of
+              case (ssMode slot, lease) of
+                (SlotMode10 _ _ pendVar, Lease10 pid) ->
+                  modifyTVar'
+                    pendVar
+                    (IntMap.insert (fromIntegral pid) (StreamPendingWaiter (validateResp ver pkt) sawBadVar respVar))
+                (SlotMode11 _ _ pendVar, Lease11 tok) ->
+                  modifyTVar'
+                    pendVar
+                    (Map.insert (unAuthenticator tok) (StreamPendingWaiter (validateResp ver pkt) sawBadVar respVar))
+                _ -> pure ()
+          let eWire =
+                case ver of
+                  Radius11 -> encodeRadius11PacketWithMaxLen (scpMaxPacketLength pool) pkt
+                  Radius10 -> encodePacketWithMaxLen (scpMaxPacketLength pool) pkt
+          case eWire of
             Left err -> pure (Left ("Stream encode error: " <> T.pack (show err)))
             Right wire -> do
               mQueued <-
@@ -992,7 +1091,8 @@ sendViaStreamPoolVerified pool timeoutMs validateResp buildPkt = do
                           if hadBad
                             then "Invalid upstream response authenticator"
                             else "Stream upstream timed out"
-                    Just res -> pure res
+                    Just (Left err) -> pure (Left err)
+                    Just (Right resp) -> pure (Right (ver, resp))
 
 -- | Send a request over a pooled TCP / RadSec stream following 't:RetransmitPolicy'.
 -- On reliable stream transports (RFC 6613 / RFC 6614), TCP handles segment loss;
@@ -1015,7 +1115,24 @@ sendViaStreamPoolWithRetransmitVerified ::
   (Int -> Int -> IO ()) ->
   (PacketId -> Int -> IO Packet) ->
   IO (Either Text (Packet, Int))
-sendViaStreamPoolWithRetransmitVerified pool policy validateResp onAttempt buildPkt = do
+sendViaStreamPoolWithRetransmitVerified pool policy validateResp onAttempt buildPkt =
+  fmap (\(_, p, n) -> (p, n))
+    <$> sendViaStreamPoolWithRetransmitVersioned
+      pool
+      policy
+      (\_ -> validateResp)
+      onAttempt
+      (\_ pid _ elapsedSec -> buildPkt pid elapsedSec)
+
+-- | Version-aware retransmit helper returning @(negotiatedVersion, responsePacket, retransmits)@.
+sendViaStreamPoolWithRetransmitVersioned ::
+  StreamClientPool ->
+  RetransmitPolicy ->
+  (RadiusProtocolVersion -> Packet -> Packet -> Bool) ->
+  (Int -> Int -> IO ()) ->
+  (RadiusProtocolVersion -> PacketId -> Maybe RadiusToken -> Int -> IO Packet) ->
+  IO (Either Text (RadiusProtocolVersion, Packet, Int))
+sendViaStreamPoolWithRetransmitVersioned pool policy validateResp onAttempt buildPkt = do
   startNs <- getMonotonicTimeNSec
   loop startNs 1 0 Nothing
   where
@@ -1033,25 +1150,25 @@ sendViaStreamPoolWithRetransmitVerified pool policy validateResp onAttempt build
             Nothing -> pure (Left (maybe "Stream upstream reached MRD" id mLastErr))
             Just waitMs -> do
               onAttempt attempt waitMs
-              eRes <- sendViaStreamPoolVerified pool waitMs validateResp (\pid -> buildPkt pid elapsedSec)
+              eRes <- sendViaStreamPoolVersioned pool waitMs validateResp (\ver pid mTok -> buildPkt ver pid mTok elapsedSec)
               case eRes of
-                Right pkt -> pure (Right (pkt, attempt - 1))
+                Right (ver, pkt) -> pure (Right (ver, pkt, attempt - 1))
                 Left err -> loop startNs (attempt + 1) plannedMs (Just err)
 
 data StreamAcquireStep
-  = StreamAcquired !(StreamSlot, PacketId, TVar Bool, TMVar (Either Text Packet)) ![StreamSlot]
+  = StreamAcquired !(StreamSlot, SlotLease, TVar Bool, TMVar (Either Text Packet)) ![StreamSlot]
   | StreamPoolClosed ![StreamSlot]
   | StreamPoolExhausted ![StreamSlot]
   | StreamDialWaitTimedOut ![StreamSlot]
   | StreamWaitPendingDial ![StreamSlot]
   | StreamShouldDial !Word64 ![StreamSlot]
 
-acquireSlotAndIdWithTimeout ::
+acquireSlotAndLeaseWithTimeout ::
   StreamClientPool ->
   Int ->
   Int ->
-  IO (Either Text (StreamSlot, PacketId, TVar Bool, TMVar (Either Text Packet)))
-acquireSlotAndIdWithTimeout pool dialTimeoutMs retriesLeft = mask $ \restore -> do
+  IO (Either Text (StreamSlot, SlotLease, TVar Bool, TMVar (Either Text Packet)))
+acquireSlotAndLeaseWithTimeout pool dialTimeoutMs retriesLeft = mask $ \restore -> do
   let tryStep mTimedOutVar = do
         closed <- readTVar (scpClosed pool)
         ss <- readTVar (scpSlots pool)
@@ -1115,8 +1232,8 @@ acquireSlotAndIdWithTimeout pool dialTimeoutMs retriesLeft = mask $ \restore -> 
               Left ex -> pure (Left ("Stream dial failed: " <> T.pack (show ex)))
               Right Nothing -> pure (Left "Stream dial timed out")
               Right (Just (Left err)) -> pure (Left err)
-              Right (Just (Right bs)) -> do
-                slot <- buildStreamSlot (scpMaxPacketLength pool) bs (scpOnDrop pool) (scpOnReverseRequest pool)
+              Right (Just (Right (bs, ver))) -> do
+                slot <- buildStreamSlot (scpMaxPacketLength pool) ver bs (scpOnDrop pool) (scpOnReverseRequest pool)
                 mInsert <- atomically $ do
                   closed <- readTVar (scpClosed pool)
                   curGen <- readTVar (scpGeneration pool)
@@ -1147,7 +1264,7 @@ acquireSlotAndIdWithTimeout pool dialTimeoutMs retriesLeft = mask $ \restore -> 
         Right (Just lease) -> pure (Right lease)
         Right Nothing ->
           if retriesLeft > 0
-            then restore (acquireSlotAndIdWithTimeout pool dialTimeoutMs (retriesLeft - 1))
+            then restore (acquireSlotAndLeaseWithTimeout pool dialTimeoutMs (retriesLeft - 1))
             else pure (Left "Stream pool rotated during dial")
 
 defaultUpstreamSlotWriteTimeoutMs :: Int
@@ -1155,45 +1272,42 @@ defaultUpstreamSlotWriteTimeoutMs = 10000
 
 buildStreamSlot ::
   Int ->
+  RadiusProtocolVersion ->
   ByteStream ->
   (Text -> IO ()) ->
   Maybe (ByteString -> IO (Maybe ByteString)) ->
   IO StreamSlot
-buildStreamSlot maxPktLen bs onDrop mOnRevReq = do
-  freeVar <- newTVarIO fullIdMask
-  nextIdVar <- newTVarIO (0 :: Word8)
-  pendVar <- newTVarIO IntMap.empty
+buildStreamSlot maxPktLen ver bs onDrop mOnRevReq = do
+  mode <-
+    case ver of
+      Radius10 ->
+        SlotMode10 <$> newTVarIO fullIdMask <*> newTVarIO (0 :: Word8) <*> newTVarIO IntMap.empty
+      Radius11 -> do
+        prefix8 <- getRandomBytes 8
+        SlotMode11 prefix8 <$> newTVarIO (1 :: Word64) <*> newTVarIO Map.empty
   aliveVar <- newTVarIO True
-  writeQ <- newTBQueueIO 1024
+  writeQ <- newTBQueueIO (if ver == Radius11 then 4096 else 1024)
   closedRef <- newIORef False
   let closeOnce = do
         already <- atomicModifyIORef' closedRef (\c -> (True, c))
         unless already (bsClose bs `catchSync` (\_ -> pure ()))
-  writer <- async (writerLoop bs writeQ pendVar aliveVar closeOnce)
-  reader <- async (readerLoop bs writeQ pendVar aliveVar closeOnce)
+  writer <- async (writerLoop bs writeQ mode aliveVar closeOnce)
+  reader <- async (readerLoop bs writeQ mode aliveVar closeOnce)
   pure
     StreamSlot
-      { ssFreeIds = freeVar
-      , ssNextId = nextIdVar
-      , ssPending = pendVar
+      { ssMode = mode
+      , ssVersion = ver
       , ssAlive = aliveVar
       , ssWriteQ = writeQ
       , ssClose = closeOnce
       , ssWorkers = [writer, reader]
       }
   where
-    failPendingWith pend reason = do
-      ws <- atomically $ do
-        m <- readTVar pend
-        writeTVar pend IntMap.empty
-        pure (IntMap.elems m)
-      mapM_ (\w -> atomically (voidTryPut (spwRespVar w) (Left reason))) ws
-
-    writerLoop s q pend alive closeOnce =
+    writerLoop s q mode alive closeOnce =
       (go `catchSync` (\_ -> pure ()))
         `finally` do
           atomically (writeTVar alive False)
-          failPendingWith pend "Stream writer closed"
+          failAllPendingMode mode "Stream writer closed"
           closeOnce
       where
         go = do
@@ -1210,11 +1324,11 @@ buildStreamSlot maxPktLen bs onDrop mOnRevReq = do
                 Nothing -> pure ()
                 Just () -> go
 
-    readerLoop s writeQ pend alive closeOnce =
+    readerLoop s writeQ mode alive closeOnce =
       go
         `finally` do
           atomically (writeTVar alive False)
-          failPendingWith pend "Stream reader closed"
+          failAllPendingMode mode "Stream reader closed"
           closeOnce
       where
         go = do
@@ -1222,7 +1336,7 @@ buildStreamSlot maxPktLen bs onDrop mOnRevReq = do
           case eRaw of
             Left err -> do
               atomically (writeTVar alive False)
-              failPendingWith pend ("Stream closed: " <> err)
+              failAllPendingMode mode ("Stream closed: " <> err)
             Right raw -> do
               case decodePacketWithMaxLen maxPktLen raw of
                 Right pkt
@@ -1243,7 +1357,10 @@ buildStreamSlot maxPktLen bs onDrop mOnRevReq = do
                                   when (ok && not full) (writeTBQueue writeQ replyWire)
                           pure ()
                   | otherwise -> do
-                      mWaiter <- atomically $ IntMap.lookup (fromIntegral (pktId pkt)) <$> readTVar pend
+                      mWaiter <- atomically $
+                        case mode of
+                          SlotMode10 _ _ pendVar -> IntMap.lookup (fromIntegral (pktId pkt)) <$> readTVar pendVar
+                          SlotMode11 _ _ pendVar -> Map.lookup (unAuthenticator (pktAuthenticator pkt)) <$> readTVar pendVar
                       case mWaiter of
                         Just w
                           | spwValidate w pkt ->
@@ -1280,7 +1397,7 @@ partitionMAlive (s : ss) = do
   (alive, dead) <- partitionMAlive ss
   pure (if ok then (s : alive, dead) else (alive, s : dead))
 
-tryAllocExisting :: [StreamSlot] -> STM (Maybe (StreamSlot, PacketId, TVar Bool, TMVar (Either Text Packet)))
+tryAllocExisting :: [StreamSlot] -> STM (Maybe (StreamSlot, SlotLease, TVar Bool, TMVar (Either Text Packet)))
 tryAllocExisting [] = pure Nothing
 tryAllocExisting (s : ss) = do
   ok <- readTVar (ssAlive s)
@@ -1290,25 +1407,40 @@ tryAllocExisting (s : ss) = do
       mLease <- tryAllocOne s
       maybe (tryAllocExisting ss) (pure . Just) mLease
 
-tryAllocOne :: StreamSlot -> STM (Maybe (StreamSlot, PacketId, TVar Bool, TMVar (Either Text Packet)))
-tryAllocOne slot = do
-  maskVal <- readTVar (ssFreeIds slot)
-  cursor <- readTVar (ssNextId slot)
-  case allocIdFromMaskFrom cursor maskVal of
-    Nothing -> pure Nothing
-    Just (pid, mask') -> do
+tryAllocOne :: StreamSlot -> STM (Maybe (StreamSlot, SlotLease, TVar Bool, TMVar (Either Text Packet)))
+tryAllocOne slot =
+  case ssMode slot of
+    SlotMode10 freeVar nextVar pendVar -> do
+      maskVal <- readTVar freeVar
+      cursor <- readTVar nextVar
+      case allocIdFromMaskFrom cursor maskVal of
+        Nothing -> pure Nothing
+        Just (pid, mask') -> do
+          mv <- newEmptyTMVar
+          sawBad <- newTVar False
+          writeTVar freeVar mask'
+          writeTVar nextVar (pid + 1)
+          modifyTVar' pendVar (IntMap.insert (fromIntegral pid) (StreamPendingWaiter (const False) sawBad mv))
+          pure (Just (slot, Lease10 pid, sawBad, mv))
+    SlotMode11 prefix8 seqVar pendVar -> do
+      seqNo <- readTVar seqVar
+      writeTVar seqVar (seqNo + 1)
+      let tok = generateRadius11Token prefix8 seqNo
       mv <- newEmptyTMVar
       sawBad <- newTVar False
-      writeTVar (ssFreeIds slot) mask'
-      writeTVar (ssNextId slot) (pid + 1)
-      modifyTVar' (ssPending slot) (IntMap.insert (fromIntegral pid) (StreamPendingWaiter (const False) sawBad mv))
-      pure (Just (slot, pid, sawBad, mv))
+      modifyTVar' pendVar (Map.insert (unAuthenticator tok) (StreamPendingWaiter (const False) sawBad mv))
+      pure (Just (slot, Lease11 tok, sawBad, mv))
 
-releaseSlotId :: StreamSlot -> PacketId -> IO ()
-releaseSlotId slot pid =
-  atomically $ do
-    modifyTVar' (ssPending slot) (IntMap.delete (fromIntegral pid))
-    modifyTVar' (ssFreeIds slot) (freeIdInMask pid)
+releaseSlotLease :: StreamSlot -> SlotLease -> IO ()
+releaseSlotLease slot lease =
+  atomically $
+    case (ssMode slot, lease) of
+      (SlotMode10 freeVar _ pendVar, Lease10 pid) -> do
+        modifyTVar' pendVar (IntMap.delete (fromIntegral pid))
+        modifyTVar' freeVar (freeIdInMask pid)
+      (SlotMode11 _ _ pendVar, Lease11 tok) ->
+        modifyTVar' pendVar (Map.delete (unAuthenticator tok))
+      _ -> pure ()
 
 markSlotDead :: StreamClientPool -> StreamSlot -> Text -> IO ()
 markSlotDead pool slot reason = do

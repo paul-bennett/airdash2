@@ -39,17 +39,25 @@ import Network.ProtoDict.Types (Dictionary)
 import Network.Radius'.Crypto
 import Network.Radius'.Types
 import Airdash.Telemetry (TelemetryHandle, recordCounter, recordGauge)
-import Airdash.Transport (UpstreamPoolManager, sendToUpstream)
+import Airdash.Transport (UpstreamPoolManager, sendToUpstreamVersioned)
 import Airdash.Types
 
 -- | Inbound RFC 5997 hop-by-hop @Status-Server@ handler.
--- Enforces mandatory @Message-Authenticator@ (RFC 5997 §3.2); never proxies.
+-- Enforces mandatory @Message-Authenticator@ on RADIUS/1.0 (RFC 5997 §3.2) and
+-- responds MD5-free on RFC 9765 RADIUS/1.1; never proxies.
 -- Replies with 'AccessAccept' on Auth/TCP/RadSec, 'AccountingResponse' on Acct,
 -- and silently discards on 'RoleCoA' by default per RFC 5997.
 handleStatusServer :: Dictionary -> RequestContext -> Packet -> Maybe Packet
 handleStatusServer dict ctx req
   | pktCode req /= StatusServer = Nothing
   | rcRole ctx == RoleCoA = Nothing
+  | rcProtocolVersion ctx == Radius11 =
+      let respCode =
+            case rcRole ctx of
+              RoleAcct -> AccountingResponse
+              _ -> AccessAccept
+          baseReply = Packet respCode 0 (pktAuthenticator req) []
+       in Just (finalizeRadius11Response dict (pktAuthenticator req) baseReply)
   | otherwise =
       let secret = cdSecret (rcClient ctx)
        in case validateEapSecurity dict secret (pktAuthenticator req) req of
@@ -354,17 +362,24 @@ probeLoop dict poolMgr tel stVar workersVar workerTok ud = go
           go
 
 -- | Send a single RFC 5997 @Status-Server@ probe to an upstream and verify its
--- response code, Response Authenticator, and @Message-Authenticator@.
+-- response code (and Response Authenticator / @Message-Authenticator@ on RADIUS/1.0,
+-- or MD5-free 16-byte Token match on RFC 9765 RADIUS/1.1).
 probeTargetOnce :: Dictionary -> UpstreamPoolManager -> UpstreamDef -> IO Bool
 probeTargetOnce dict poolMgr ud = do
   reqAuth <- generateRequestAuthenticator
   let secret = upstreamSecret ud
       timeoutMs = hcTimeoutMs (udStatusServerProbe ud)
-  eResp <- sendToUpstream poolMgr (udId ud) timeoutMs $ \pid ->
-    pure (buildStatusServerProbe dict secret pid reqAuth)
+  eResp <- sendToUpstreamVersioned poolMgr (udId ud) timeoutMs $ \ver pid mTok ->
+    case ver of
+      Radius11 ->
+        pure (Packet StatusServer 0 (maybe reqAuth id mTok) [])
+      Radius10 ->
+        pure (buildStatusServerProbe dict secret pid reqAuth)
   case eResp of
     Left _ -> pure False
-    Right resp ->
+    Right (Radius11, resp) ->
+      pure (pktCode resp == AccessAccept || pktCode resp == AccountingResponse)
+    Right (Radius10, resp) ->
       let codeOk = pktCode resp == AccessAccept || pktCode resp == AccountingResponse
           authOk = verifyResponseAuth secret reqAuth resp
           maOk = verifyMessageAuthenticator dict secret reqAuth resp

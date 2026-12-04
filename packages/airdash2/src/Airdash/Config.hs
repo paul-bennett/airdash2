@@ -667,6 +667,7 @@ validateConfig cfg = do
   validateTelemetryTls (cfgTelemetry cfg)
   validateSecurityConfig sec
   whenStrictUdpDisabled sec
+  whenFipsModeEnforced sec
   whenShortPlaintextSecrets sec hasPlaintextListener hasRadSecListener
   whenRadSecMissingCa
   validateDedup (cfgDedup cfg)
@@ -814,6 +815,39 @@ validateConfig cfg = do
             (uname : _) ->
               Left ("Plaintext UDP upstream '" <> uname <> "' is forbidden when security.disable_udp is enabled")
             [] -> Right ()
+
+    whenFipsModeEnforced sec
+      | not (secFipsMode sec) = Right ()
+      | otherwise = do
+          mapM_ validateFipsListener (cfgListeners cfg)
+          mapM_ validateFipsUpstream (cfgUpstreams cfg)
+      where
+        normAlpn = filter (not . T.null) . map T.strip
+
+        validateFipsTls owner mTls =
+          case mTls of
+            Nothing ->
+              Left (owner <> " requires tls configuration with TLS 1.3 + ALPN radius/1.1 when security.fips_mode is enabled")
+            Just t
+              | tlsMinVersion t /= TlsMin13 ->
+                  Left (owner <> " requires tls.min_version: '1.3' when security.fips_mode is enabled (RFC 9765)")
+              | not (tlsRequireAlpn t) ->
+                  Left (owner <> " requires tls.require_alpn: true when security.fips_mode is enabled (RFC 9765)")
+              | normAlpn (tlsAlpnProtocols t) /= ["radius/1.1"] ->
+                  Left (owner <> " requires tls.alpn_protocols: ['radius/1.1'] exclusively when security.fips_mode is enabled (zero MD5 / no RADIUS 1.0 fallback)")
+              | otherwise -> Right ()
+
+        validateFipsListener l
+          | lcTransport l /= TransportRadSec =
+              Left ("Listener '" <> lcName l <> "' uses " <> T.pack (show (lcTransport l)) <> ", which is forbidden when security.fips_mode is enabled (requires RadSec TLS 1.3 + radius/1.1)")
+          | otherwise =
+              validateFipsTls ("RadSec listener '" <> lcName l <> "'") (lcTls l)
+
+        validateFipsUpstream u
+          | udTransport u /= TransportRadSec =
+              Left ("Upstream '" <> unTargetId (udId u) <> "' uses " <> T.pack (show (udTransport u)) <> ", which is forbidden when security.fips_mode is enabled (requires RadSec TLS 1.3 + radius/1.1)")
+          | otherwise =
+              validateFipsTls ("RadSec upstream '" <> unTargetId (udId u) <> "'") (udTls u)
 
     whenShortPlaintextSecrets sec hasPlaintextListener hasRadSecListener
       | secMinUdpSecretBytes sec <= 0 = Right ()

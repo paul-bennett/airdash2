@@ -14,6 +14,7 @@ module Airdash.Transport.RadSec
   ( RadSecServerContext (..)
   , RadSecClientContext (..)
   , RadSecSessionInfo (..)
+  , radSecProtocolVersion
   , rfc9325Ciphers
   , supportedTlsVersionsFor
   , buildServerTlsParams
@@ -50,7 +51,7 @@ import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, async)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Exception (IOException, SomeAsyncException, SomeException, bracketOnError, catch, finally, fromException, mask, onException, throwIO, try)
-import Control.Monad (unless)
+import Control.Monad (unless, when)
 import Data.Bits (shiftR)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -68,7 +69,18 @@ import Data.X509.CertificateStore (CertificateStore, readCertificateStore)
 import Data.X509.Validation qualified as X509V
 import Network.HTTP.Client (Manager, ManagerSettings (..), defaultManagerSettings, newManager)
 import Network.HTTP.Client.Internal (makeConnection)
-import Network.Radius'.Types (IPv4 (..), IPv6 (..), parseIPv4, parseIPv6)
+import Network.Radius'.Types
+  ( IPv4 (..)
+  , IPv6 (..)
+  , Packet (..)
+  , PacketCode (..)
+  , RadiusProtocolVersion (..)
+  , RawAvp (..)
+  , parseIPv4
+  , parseIPv6
+  , zeroAuthenticator
+  )
+import Network.Radius'.Wire (encodeRadius11PacketWithMaxLen, maxStreamPacketLength, putWord32BE)
 import Network.Socket (AddrInfo (..), Socket, SocketType (..))
 import Network.Socket qualified as Sock
 import Network.TLS qualified as TLS
@@ -626,9 +638,17 @@ acceptRadSecWithPeerCert hsTimeoutMs rsc sock peer = do
   (bs, info) <- acceptRadSecWithSessionInfo hsTimeoutMs rsc sock peer
   pure (bs, rsiPeerLeafCert info)
 
+-- | Derive the negotiated 'RadiusProtocolVersion' from 't:RadSecSessionInfo'.
+-- Returns 'Radius11' when ALPN negotiated @\"radius/1.1\"@, otherwise 'Radius10'.
+radSecProtocolVersion :: RadSecSessionInfo -> RadiusProtocolVersion
+radSecProtocolVersion info =
+  case rsiNegotiatedAlpn info of
+    Just "radius/1.1" -> Radius11
+    _ -> Radius10
+
 -- | Perform a server-side RadSec TLS handshake using a 't:RadSecServerContext',
--- enforcing @require_alpn@ when configured and returning both the 't:ByteStream'
--- and full 't:RadSecSessionInfo' (peer leaf cert, negotiated ALPN, and TLS version).
+-- enforcing @require_alpn@ and RFC 9765 §3.4 TLS 1.3+ for @radius/1.1@, and
+-- returning both the 't:ByteStream' and full 't:RadSecSessionInfo'.
 acceptRadSecWithSessionInfo ::
   Int ->
   RadSecServerContext ->
@@ -640,18 +660,21 @@ acceptRadSecWithSessionInfo hsTimeoutMs rsc sock peer = mask $ \restore -> do
   let closeOnErr =
         (TLS.contextClose ctx `catchSync` (\_ -> pure ()))
           `finally` (Sock.close sock `catchSync` (\_ -> pure ()))
-  ( do
-      if hsTimeoutMs <= 0
-        then restore (TLS.handshake ctx)
-        else do
-          mDone <- restore (timeout (hsTimeoutMs * 1000) (TLS.handshake ctx))
-          case mDone of
-            Just () -> pure ()
-            Nothing -> ioError (userError "RadSec TLS handshake timed out")
-      whenRequireAlpn ctx (rscRequireAlpn rsc) (rscAlpnProtocols rsc)
-    )
-    `onException` closeOnErr
-  sessionInfo <- readRadSecSessionInfo ctx
+  sessionInfo <-
+    ( do
+        if hsTimeoutMs <= 0
+          then restore (TLS.handshake ctx)
+          else do
+            mDone <- restore (timeout (hsTimeoutMs * 1000) (TLS.handshake ctx))
+            case mDone of
+              Just () -> pure ()
+              Nothing -> ioError (userError "RadSec TLS handshake timed out")
+        whenRequireAlpnServer ctx (rscRequireAlpn rsc) (rscAlpnProtocols rsc)
+        info <- readRadSecSessionInfo ctx
+        enforceRadius11Tls13 ctx info
+        pure info
+      )
+      `onException` closeOnErr
   bs <- tlsToByteStream ctx sock peer
   pure (bs, sessionInfo)
 
@@ -670,6 +693,41 @@ readRadSecSessionInfo ctx = do
       , rsiNegotiatedAlpn = mAlpn
       , rsiTlsVersion = fmap TLS.infoVersion mInfo
       }
+
+-- | RFC 9765 §3.4: RADIUS/1.1 (@radius/1.1@) MUST run over TLS 1.3 or later.
+enforceRadius11Tls13 :: TLS.Context -> RadSecSessionInfo -> IO ()
+enforceRadius11Tls13 ctx info =
+  when (rsiNegotiatedAlpn info == Just "radius/1.1" && rsiTlsVersion info /= Just TLS.TLS13) $ do
+    _ <- timeout 100_000 (TLS.bye ctx `catchSync` (\_ -> pure ()))
+    ioError (userError "RFC 9765 §3.4: ALPN radius/1.1 requires TLS 1.3 or later")
+
+whenRequireAlpnServer :: TLS.Context -> Bool -> [ByteString] -> IO ()
+whenRequireAlpnServer _ False _ = pure ()
+whenRequireAlpnServer ctx True allowedProtos = do
+  mProto <- TLS.getNegotiatedProtocol ctx
+  case mProto of
+    Just p | p `elem` allowedProtos -> pure ()
+    _ -> do
+      -- RFC 9765 §3.3.1: when the peer omitted ALPN and radius/1.1 is supported,
+      -- best-effort emit a zero-Token Protocol-Error + Reply-Message before closing.
+      when (mProto == Nothing && "radius/1.1" `elem` allowedProtos) $ do
+        let pePkt =
+              Packet
+                { pktCode = ProtocolError
+                , pktId = 0
+                , pktAuthenticator = zeroAuthenticator
+                , pktAvps =
+                    [ RawAvp 101 (putWord32BE 404)
+                    , RawAvp 18 "ALPN protocol negotiation required (radius/1.1)"
+                    ]
+                }
+        case encodeRadius11PacketWithMaxLen maxStreamPacketLength pePkt of
+          Right wire -> do
+            _ <- timeout 100_000 (TLS.sendData ctx (BL.fromStrict wire) `catchSync` (\_ -> pure ()))
+            pure ()
+          Left _ -> pure ()
+      _ <- timeout 100_000 (TLS.bye ctx `catchSync` (\_ -> pure ()))
+      ioError (userError "RadSec peer did not negotiate a required ALPN protocol")
 
 whenRequireAlpn :: TLS.Context -> Bool -> [ByteString] -> IO ()
 whenRequireAlpn _ False _ = pure ()
@@ -699,23 +757,26 @@ connectRadSecWithContext hsTimeoutMs rcc sock peer =
   fst <$> connectRadSecWithSessionInfo hsTimeoutMs rcc sock peer
 
 -- | Perform a client-side RadSec TLS handshake using a 't:RadSecClientContext',
--- enforcing @require_alpn@ when configured, and returning both the 't:ByteStream'
--- and negotiated 't:RadSecSessionInfo'.
+-- enforcing @require_alpn@ and RFC 9765 §3.4 TLS 1.3+ for @radius/1.1@, and
+-- returning both the 't:ByteStream' and negotiated 't:RadSecSessionInfo'.
 connectRadSecWithSessionInfo :: Int -> RadSecClientContext -> Socket -> Text -> IO (ByteStream, RadSecSessionInfo)
 connectRadSecWithSessionInfo hsTimeoutMs rcc sock peer = mask $ \restore -> do
   ctx <- TLS.contextNew sock (rccClientParams rcc)
-  ( do
-      if hsTimeoutMs <= 0
-        then restore (TLS.handshake ctx)
-        else do
-          mDone <- restore (timeout (hsTimeoutMs * 1000) (TLS.handshake ctx))
-          case mDone of
-            Just () -> pure ()
-            Nothing -> ioError (userError "RadSec client TLS handshake timed out")
-      whenRequireAlpn ctx (rccRequireAlpn rcc) (rccAlpnProtocols rcc)
-    )
-    `onException` (TLS.contextClose ctx `catchSync` (\_ -> pure ()))
-  sessionInfo <- readRadSecSessionInfo ctx
+  sessionInfo <-
+    ( do
+        if hsTimeoutMs <= 0
+          then restore (TLS.handshake ctx)
+          else do
+            mDone <- restore (timeout (hsTimeoutMs * 1000) (TLS.handshake ctx))
+            case mDone of
+              Just () -> pure ()
+              Nothing -> ioError (userError "RadSec client TLS handshake timed out")
+        whenRequireAlpn ctx (rccRequireAlpn rcc) (rccAlpnProtocols rcc)
+        info <- readRadSecSessionInfo ctx
+        enforceRadius11Tls13 ctx info
+        pure info
+      )
+      `onException` (TLS.contextClose ctx `catchSync` (\_ -> pure ()))
   bs <- tlsToByteStream ctx sock peer
   pure (bs, sessionInfo)
 
@@ -941,7 +1002,8 @@ startRadSecListenerDynamicCore host port getServerCtx getLimits allowPeerSession
                                           sllOnConnRejected limits "unauthorized_cert" `catchSync` (\_ -> pure ())
                                           bsClose bs `catchSync` (\_ -> pure ())
                                         else
-                                          runBidirectionalStreamLoop
+                                          runBidirectionalStreamLoopWithVersion
+                                            (radSecProtocolVersion sessionInfo)
                                             (sllMaxPacketLength limits)
                                             (sllReadTimeoutMs limits)
                                             (sllWriteTimeoutMs limits)
@@ -1052,7 +1114,7 @@ newRadSecClientPoolCore ::
   Maybe (ByteString -> IO (Maybe ByteString)) ->
   IO StreamClientPool
 newRadSecClientPoolCore host port maxSlots maxPktLen getClientCtx onDrop mOnRevReq =
-  newStreamClientPoolWithOptions maxSlots maxPktLen onDrop mOnRevReq $ mask $ \restore -> do
+  newStreamClientPoolWithVersion maxSlots maxPktLen onDrop mOnRevReq $ mask $ \restore -> do
     eCtx <- getClientCtx
     case eCtx of
       Left err -> pure (Left err)
@@ -1063,8 +1125,8 @@ newRadSecClientPoolCore host port maxSlots maxPktLen getClientCtx onDrop mOnRevR
           Right (sock, _) -> do
             let closeQuietly s = Sock.close s `catchSync` (\_ -> pure ())
             eBs <- trySync $
-              restore (connectRadSecWithContext 10000 clientCtx sock (T.pack host <> ":" <> T.pack (show port)))
+              restore (connectRadSecWithSessionInfo 10000 clientCtx sock (T.pack host <> ":" <> T.pack (show port)))
                 `onException` closeQuietly sock
             case eBs of
               Left ex -> pure (Left ("RadSec connect failed: " <> T.pack (show ex)))
-              Right bs -> pure (Right bs)
+              Right (bs, info) -> pure (Right (bs, radSecProtocolVersion info))
