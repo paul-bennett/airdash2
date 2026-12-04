@@ -28,9 +28,9 @@ module Airdash.Mux
   , stripOurProxyState
   ) where
 
-import Control.Concurrent.Async (Async, async, asyncWithUnmask, cancel, waitCatch)
+import Control.Concurrent.Async (Async, async, asyncWithUnmask, uninterruptibleCancel, waitCatch)
 import Control.Concurrent.STM
-import Control.Exception (SomeException, catch, finally, mask, mask_, onException)
+import Control.Exception (SomeAsyncException, SomeException, bracket_, catch, finally, fromException, mask, mask_, onException, throwIO)
 import Control.Monad (when)
 import Crypto.Random (getRandomBytes)
 import Data.Bits (shiftL, (.|.))
@@ -407,6 +407,13 @@ realizeDecision dict upMap mr ctx spanCtx req decision = do
           pure Nothing
         Right _ -> pure (Just resp)
 
+catchSync :: IO a -> (SomeException -> IO a) -> IO a
+catchSync act handler =
+  act `catch` \ex ->
+    case fromException @SomeAsyncException ex of
+      Just _ -> throwIO ex
+      Nothing -> handler ex
+
 -- | Concurrently fan out a request across multiple next-hop servers (UDP, TCP, RadSec),
 -- streaming arrivals into 'stepResponsePolicy' and handling 'PostDecisionMode'.
 executeMux ::
@@ -430,7 +437,7 @@ executeMux mr dict upMap ctx mSpanCtx plan = do
     [] -> pure (Left "No upstream targets available")
     _ -> do
       outcomeQ <- newTQueueIO
-      let cancelAll ws = mapM_ (\(_, a) -> cancel a `catch` (\(_ :: SomeException) -> pure ())) ws
+      let cancelAll ws = mapM_ (\(_, a) -> uninterruptibleCancel a) ws
           spawnAll acc [] = pure (reverse acc)
           spawnAll acc (tid : rest) = do
             a <-
@@ -438,7 +445,7 @@ executeMux mr dict upMap ctx mSpanCtx plan = do
                 ( do
                     out <-
                       sendOneTarget mr dict upMap ctx mSpanCtx (mpAddProxyState plan) tid outReq
-                        `catch` (\(ex :: SomeException) -> pure (OutcomeErr tid ("Upstream worker error: " <> T.pack (show ex))))
+                        `catchSync` (\ex -> pure (OutcomeErr tid ("Upstream worker error: " <> T.pack (show ex))))
                     atomically (writeTQueue outcomeQ out)
                 )
                 `onException` cancelAll acc
@@ -515,7 +522,7 @@ executeMux mr dict upMap ctx mSpanCtx plan = do
 
 handlePostDecision :: MuxRuntime -> PostDecisionMode -> [(TargetId, Async ())] -> IO ()
 handlePostDecision _ CancelRemaining workers =
-  mapM_ (\(_, a) -> cancel a `catch` (\(_ :: SomeException) -> pure ())) workers
+  mapM_ (\(_, a) -> uninterruptibleCancel a) workers
 handlePostDecision mr (DrainInBackground maxDrainers) workers = mask_ $ do
   admitted <- atomically $ do
     cur <- readTVar (mrActiveDrainers mr)
@@ -538,10 +545,10 @@ handlePostDecision mr (DrainInBackground maxDrainers) workers = mask_ $ do
         `onException` do
           atomically $ modifyTVar' (mrActiveDrainers mr) (\c -> max 0 (c - 1))
           recordUpDownCounter (mrTelemetry mr) "airdash.mux.background_drainers" (-1) []
-          mapM_ (\(_, a) -> cancel a `catch` (\(_ :: SomeException) -> pure ())) workers
+          mapM_ (\(_, a) -> uninterruptibleCancel a) workers
     else do
       recordCounter (mrTelemetry mr) "airdash.mux.drain_saturated" 1 []
-      mapM_ (\(_, a) -> cancel a `catch` (\(_ :: SomeException) -> pure ())) workers
+      mapM_ (\(_, a) -> uninterruptibleCancel a) workers
   where
     voidWait a = do
       _ <- waitCatch a
@@ -572,9 +579,11 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
             [ ("radius.target", tidTxt)
             , ("radius.transport", T.pack (show (udTransport ud)))
             ]
-            $ \_spanCtx attrsVar -> do
-              recordUpDownCounter tel "airdash.upstream.pending" 1 [("target", tidTxt)]
-              ( do
+            $ \_spanCtx attrsVar ->
+              bracket_
+                (recordUpDownCounter tel "airdash.upstream.pending" 1 [("target", tidTxt)])
+                (recordUpDownCounter tel "airdash.upstream.pending" (-1) [("target", tidTxt)])
+                $ do
                   t0 <- getMonotonicTimeNSec
                   secCfg <- readTVarIO (mrSecurity mr)
                   let upSec = upstreamSecret ud
@@ -596,8 +605,6 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
                       recordCounter tel "airdash.upstream.responses" 1 [("target", tidTxt), ("code", packetCodeMetricLabel (pktCode clientResp))]
                       recordHistogram tel "airdash.upstream.latency_ms" durMs [("target", tidTxt)]
                       pure (OutcomeOk tid clientResp durMs)
-                )
-                `finally` recordUpDownCounter tel "airdash.upstream.pending" (-1) [("target", tidTxt)]
   where
     proxyStateCode =
       case lookupByName "Proxy-State" dict of
@@ -652,7 +659,7 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
                 writeTVar sentOutMaVar (hasMessageAuthenticator dict finalReq)
               pure finalReq
         )
-          `catch` (\(ex :: SomeException) -> pure (Left (T.pack (show ex))))
+          `catchSync` (\ex -> pure (Left (T.pack (show ex))))
       case eResp of
         Left err -> pure (Left (classifyTransportError err, err))
         Right (upResp, retxCount) -> do

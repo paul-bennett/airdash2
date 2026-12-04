@@ -5754,6 +5754,97 @@ liveIntegrationTests dict =
             bracket (Sock.openSocket aiT) Sock.close $ \s -> Sock.connect s (addrAddress aiT)
           assertBool "TCP connect immediately after isServerDraining==True must be refused" (either (const True) (const False) eNewTcp)
           wait stopAsync
+    , testCase "Issue #152: shutdownTelemetry exits promptly without hanging or losing batches during active OTLP flush" $ do
+        hitsVar <- newTVarIO (0 :: Int)
+        let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Stream}
+        ai <- resolveAddrOne hints "127.0.0.1" "0"
+        bracket (Sock.openSocket ai) Sock.close $ \listenSock -> do
+          Sock.setSocketOption listenSock Sock.ReuseAddr 1
+          Sock.bind listenSock (addrAddress ai)
+          Sock.listen listenSock 64
+          port <- fromIntegral <$> Sock.socketPort listenSock :: IO Int
+          let acceptLoop = do
+                (cSock, _) <- Sock.accept listenSock
+                _ <- async $
+                  bracket (pure cSock) (\s -> Sock.close s `catch` (\(_ :: SomeException) -> pure ())) $ \s -> do
+                    _ <- SB.recv s 4096 `catch` (\(_ :: SomeException) -> pure BS.empty)
+                    threadDelay 120_000
+                    atomically (modifyTVar' hitsVar (+ 1))
+                    SB.sendAll s "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                      `catch` (\(_ :: SomeException) -> pure ())
+                acceptLoop
+          withAsync acceptLoop $ \_ -> do
+            let httpBase = "http://127.0.0.1:" <> T.pack (show port)
+                telCfg =
+                  defaultTelemetryConfig
+                    { telOtlpEndpoint = Just httpBase
+                    , telEnableInMemory = True
+                    , telFlushIntervalMs = 50
+                    }
+            replicateM_ 5 $ do
+              atomically (writeTVar hitsVar 0)
+              th <- startTelemetry telCfg
+              recordCounter th "airdash.test.shutdown_152" 1 []
+              -- Sleep 65ms so loopFlusher has woken (at 50ms) and is mid-POST (120ms server delay)
+              threadDelay 65_000
+              mDone <- timeout 2_000_000 (shutdownTelemetry th)
+              assertBool "shutdownTelemetry must not hang during active OTLP flush" (isJust mDone)
+              hits <- readTVarIO hitsVar
+              assertBool ("Expected in-flight OTLP batch to complete cleanly, got hits=" <> show hits) (hits >= 1)
+              Just im <- pure (getInMemoryTelemetry th)
+              ms <- readTVarIO (imMetrics im)
+              assertBool "Expected in-memory sink to preserve batch without loss" (not (null ms))
+    , testCase "Issue #153: CancelRemaining fan-out does not poison slower upstream passive circuit breaker" $ do
+        fastHits <- newTVarIO (0 :: Int)
+        slowHits <- newTVarIO (0 :: Int)
+        let upSec = SharedSecret "mux-153-up-sec"
+            cliSec = SharedSecret "mux-153-cli-sec"
+        bracket (startMockUdpUpstream dict upSec fastHits False 0 "fast-ok") (\(_, s, a) -> cancel a >> Sock.close s) $ \(fastPort, _, _) ->
+          bracket (startMockUdpUpstream dict upSec slowHits False 150_000 "slow-ok") (\(_, s, a) -> cancel a >> Sock.close s) $ \(slowPort, _, _) -> do
+            let hcPassive = HealthCheckConfig False 1000 500 2 2 2 10000
+                udFast = UpstreamDef (TargetId "fast-153") "127.0.0.1" fastPort TransportUDP (Just upSec) 2000 0 1 2 Nothing hcPassive Nothing
+                udSlow = UpstreamDef (TargetId "slow-153") "127.0.0.1" slowPort TransportUDP (Just upSec) 2000 0 1 2 Nothing hcPassive Nothing
+                upMap = Map.fromList [(udId udFast, udFast), (udId udSlow, udSlow)]
+            tel <- newNoopTelemetry
+            mgr <- newUpstreamPoolManager [udFast, udSlow]
+            ht <- startHealthTracker dict mgr tel [udFast, udSlow]
+            pin <- newChallengePinCache 4 60
+            mr <- newMuxRuntime mgr ht pin tel
+            let ctx =
+                  RequestContext
+                    { rcClient = ClientDef (ClientId "c-153") "NAS" "127.0.0.1/32" cliSec
+                    , rcPeer = PeerAddr "127.0.0.1" 18120
+                    , rcTransport = TransportUDP
+                    , rcRole = RoleAuth
+                    }
+            ( do
+                mapM_
+                  ( \i -> do
+                      let reqAuth = Authenticator (putWord32BE (fromIntegral i :: Word32) <> BS.replicate 12 0x77)
+                          reqPkt = finalizeRequest dict cliSec True (Packet AccessRequest (fromIntegral i) reqAuth [])
+                          plan =
+                            MuxPlan
+                              { mpTargets = [TargetId "fast-153", TargetId "slow-153"]
+                              , mpResponsePolicy = FirstResponse
+                              , mpPostDecision = CancelRemaining
+                              , mpRequestPacket = reqPkt
+                              , mpAddProxyState = False
+                              , mpStripDecoration = False
+                              , mpUseStatePinning = False
+                              }
+                      res <- executeMux mr dict upMap ctx Nothing plan
+                      case res of
+                        Right p -> pktCode p @?= AccessAccept
+                        Left err -> assertFailure ("executeMux failed: " <> T.unpack err)
+                  )
+                  ([1 .. 5] :: [Int])
+                slowHealth <- getTargetHealth ht (TargetId "slow-153")
+                slowHealth @?= TargetHealthy
+              )
+              `finally` do
+                stopHealthTracker ht
+                closeUpstreamPoolManager mgr
+                shutdownTelemetry tel
     ]
   where
     sendUdpOnceMaybe _ port wire =

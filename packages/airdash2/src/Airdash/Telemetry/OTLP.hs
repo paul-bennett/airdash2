@@ -16,7 +16,7 @@ module Airdash.Telemetry.OTLP
   , postOtlpJson
   ) where
 
-import Control.Exception (SomeException, try)
+import Control.Exception (SomeAsyncException, SomeException, fromException, throwIO, try)
 import Data.Aeson (Value, encode, object, (.=))
 import Data.ByteString qualified as BS
 import Data.CaseInsensitive qualified as CI
@@ -254,7 +254,10 @@ postOtlpJson mgr url extraHeaders payload = do
       eDrain <- drainBodyBounded maxOtlpResponseBytes (responseBody resp)
       pure (code, eDrain)
   case eRes of
-    Left (ex :: SomeException) -> pure (Left (T.pack (show ex)))
+    Left (ex :: SomeException) ->
+      case fromException @SomeAsyncException ex of
+        Just _ -> throwIO ex
+        Nothing -> pure (Left (T.pack (show ex)))
     Right (_, Left bodyErr) -> pure (Left bodyErr)
     Right (code, Right ())
       | code >= 200 && code < 300 -> pure (Right code)
