@@ -5845,6 +5845,44 @@ liveIntegrationTests dict =
                 stopHealthTracker ht
                 closeUpstreamPoolManager mgr
                 shutdownTelemetry tel
+    , testCase "Issue #154: buildPkt exceptions do not leak PacketIds on UDP or Stream pools (maxSlots=1)" $ do
+        -- 1. UDP pool with maxSlots=1 (256 IDs total): 300 buildPkt exceptions must leak 0 IDs
+        udpHits <- newTVarIO (0 :: Int)
+        let udpSec = SharedSecret "leak-154-udp-sec"
+        bracket (startMockUdpUpstream dict udpSec udpHits False 0 "udp-ok") (\(_, s, a) -> cancel a >> Sock.close s) $ \(upPort, _, _) -> do
+          let ud = UpstreamDef (TargetId "udp-154") "127.0.0.1" upPort TransportUDP (Just udpSec) 2000 0 1 1 Nothing defaultHealthCheckConfig Nothing
+          mgr <- newUpstreamPoolManager [ud]
+          ( do
+              replicateM_ 300 $ do
+                _ <- try @SomeException $ sendToUpstream mgr (TargetId "udp-154") 2000 (\_ -> ioError (userError "boom"))
+                pure ()
+              let reqAuth = Authenticator (BS.replicate 16 0x91)
+              res <- sendToUpstream mgr (TargetId "udp-154") 2000 $ \pid ->
+                pure (finalizeRequest dict udpSec True (Packet AccessRequest pid reqAuth []))
+              case res of
+                Right p -> pktCode p @?= AccessAccept
+                Left err -> assertFailure ("UDP pool leaked PacketIds after buildPkt exceptions: " <> T.unpack err)
+            )
+            `finally` closeUpstreamPoolManager mgr
+
+        -- 2. Stream (TCP) pool with maxSlots=1 (256 IDs total): 300 buildPkt exceptions must leak 0 IDs
+        tcpHits <- newTVarIO (0 :: Int)
+        let tcpSec = SharedSecret "leak-154-tcp-sec"
+        bracket (startMockTcpUpstream dict tcpSec tcpHits "tcp-ok") (\(_, s, a) -> cancel a >> Sock.close s) $ \(tcpPort, _, _) -> do
+          let ud = UpstreamDef (TargetId "tcp-154") "127.0.0.1" tcpPort TransportTCP (Just tcpSec) 2000 0 1 1 Nothing defaultHealthCheckConfig Nothing
+          mgr <- newUpstreamPoolManager [ud]
+          ( do
+              replicateM_ 300 $ do
+                _ <- try @SomeException $ sendToUpstream mgr (TargetId "tcp-154") 2000 (\_ -> ioError (userError "boom"))
+                pure ()
+              let reqAuth = Authenticator (BS.replicate 16 0x92)
+              res <- sendToUpstream mgr (TargetId "tcp-154") 2000 $ \pid ->
+                pure (finalizeRequest dict tcpSec True (Packet AccessRequest pid reqAuth []))
+              case res of
+                Right p -> pktCode p @?= AccessAccept
+                Left err -> assertFailure ("Stream pool leaked PacketIds after buildPkt exceptions: " <> T.unpack err)
+            )
+            `finally` closeUpstreamPoolManager mgr
     ]
   where
     sendUdpOnceMaybe _ port wire =
@@ -5876,7 +5914,8 @@ sendUdpOnce port wire = do
   bracket (Sock.openSocket ai) Sock.close $ \sock -> do
     Sock.connect sock (addrAddress ai)
     SB.sendAll sock wire
-    resp <- SB.recv sock 4096
+    mResp <- timeout 5_000_000 (SB.recv sock 4096)
+    resp <- maybe (fail ("sendUdpOnce timed out waiting for UDP reply on port " <> show port)) pure mResp
     either (fail . show) pure (decodePacket resp)
 
 sendTcpOnce :: Int -> ByteString -> IO Packet
@@ -5887,7 +5926,8 @@ sendTcpOnce port wire = do
     Sock.connect sock (addrAddress ai)
     bs <- socketToByteStream sock "127.0.0.1"
     sendFramedRadius bs wire
-    eRaw <- recvFramedRadius bs
+    mRaw <- timeout 5_000_000 (recvFramedRadius bs)
+    eRaw <- maybe (fail ("sendTcpOnce timed out waiting for TCP reply on port " <> show port)) pure mRaw
     raw <- either (fail . T.unpack) pure eRaw
     either (fail . show) pure (decodePacket raw)
 
@@ -5900,8 +5940,9 @@ sendRadSecOnce port wire = do
   Sock.connect sock (addrAddress ai)
   bs <- connectRadSec tlsParams sock "127.0.0.1"
   sendFramedRadius bs wire
-  eRaw <- recvFramedRadius bs
+  mRaw <- timeout 5_000_000 (recvFramedRadius bs)
   bsClose bs
+  eRaw <- maybe (fail ("sendRadSecOnce timed out waiting for RadSec reply on port " <> show port)) pure mRaw
   raw <- either (fail . T.unpack) pure eRaw
   either (fail . show) pure (decodePacket raw)
 
