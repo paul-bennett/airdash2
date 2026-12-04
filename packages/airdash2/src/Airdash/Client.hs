@@ -21,6 +21,7 @@ module Airdash.Client
   , parsePacketBatch
   , extractPacketTypeOverride
   , buildClientRequest
+  , buildClientRequestWithMaxLen
 
     -- * Response Formatting (Text & JSON)
   , formatResponseText
@@ -57,7 +58,7 @@ import Text.Read (readMaybe)
 import Airdash.Retransmit
 import Airdash.Transport.Dial (dialTcpHappyEyeballs, dialUdpHappyEyeballs)
 import Airdash.Transport.RadSec (buildClientTlsParams, connectRadSecWithTimeout)
-import Airdash.Transport.Stream (ByteStream (..), recvFramedRadius, sendFramedRadius, socketToByteStream)
+import Airdash.Transport.Stream (ByteStream (..), recvFramedRadiusWithMaxLen, sendFramedRadius, socketToByteStream)
 import Airdash.Types (TlsConfig (..), TransportKind (..))
 
 -- | Remote RADIUS server endpoint, shared secret, transport, and optional TLS configuration.
@@ -157,6 +158,7 @@ parsePacketCode raw =
         "coa" -> Right CoARequest
         "coa-ack" -> Right CoAAck
         "coa-nak" -> Right CoANak
+        "protocol-error" -> Right ProtocolError
         _ ->
           case readMaybe (T.unpack norm) :: Maybe Int of
             Just n | n >= 1 && n <= 255 -> Right (word8ToCode (fromIntegral n))
@@ -287,9 +289,10 @@ unquoteValue t
     go acc (c : cs) = go (c : acc) cs
 
 -- | Purely construct and finalize a signed RADIUS request packet from dictionary-resolved
--- @(AttributeName, ValueText)@ pairs. Automatically encrypts @encrypt=1/2/3@ attributes
--- (e.g., @User-Password@, @Tunnel-Password@, @MS-MPPE-*@) and supports cleartext
--- @CHAP-Password@ convenience hashing per RFC 2865 §5.3.
+-- @(AttributeName, ValueText)@ pairs under the RFC 2865 4,096-octet maximum.
+-- Automatically encrypts @encrypt=1/2/3@ attributes (e.g., @User-Password@,
+-- @Tunnel-Password@, @MS-MPPE-*@) and supports cleartext @CHAP-Password@
+-- convenience hashing per RFC 2865 §5.3.
 buildClientRequest ::
   Dictionary ->
   SharedSecret ->
@@ -299,18 +302,38 @@ buildClientRequest ::
   Bool ->
   [(Text, Text)] ->
   Either Text Packet
-buildClientRequest dict secret code pid reqAuth forceMa rawPairs = do
+buildClientRequest = buildClientRequestWithMaxLen maxPacketLength
+
+-- | Like 'buildClientRequest', enforcing a caller-supplied RFC 7930 maximum
+-- packet length (clamped to @[4096..65535]@).
+buildClientRequestWithMaxLen ::
+  Int ->
+  Dictionary ->
+  SharedSecret ->
+  PacketCode ->
+  PacketId ->
+  Authenticator ->
+  Bool ->
+  [(Text, Text)] ->
+  Either Text Packet
+buildClientRequestWithMaxLen maxLen dict secret code pid reqAuth forceMa rawPairs = do
+  let effMax = min maxStreamPacketLength (max maxPacketLength maxLen)
   (finalCode, pairs) <- extractPacketTypeOverride code rawPairs
   let chapChal = findChapChallenge pairs (unAuthenticator reqAuth)
   pktWithAvps <- foldMWithIdx (addOneAttr chapChal) (Packet finalCode pid reqAuth []) pairs
   let needMa = forceMa || finalCode == StatusServer || hasEapMessage dict pktWithAvps
-      finalPkt = finalizeRequest dict secret needMa pktWithAvps
-   in case encodePacketStrict finalPkt of
-        Left (CodecPacketTooLong wireLen) ->
-          Left ("Crafted RADIUS packet exceeds RFC 2865 4096-byte maximum (" <> T.pack (show wireLen) <> " bytes)")
-        Left err ->
-          Left ("Failed to encode crafted RADIUS packet: " <> T.pack (show err))
-        Right _ -> Right finalPkt
+      withoutMaLen = sum [BS.length (avpValue a) + 2 | a <- pktAvps pktWithAvps, avpType a /= 80]
+      estLen = 20 + withoutMaLen + (if needMa || hasMessageAuthenticator dict pktWithAvps then 18 else 0)
+  if estLen > effMax
+    then Left ("Crafted RADIUS packet exceeds " <> T.pack (show effMax) <> "-byte maximum (" <> T.pack (show estLen) <> " bytes)")
+    else
+      let finalPkt = finalizeRequest dict secret needMa pktWithAvps
+       in case encodePacketWithMaxLen effMax finalPkt of
+            Left (CodecPacketTooLong wireLen) ->
+              Left ("Crafted RADIUS packet exceeds " <> T.pack (show effMax) <> "-byte maximum (" <> T.pack (show wireLen) <> " bytes)")
+            Left err ->
+              Left ("Failed to encode crafted RADIUS packet: " <> T.pack (show err))
+            Right _ -> Right finalPkt
   where
     foldMWithIdx f z xs = go 0 z xs
       where
@@ -392,7 +415,11 @@ sendClientRequest ::
 sendClientRequest dict target policy mFixedId forceMa code pairs onAttempt = do
   reqAuth <- generateRequestAuthenticator
   let pid = fromMaybe (if BS.null (unAuthenticator reqAuth) then 1 else BS.index (unAuthenticator reqAuth) 0) mFixedId
-  case buildClientRequest dict (ctSecret target) code pid reqAuth forceMa pairs of
+      maxLen =
+        case ctTransport target of
+          TransportUDP -> maxPacketLength
+          _ -> maxStreamPacketLength
+  case buildClientRequestWithMaxLen maxLen dict (ctSecret target) code pid reqAuth forceMa pairs of
     Left err -> pure (Left err)
     Right reqPkt0 -> do
       t0 <- getMonotonicTimeNSec
@@ -562,13 +589,14 @@ sendStreamClient ::
   (Int -> Int -> IO ()) ->
   (ClientTarget -> IO (Either Text ByteStream)) ->
   IO (Either Text (Packet, Int))
-sendStreamClient target policy reqPkt onAttempt openFn = do
-  startNs <- getMonotonicTimeNSec
-  loop startNs 1 0 Nothing
+sendStreamClient target policy reqPkt onAttempt openFn =
+  case encodePacketWithMaxLen maxStreamPacketLength reqPkt of
+    Left err -> pure (Left ("Invalid stream request packet: " <> T.pack (show err)))
+    Right wire -> do
+      startNs <- getMonotonicTimeNSec
+      loop wire startNs 1 0 Nothing
   where
-    wire = encodePacket reqPkt
-
-    loop startNs attempt prevDelay mLastErr = do
+    loop wire startNs attempt prevDelay mLastErr = do
       nowNs <- getMonotonicTimeNSec
       let elapsedMs :: Int
           elapsedMs = if nowNs >= startNs then fromIntegral ((nowNs - startNs) `div` 1_000_000) else 0
@@ -581,12 +609,12 @@ sendStreamClient target policy reqPkt onAttempt openFn = do
             Nothing -> pure (Left (fromMaybe "Stream request reached MRD" mLastErr))
             Just waitMs -> do
               onAttempt attempt waitMs
-              eOne <- tryOnce waitMs
+              eOne <- tryOnce wire waitMs
               case eOne of
                 Right pkt -> pure (Right (pkt, attempt - 1))
-                Left err -> loop startNs (attempt + 1) plannedMs (Just err)
+                Left err -> loop wire startNs (attempt + 1) plannedMs (Just err)
 
-    tryOnce waitMs = do
+    tryOnce wire waitMs = do
       mRes <- timeout (max 50 waitMs * 1000) $
         bracket
           (openFn target)
@@ -596,11 +624,11 @@ sendStreamClient target policy reqPkt onAttempt openFn = do
               Left err -> pure (Left err)
               Right s -> do
                 sendFramedRadius s wire
-                eRaw <- recvFramedRadius s
+                eRaw <- recvFramedRadiusWithMaxLen maxStreamPacketLength s
                 case eRaw of
                   Left err -> pure (Left err)
                   Right raw ->
-                    case decodePacket raw of
+                    case decodePacketWithMaxLen maxStreamPacketLength raw of
                       Left err -> pure (Left ("Invalid RADIUS response: " <> T.pack (show err)))
                       Right pkt -> pure (Right pkt)
       pure $ case mRes of
@@ -622,13 +650,14 @@ formatResponseText dict secret reqAuth res =
           Nothing -> "absent"
           Just True -> "valid"
           Just False -> "INVALID"
+      respLen = either (const 0) BS.length (encodePacketWithMaxLen maxStreamPacketLength resp)
       header =
         T.pack $
           printf
             "Received %s (Id %d, %d bytes, %.2f ms, attempts=%d, retransmits=%d, resp-auth=%s, msg-auth=%s)"
             (show (pktCode resp))
             (fromIntegral (pktId resp) :: Int)
-            (BS.length (encodePacket resp))
+            respLen
             (cerElapsedMs res)
             (cerAttempts res)
             (cerRetransmits res)

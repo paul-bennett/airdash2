@@ -13,6 +13,7 @@
 module Airdash.Config
   ( AirdashConfig (..)
   , ListenerConfig (..)
+  , effectiveListenerMaxPacketLen
   , BackendConfig (..)
   , RouteConfig (..)
   , RouteMatchConfig (..)
@@ -61,6 +62,7 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -70,6 +72,7 @@ import Data.Yaml qualified as Yaml
 import GHC.Generics (Generic)
 import Network.ProtoDict
 import Network.Radius'.Types (IPv4 (..), PacketCode (..), SharedSecret (..), ipv6ToWord64Pair, parseIPv4, parseIPv6, word8ToCode)
+import Network.Radius'.Wire (maxPacketLength, maxStreamPacketLength)
 import System.Environment (lookupEnv)
 import Airdash.Auth.Backend
 import Airdash.Pipeline
@@ -182,6 +185,8 @@ data ListenerConfig = ListenerConfig
   , lcTls :: !(Maybe TlsConfig)
   , lcIpv6Only :: !(Maybe Bool)
   -- ^ Optional explicit @IPV6_V6ONLY@ socket option for @AF_INET6@ binds (@Nothing@ = OS default).
+  , lcMaxPacketLength :: !(Maybe Int)
+  -- ^ Optional RFC 7930 maximum packet length override in octets for TCP/RadSec listeners (@4096..65535@; @Nothing@ inherits @security.max_stream_packet_length@). UDP is always locked at @4096@.
   }
   deriving stock (Eq, Show, Generic)
 
@@ -195,6 +200,16 @@ instance FromJSON ListenerConfig where
       <*> o .:? "role" .!= RoleAuth
       <*> o .:? "tls"
       <*> o .:? "ipv6_only"
+      <*> o .:? "max_packet_length"
+
+-- | Resolve the effective RFC 2865 / RFC 7930 maximum packet length in octets
+-- for a listener: strictly @4096@ for UDP, and @lcMaxPacketLength@ (falling
+-- back to @secMaxStreamPacketLength@, clamped to @[4096..65535]@) for TCP and RadSec.
+effectiveListenerMaxPacketLen :: SecurityConfig -> ListenerConfig -> Int
+effectiveListenerMaxPacketLen sec lc =
+  case lcTransport lc of
+    TransportUDP -> maxPacketLength
+    _ -> min maxStreamPacketLength (max maxPacketLength (fromMaybe (secMaxStreamPacketLength sec) (lcMaxPacketLength lc)))
 
 -- | Declarative YAML match criteria compiled into a 'Predicate'.
 data RouteMatchConfig = RouteMatchConfig
@@ -657,6 +672,10 @@ validateConfig cfg = do
     validateListener l
       | lcPort l < 0 || lcPort l > 65535 =
           Left ("Listener '" <> lcName l <> "' has out-of-range port: " <> T.pack (show (lcPort l)))
+      | Just n <- lcMaxPacketLength l, lcTransport l == TransportUDP && n /= maxPacketLength =
+          Left ("UDP listener '" <> lcName l <> "' max_packet_length must be 4096 (RFC 2865); RFC 7930 >4096B packets require TCP or RadSec")
+      | Just n <- lcMaxPacketLength l, n < maxPacketLength || n > maxStreamPacketLength =
+          Left ("Listener '" <> lcName l <> "' max_packet_length must be between 4096 and 65535")
       | otherwise = Right ()
 
     validateClient c
@@ -684,6 +703,10 @@ validateConfig cfg = do
           Left ("Upstream '" <> unTargetId (udId u) <> "' max_pool_size must be >= 1")
       | udMinPoolSize u > udMaxPoolSize u =
           Left ("Upstream '" <> unTargetId (udId u) <> "' min_pool_size exceeds max_pool_size")
+      | Just n <- udMaxPacketLength u, udTransport u == TransportUDP && n /= maxPacketLength =
+          Left ("UDP upstream '" <> unTargetId (udId u) <> "' max_packet_length must be 4096 (RFC 2865); RFC 7930 >4096B packets require TCP or RadSec")
+      | Just n <- udMaxPacketLength u, n < maxPacketLength || n > maxStreamPacketLength =
+          Left ("Upstream '" <> unTargetId (udId u) <> "' max_packet_length must be between 4096 and 65535")
       | otherwise = Right ()
 
     validateDedup dc
@@ -714,6 +737,8 @@ validateConfig cfg = do
       | secAuthFailMaxPerMin sc < 0 = Left "security.auth_fail_max_per_min must be >= 0"
       | secMinUdpSecretBytes sc < 0 = Left "security.min_udp_secret_bytes must be >= 0"
       | secShutdownDrainTimeoutMs sc < 0 = Left "security.shutdown_drain_timeout_ms must be >= 0"
+      | secMaxStreamPacketLength sc < maxPacketLength || secMaxStreamPacketLength sc > maxStreamPacketLength =
+          Left "security.max_stream_packet_length must be between 4096 and 65535"
       | otherwise = Right ()
 
     whenRadSecMissingCa =
@@ -1062,6 +1087,7 @@ parseCodeNameStrict raw =
     "coa-request" -> Right CoARequest
     "coa-ack" -> Right CoAAck
     "coa-nak" -> Right CoANak
+    "protocol-error" -> Right ProtocolError
     other ->
       case parseStrictNonNegInt other of
         Just n | n >= 1 && n <= 255 -> Right (word8ToCode (fromIntegral n))

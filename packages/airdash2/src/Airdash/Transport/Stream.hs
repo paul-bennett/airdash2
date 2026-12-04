@@ -18,6 +18,7 @@ module Airdash.Transport.Stream
 
     -- * Exact 2-Byte RADIUS Stream Framing
   , recvFramedRadius
+  , recvFramedRadiusWithMaxLen
   , sendFramedRadius
 
     -- * Full-Duplex Server Loop (shared by RFC 6613 TCP & RFC 6614 RadSec)
@@ -34,6 +35,7 @@ module Airdash.Transport.Stream
   , runStreamServerLoopWithTimeout
   , runStreamServerLoopWithTimeouts
   , runStreamServerLoopWithDrain
+  , runStreamServerLoopWithOptions
 
     -- * Auto-Scaling Multiplexed Stream Client Pool
   , IdMask256 (..)
@@ -44,6 +46,7 @@ module Airdash.Transport.Stream
   , StreamClientPool
   , newStreamClientPool
   , newStreamClientPoolWithDropHook
+  , newStreamClientPoolWithMaxLen
   , closeStreamClientPool
   , retireStreamPoolSlots
   , sendViaStreamPool
@@ -69,7 +72,14 @@ import Data.Text qualified as T
 import Data.Word (Word64, Word8)
 import GHC.Clock (getMonotonicTimeNSec)
 import Network.Radius'.Types (Packet (..), PacketId)
-import Network.Radius'.Wire (decodePacket, encodePacketStrict, maxPacketLength, minPacketLength, peekPacketLength)
+import Network.Radius'.Wire
+  ( decodePacketWithMaxLen
+  , encodePacketWithMaxLen
+  , maxPacketLength
+  , maxStreamPacketLength
+  , minPacketLength
+  , peekPacketLength
+  )
 import Network.Socket (Socket)
 import Network.Socket qualified as Sock
 import Network.Socket.ByteString qualified as SB
@@ -141,9 +151,16 @@ socketToByteStream sock peer = do
     closeOnce
     peer
 
--- | Read one exact length-framed RADIUS packet per RFC 6613 §2.5 / RFC 6614 §3.4.
+-- | Read one exact length-framed RADIUS packet per RFC 6613 §2.5 / RFC 6614 §3.4
+-- enforcing the classic 4,096-octet RFC 2865 packet size cap.
 recvFramedRadius :: ByteStream -> IO (Either Text ByteString)
-recvFramedRadius bs = do
+recvFramedRadius = recvFramedRadiusWithMaxLen maxPacketLength
+
+-- | Read one exact length-framed RADIUS packet per RFC 7930 §3 enforcing the
+-- caller-supplied maximum packet length (clamped to @65535@ octets).
+recvFramedRadiusWithMaxLen :: Int -> ByteStream -> IO (Either Text ByteString)
+recvFramedRadiusWithMaxLen maxLen bs = do
+  let effMax = min maxStreamPacketLength (max minPacketLength maxLen)
   eHdr <- bsReadExact bs 4
   case eHdr of
     Left err -> pure (Left err)
@@ -151,7 +168,7 @@ recvFramedRadius bs = do
       case peekPacketLength hdr of
         Nothing -> pure (Left "Incomplete RADIUS header")
         Just totalLen
-          | totalLen < minPacketLength || totalLen > maxPacketLength ->
+          | totalLen < minPacketLength || totalLen > effMax ->
               pure (Left ("Invalid RADIUS stream packet length: " <> T.pack (show totalLen)))
           | otherwise -> do
               eBody <- bsReadExact bs (totalLen - 4)
@@ -180,6 +197,8 @@ data StreamListenerLimits = StreamListenerLimits
   , sllReadTimeoutMs :: !Int
   , sllWriteTimeoutMs :: !Int
   , sllTlsHandshakeTimeoutMs :: !Int
+  , sllMaxPacketLength :: !Int
+  -- ^ Maximum inbound RADIUS stream frame length in octets (RFC 7930, @4096..65535@; default @65535@).
   , sllIpv6Only :: !(Maybe Bool)
   -- ^ Optional explicit @IPV6_V6ONLY@ socket option for @AF_INET6@ binds (@Nothing@ = OS default).
   , sllShutdown :: !(Maybe (TVar Bool, TVar Bool))
@@ -190,7 +209,7 @@ data StreamListenerLimits = StreamListenerLimits
   , sllOnConnRejected :: Text -> IO ()
   }
 
--- | Default 't:StreamListenerLimits' (512 connections, unlimited per-IP, 30 s read timeout, 10 s write timeout, 10 s TLS handshake timeout, OS-default @IPV6_V6ONLY@, allow all peers).
+-- | Default 't:StreamListenerLimits' (512 connections, unlimited per-IP, 30 s read timeout, 10 s write timeout, 10 s TLS handshake timeout, 65,535 B RFC 7930 max frame length, OS-default @IPV6_V6ONLY@, allow all peers).
 defaultStreamListenerLimits :: StreamListenerLimits
 defaultStreamListenerLimits =
   StreamListenerLimits
@@ -199,6 +218,7 @@ defaultStreamListenerLimits =
     , sllReadTimeoutMs = 30000
     , sllWriteTimeoutMs = 10000
     , sllTlsHandshakeTimeoutMs = 10000
+    , sllMaxPacketLength = maxStreamPacketLength
     , sllIpv6Only = Nothing
     , sllShutdown = Nothing
     , sllAllowPeer = \_ -> pure True
@@ -310,10 +330,8 @@ runStreamServerLoopWithTimeouts readTimeoutMs writeTimeoutMs =
 
 -- | Full-duplex server loop with explicit per-frame read/write timeouts and optional
 -- graceful shutdown coordination @(drainingVar, forceCloseVar)@.
--- When @drainingVar@ becomes @True@, stops admitting new inbound frames, waits for
--- already-running per-packet handlers to finish and flush their outbound responses
--- (until drained or @forceCloseVar@ becomes @True@), and then closes the stream cleanly
--- (sending bounded @TLS.bye@ on RadSec).
+-- Uses the RFC 7930 65,535-octet stream frame cap; see 'runStreamServerLoopWithOptions'
+-- to specify a custom maximum packet length.
 runStreamServerLoopWithDrain ::
   Int ->
   Int ->
@@ -321,7 +339,24 @@ runStreamServerLoopWithDrain ::
   ByteStream ->
   (ByteString -> IO (Maybe ByteString)) ->
   IO ()
-runStreamServerLoopWithDrain readTimeoutMs writeTimeoutMs mShutdown stream handlePacket = do
+runStreamServerLoopWithDrain = runStreamServerLoopWithOptions maxStreamPacketLength
+
+-- | Full-duplex server loop with an explicit RFC 7930 maximum inbound frame
+-- length, per-frame read/write timeouts, and optional graceful shutdown
+-- coordination @(drainingVar, forceCloseVar)@.
+-- When @drainingVar@ becomes @True@, stops admitting new inbound frames, waits for
+-- already-running per-packet handlers to finish and flush their outbound responses
+-- (until drained or @forceCloseVar@ becomes @True@), and then closes the stream cleanly
+-- (sending bounded @TLS.bye@ on RadSec).
+runStreamServerLoopWithOptions ::
+  Int ->
+  Int ->
+  Int ->
+  Maybe (TVar Bool, TVar Bool) ->
+  ByteStream ->
+  (ByteString -> IO (Maybe ByteString)) ->
+  IO ()
+runStreamServerLoopWithOptions maxPktLen readTimeoutMs writeTimeoutMs mShutdown stream handlePacket = do
   writeQ <- newTBQueueIO 256
   inFlightVar <- newTVarIO (0 :: Int)
   stalledVar <- newTVarIO False
@@ -378,7 +413,7 @@ runStreamServerLoopWithDrain readTimeoutMs writeTimeoutMs mShutdown stream handl
           bsClose stream `catchSync` (\_ -> pure ())
 
     readOneFrame =
-      let act = recvFramedRadius stream `catchSync` (\ex -> pure (Left (T.pack (show ex))))
+      let act = recvFramedRadiusWithMaxLen maxPktLen stream `catchSync` (\ex -> pure (Left (T.pack (show ex))))
           timed =
             if readTimeoutMs <= 0
               then act
@@ -626,6 +661,7 @@ data StreamSlot = StreamSlot
 data StreamClientPool = StreamClientPool
   { scpOpenStream :: IO (Either Text ByteStream)
   , scpMaxSlots :: !Int
+  , scpMaxPacketLength :: !Int
   , scpSlots :: !(TVar [StreamSlot])
   , scpPendingDials :: !(TVar Int)
   , scpGeneration :: !(TVar Word64)
@@ -641,8 +677,17 @@ newStreamClientPool maxSlots openAct =
 -- | Create a new 't:StreamClientPool' invoking @onDrop reason@ whenever an unsolicited/late
 -- reply arrives for an unknown 'PacketId' (@"unmatched_id"@), fails authentication
 -- (@"invalid_authenticator"@), or fails wire decoding (@"malformed"@).
+-- Uses the RFC 7930 65,535-octet maximum stream packet length; see
+-- 'newStreamClientPoolWithMaxLen' to override.
 newStreamClientPoolWithDropHook :: Int -> (Text -> IO ()) -> IO (Either Text ByteStream) -> IO StreamClientPool
-newStreamClientPoolWithDropHook maxSlots onDrop openAct = do
+newStreamClientPoolWithDropHook maxSlots =
+  newStreamClientPoolWithMaxLen maxSlots maxStreamPacketLength
+
+-- | Like 'newStreamClientPoolWithDropHook', enforcing an explicit RFC 7930
+-- maximum packet length (clamped to @[4096..65535]@) for outbound encodes and
+-- inbound stream framing.
+newStreamClientPoolWithMaxLen :: Int -> Int -> (Text -> IO ()) -> IO (Either Text ByteStream) -> IO StreamClientPool
+newStreamClientPoolWithMaxLen maxSlots maxPktLen onDrop openAct = do
   slotsVar <- newTVarIO []
   pendingVar <- newTVarIO 0
   genVar <- newTVarIO 0
@@ -651,6 +696,7 @@ newStreamClientPoolWithDropHook maxSlots onDrop openAct = do
     StreamClientPool
       { scpOpenStream = openAct
       , scpMaxSlots = max 1 maxSlots
+      , scpMaxPacketLength = min maxStreamPacketLength (max maxPacketLength maxPktLen)
       , scpSlots = slotsVar
       , scpPendingDials = pendingVar
       , scpGeneration = genVar
@@ -756,7 +802,7 @@ sendViaStreamPoolVerified pool timeoutMs validateResp buildPkt = do
               modifyTVar'
                 (ssPending slot)
                 (IntMap.insert (fromIntegral pid) (StreamPendingWaiter (validateResp pkt) sawBadVar respVar))
-          case encodePacketStrict pkt of
+          case encodePacketWithMaxLen (scpMaxPacketLength pool) pkt of
             Left err -> pure (Left ("Stream encode error: " <> T.pack (show err)))
             Right wire -> do
               mQueued <-
@@ -909,7 +955,7 @@ acquireSlotAndIdWithTimeout pool dialTimeoutMs retriesLeft = mask $ \restore -> 
               Right Nothing -> pure (Left "Stream dial timed out")
               Right (Just (Left err)) -> pure (Left err)
               Right (Just (Right bs)) -> do
-                slot <- buildStreamSlot bs (scpOnDrop pool)
+                slot <- buildStreamSlot (scpMaxPacketLength pool) bs (scpOnDrop pool)
                 mInsert <- atomically $ do
                   closed <- readTVar (scpClosed pool)
                   curGen <- readTVar (scpGeneration pool)
@@ -946,8 +992,8 @@ acquireSlotAndIdWithTimeout pool dialTimeoutMs retriesLeft = mask $ \restore -> 
 defaultUpstreamSlotWriteTimeoutMs :: Int
 defaultUpstreamSlotWriteTimeoutMs = 10000
 
-buildStreamSlot :: ByteStream -> (Text -> IO ()) -> IO StreamSlot
-buildStreamSlot bs onDrop = do
+buildStreamSlot :: Int -> ByteStream -> (Text -> IO ()) -> IO StreamSlot
+buildStreamSlot maxPktLen bs onDrop = do
   freeVar <- newTVarIO fullIdMask
   nextIdVar <- newTVarIO (0 :: Word8)
   pendVar <- newTVarIO IntMap.empty
@@ -1006,13 +1052,13 @@ buildStreamSlot bs onDrop = do
           closeOnce
       where
         go = do
-          eRaw <- recvFramedRadius s `catchSync` (\ex -> pure (Left (T.pack (show ex))))
+          eRaw <- recvFramedRadiusWithMaxLen maxPktLen s `catchSync` (\ex -> pure (Left (T.pack (show ex))))
           case eRaw of
             Left err -> do
               atomically (writeTVar alive False)
               failPendingWith pend ("Stream closed: " <> err)
             Right raw -> do
-              case decodePacket raw of
+              case decodePacketWithMaxLen maxPktLen raw of
                 Right pkt -> do
                   mWaiter <- atomically $ IntMap.lookup (fromIntegral (pktId pkt)) <$> readTVar pend
                   case mWaiter of

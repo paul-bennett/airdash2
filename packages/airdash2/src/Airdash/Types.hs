@@ -26,6 +26,7 @@ module Airdash.Types
   , UpstreamDef (..)
   , upstreamSecret
   , effectiveRetransmitPolicy
+  , effectiveUpstreamMaxPacketLen
   , UserRecord (..)
   , ExternalAuthCheck (..)
   , AuthOutcome (..)
@@ -49,12 +50,14 @@ import Data.ByteString (ByteString)
 import Data.Hashable (Hashable)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Word (Word8)
 import GHC.Generics (Generic)
 import Network.Radius'.Types
+import Network.Radius'.Wire (maxPacketLength, maxStreamPacketLength)
 import Airdash.Retransmit (RetransmitPolicy (..), legacyRetriesPolicy)
 
 -- | Unique logical identifier for a configured upstream RADIUS target.
@@ -220,6 +223,10 @@ data SecurityConfig = SecurityConfig
   -- ^ Optional realm allowlist (exact domain like @\"example.com\"@ or suffix like @\".example.com\"@) enforced before routing/proxying; empty disables filtering.
   , secShutdownDrainTimeoutMs :: !Int
   -- ^ Graceful shutdown drain deadline in milliseconds waiting for in-flight requests to finish before forced teardown (@0@ = immediate stop; default @5000@).
+  , secMaxStreamPacketLength :: !Int
+  -- ^ Default maximum RADIUS packet length in octets for TCP and RadSec (RFC 7930, range @4096..65535@; default @65535@). UDP is always locked at @4096@.
+  , secEnableProtocolError :: !Bool
+  -- ^ Emit signed RFC 7930 @Protocol-Error@ (Code 52) replies on TCP and RadSec for authenticated @Response-Too-Big@ (601) and disallowed role packet codes (404) (default @True@).
   }
   deriving stock (Eq, Show, Generic)
 
@@ -247,6 +254,8 @@ defaultSecurityConfig =
     , secMinUdpSecretBytes = 0
     , secAllowedRealms = []
     , secShutdownDrainTimeoutMs = 5000
+    , secMaxStreamPacketLength = maxStreamPacketLength
+    , secEnableProtocolError = True
     }
 
 -- | Opt-in strict @draft-ietf-radext-deprecating-radius@ hardening profile:
@@ -286,6 +295,8 @@ instance FromJSON SecurityConfig where
       <*> o .:? "min_udp_secret_bytes" .!= secMinUdpSecretBytes baseCfg
       <*> o .:? "allowed_realms" .!= secAllowedRealms baseCfg
       <*> o .:? "shutdown_drain_timeout_ms" .!= secShutdownDrainTimeoutMs baseCfg
+      <*> o .:? "max_stream_packet_length" .!= secMaxStreamPacketLength baseCfg
+      <*> o .:? "enable_protocol_error" .!= secEnableProtocolError baseCfg
 
 instance ToJSON SecurityConfig where
   toJSON sc =
@@ -310,6 +321,8 @@ instance ToJSON SecurityConfig where
       , "min_udp_secret_bytes" .= secMinUdpSecretBytes sc
       , "allowed_realms" .= secAllowedRealms sc
       , "shutdown_drain_timeout_ms" .= secShutdownDrainTimeoutMs sc
+      , "max_stream_packet_length" .= secMaxStreamPacketLength sc
+      , "enable_protocol_error" .= secEnableProtocolError sc
       ]
 
 -- | Configured RADIUS client (NAS) definition with IP/CIDR matcher and shared secret.
@@ -359,6 +372,8 @@ data UpstreamDef = UpstreamDef
   , udStatusServerProbe :: !HealthCheckConfig
   , udRetransmit :: !(Maybe RetransmitPolicy)
   -- ^ Optional explicit RFC 5080 retransmission policy (overrides @timeout_ms@/@retries@ when present).
+  , udMaxPacketLength :: !(Maybe Int)
+  -- ^ Optional RFC 7930 maximum packet length override in octets for TCP/RadSec upstreams (@4096..65535@; @Nothing@ inherits @security.max_stream_packet_length@). UDP is always locked at @4096@.
   }
   deriving stock (Eq, Show, Generic)
 
@@ -391,6 +406,17 @@ instance FromJSON UpstreamDef where
       <*> o .:? "tls"
       <*> pure hc
       <*> o .:? "retransmit"
+      <*> o .:? "max_packet_length"
+
+-- | Resolve the effective RFC 2865 / RFC 7930 maximum packet length in octets
+-- for an upstream target: strictly @4096@ for UDP, and @udMaxPacketLength@
+-- (falling back to @secMaxStreamPacketLength@, clamped to @[4096..65535]@) for
+-- TCP and RadSec.
+effectiveUpstreamMaxPacketLen :: SecurityConfig -> UpstreamDef -> Int
+effectiveUpstreamMaxPacketLen sec ud =
+  case udTransport ud of
+    TransportUDP -> maxPacketLength
+    _ -> min maxStreamPacketLength (max maxPacketLength (fromMaybe (secMaxStreamPacketLength sec) (udMaxPacketLength ud)))
 
 -- | Resolve the effective 't:SharedSecret' for an upstream, defaulting to @"radsec"@
 -- for 'TransportRadSec' per RFC 6614 §3.4.3.

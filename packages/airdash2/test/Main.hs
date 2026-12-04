@@ -569,9 +569,9 @@ liveIntegrationTests dict =
                         AirdashConfig
                           { cfgDictionaries = []
                           , cfgListeners =
-                              [ ListenerConfig "udp-in" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing
-                              , ListenerConfig "coa-in" "127.0.0.1" 0 TransportUDP RoleCoA Nothing Nothing
-                              , ListenerConfig "tcp-in" "127.0.0.1" 0 TransportTCP RoleAuth Nothing Nothing
+                              [ ListenerConfig "udp-in" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing
+                              , ListenerConfig "coa-in" "127.0.0.1" 0 TransportUDP RoleCoA Nothing Nothing Nothing
+                              , ListenerConfig "tcp-in" "127.0.0.1" 0 TransportTCP RoleAuth Nothing Nothing Nothing
                               , ListenerConfig
                                   "radsec-in"
                                   "127.0.0.1"
@@ -580,13 +580,14 @@ liveIntegrationTests dict =
                                   RoleRadSec
                                   (Just (TlsConfig (Just certFile) (Just keyFile) Nothing False False Nothing))
                                   Nothing
+                                  Nothing
                               ]
                           , cfgClients =
                               [ ClientDef (ClientId "test-cli") "Test Client" "127.0.0.1" clientSecret
                               ]
                           , cfgUpstreams =
-                              [ UpstreamDef (TargetId "up-udp") "127.0.0.1" udpPort TransportUDP (Just udpSecret) 3000 0 1 4 Nothing defaultHealthCheckConfig Nothing
-                              , UpstreamDef (TargetId "up-tcp") "127.0.0.1" tcpPort TransportTCP (Just tcpSecret) 3000 0 1 4 Nothing defaultHealthCheckConfig Nothing
+                              [ UpstreamDef (TargetId "up-udp") "127.0.0.1" udpPort TransportUDP (Just udpSecret) 3000 0 1 4 Nothing defaultHealthCheckConfig Nothing Nothing
+                              , UpstreamDef (TargetId "up-tcp") "127.0.0.1" tcpPort TransportTCP (Just tcpSecret) 3000 0 1 4 Nothing defaultHealthCheckConfig Nothing Nothing
                               , UpstreamDef
                                   (TargetId "up-radsec")
                                   "127.0.0.1"
@@ -599,6 +600,7 @@ liveIntegrationTests dict =
                                   4
                                   (Just (TlsConfig Nothing Nothing Nothing False True (Just "127.0.0.1")))
                                   defaultHealthCheckConfig
+                                  Nothing
                                   Nothing
                               ]
                           , cfgBackends = []
@@ -754,7 +756,7 @@ liveIntegrationTests dict =
     , testCase "Auto-scaling multi-socket UDP pool handles >256 (300) concurrent in-flight IDs" $ do
         hits <- newTVarIO (0 :: Int)
         bracket (startMockUdpUpstream dict (SharedSecret "pool-sec") hits False 150_000 "ok") (\(_, s, a) -> cancel a >> Sock.close s) $ \(upPort, _, _) -> do
-          let ud = UpstreamDef (TargetId "scale-up") "127.0.0.1" upPort TransportUDP (Just (SharedSecret "pool-sec")) 5000 0 1 4 Nothing defaultHealthCheckConfig Nothing
+          let ud = UpstreamDef (TargetId "scale-up") "127.0.0.1" upPort TransportUDP (Just (SharedSecret "pool-sec")) 5000 0 1 4 Nothing defaultHealthCheckConfig Nothing Nothing
           mgr <- newUpstreamPoolManager [ud]
           results <-
             mapConcurrently
@@ -786,6 +788,7 @@ liveIntegrationTests dict =
                   Nothing
                   (HealthCheckConfig True 60 200 2 2 0 10000)
                   Nothing
+                  Nothing
           tel <- newNoopTelemetry
           mgr <- newUpstreamPoolManager [ud]
           ht <- startHealthTracker dict mgr tel [ud]
@@ -810,11 +813,10 @@ liveIntegrationTests dict =
                 cfg =
                   AirdashConfig
                     { cfgDictionaries = []
-                    , cfgListeners = [ListenerConfig "udp-pin" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing]
-                    , cfgClients = [ClientDef (ClientId "c1") "C1" "127.0.0.1" cliSec]
+                    , cfgListeners = [ListenerConfig "udp-pin" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]                    , cfgClients = [ClientDef (ClientId "c1") "C1" "127.0.0.1" cliSec]
                     , cfgUpstreams =
-                        [ UpstreamDef (TargetId "up-1") "127.0.0.1" p1 TransportUDP (Just (SharedSecret "up1-sec")) 3000 0 1 2 Nothing defaultHealthCheckConfig Nothing
-                        , UpstreamDef (TargetId "up-2") "127.0.0.1" p2 TransportUDP (Just (SharedSecret "up2-sec")) 3000 0 1 2 Nothing defaultHealthCheckConfig Nothing
+                        [ UpstreamDef (TargetId "up-1") "127.0.0.1" p1 TransportUDP (Just (SharedSecret "up1-sec")) 3000 0 1 2 Nothing defaultHealthCheckConfig Nothing Nothing
+                        , UpstreamDef (TargetId "up-2") "127.0.0.1" p2 TransportUDP (Just (SharedSecret "up2-sec")) 3000 0 1 2 Nothing defaultHealthCheckConfig Nothing Nothing
                         ]
                     , cfgBackends = []
                     , cfgRoutes = []
@@ -989,8 +991,7 @@ liveIntegrationTests dict =
             let cfg =
                   AirdashConfig
                     { cfgDictionaries = []
-                    , cfgListeners = [ListenerConfig "udp-end" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing]
-                    , cfgClients = [ClientDef (ClientId "nas-end") "NAS End" "127.0.0.1" cliSec]
+                    , cfgListeners = [ListenerConfig "udp-end" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]                    , cfgClients = [ClientDef (ClientId "nas-end") "NAS End" "127.0.0.1" cliSec]
                     , cfgUpstreams = []
                     , cfgBackends =
                         [ BackendFile (BackendId "local-file") usersYaml
@@ -1166,8 +1167,7 @@ liveIntegrationTests dict =
               cfg =
                 AirdashConfig
                   { cfgDictionaries = []
-                  , cfgListeners = [ListenerConfig "udp-retx" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing]
-                  , cfgClients = [ClientDef (ClientId "c-retx") "C Retx" "127.0.0.1" cliSec]
+                  , cfgListeners = [ListenerConfig "udp-retx" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]                  , cfgClients = [ClientDef (ClientId "c-retx") "C Retx" "127.0.0.1" cliSec]
                   , cfgUpstreams =
                       [ UpstreamDef
                           (TargetId "flaky-up")
@@ -1182,6 +1182,7 @@ liveIntegrationTests dict =
                           Nothing
                           defaultHealthCheckConfig
                           (Just retx)
+                          Nothing
                       ]
                   , cfgBackends = []
                   , cfgRoutes =
@@ -1253,8 +1254,8 @@ liveIntegrationTests dict =
                 AirdashConfig
                   { cfgDictionaries = []
                   , cfgListeners =
-                      [ ListenerConfig "udp-cli" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing
-                      , ListenerConfig "tcp-cli" "127.0.0.1" 0 TransportTCP RoleAuth Nothing Nothing
+                      [ ListenerConfig "udp-cli" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing
+                      , ListenerConfig "tcp-cli" "127.0.0.1" 0 TransportTCP RoleAuth Nothing Nothing Nothing
                       ]
                   , cfgClients = [ClientDef (ClientId "cli") "CLI" "127.0.0.1" sec]
                   , cfgUpstreams = []
@@ -1298,8 +1299,7 @@ liveIntegrationTests dict =
             cfg =
               AirdashConfig
                 { cfgDictionaries = []
-                , cfgListeners = [ListenerConfig "udp-ex" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing]
-                , cfgClients = [ClientDef (ClientId "c-ex") "C Ex" "127.0.0.1" sec]
+                , cfgListeners = [ListenerConfig "udp-ex" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]                , cfgClients = [ClientDef (ClientId "c-ex") "C Ex" "127.0.0.1" sec]
                 , cfgUpstreams = []
                 , cfgBackends = []
                 , cfgRoutes = []
@@ -1389,8 +1389,8 @@ liveIntegrationTests dict =
               AirdashConfig
                 { cfgDictionaries = []
                 , cfgListeners =
-                    [ ListenerConfig "udp-auth-h" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing
-                    , ListenerConfig "udp-coa-h" "127.0.0.1" 0 TransportUDP RoleCoA Nothing Nothing
+                    [ ListenerConfig "udp-auth-h" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing
+                    , ListenerConfig "udp-coa-h" "127.0.0.1" 0 TransportUDP RoleCoA Nothing Nothing Nothing
                     ]
                 , cfgClients = [ClientDef (ClientId "c-h") "C Hardened" "127.0.0.1" sec]
                 , cfgUpstreams = []
@@ -1661,8 +1661,7 @@ liveIntegrationTests dict =
         let cfg =
               AirdashConfig
                 { cfgDictionaries = []
-                , cfgListeners = [ListenerConfig "udp-unk" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing]
-                , cfgClients = [ClientDef (ClientId "other") "Other" "198.51.100.1/32" (SharedSecret "sec")]
+                , cfgListeners = [ListenerConfig "udp-unk" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]                , cfgClients = [ClientDef (ClientId "other") "Other" "198.51.100.1/32" (SharedSecret "sec")]
                 , cfgUpstreams = []
                 , cfgBackends = []
                 , cfgRoutes = []
@@ -1700,8 +1699,7 @@ liveIntegrationTests dict =
             cfg =
               AirdashConfig
                 { cfgDictionaries = []
-                , cfgListeners = [ListenerConfig "udp-avp" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing]
-                , cfgClients = [ClientDef (ClientId "local") "Local" "127.0.0.1/32" sec]
+                , cfgListeners = [ListenerConfig "udp-avp" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]                , cfgClients = [ClientDef (ClientId "local") "Local" "127.0.0.1/32" sec]
                 , cfgUpstreams = []
                 , cfgBackends = []
                 , cfgRoutes = []
@@ -1802,8 +1800,7 @@ liveIntegrationTests dict =
         let cfg =
               AirdashConfig
                 { cfgDictionaries = []
-                , cfgListeners = [ListenerConfig "tcp-stop" "127.0.0.1" 0 TransportTCP RoleAuth Nothing Nothing]
-                , cfgClients = [ClientDef (ClientId "local") "Local" "127.0.0.1/32" (SharedSecret "stop-sec")]
+                , cfgListeners = [ListenerConfig "tcp-stop" "127.0.0.1" 0 TransportTCP RoleAuth Nothing Nothing Nothing]                , cfgClients = [ClientDef (ClientId "local") "Local" "127.0.0.1/32" (SharedSecret "stop-sec")]
                 , cfgUpstreams = []
                 , cfgBackends = []
                 , cfgRoutes = []
@@ -1937,6 +1934,7 @@ liveIntegrationTests dict =
                             RoleRadSec
                             (Just (TlsConfig (Just sCert) (Just sKey) Nothing False False Nothing))
                                   Nothing
+                            Nothing
                         ]
                     , cfgClients = [ClientDef (ClientId "radsec-cli") "RadSec Client" "127.0.0.1/32" radsecSec]
                     , cfgUpstreams =
@@ -1952,6 +1950,7 @@ liveIntegrationTests dict =
                             4
                             (Just (TlsConfig (Just cCert) (Just cKey) Nothing False True (Just "127.0.0.1")))
                             defaultHealthCheckConfig
+                            Nothing
                             Nothing
                         ]
                     , cfgBackends = []
@@ -2164,6 +2163,7 @@ liveIntegrationTests dict =
                           RoleRadSec
                           (Just (TlsConfig (Just srvCert) (Just srvKey) (Just activeCa) True False Nothing))
                                   Nothing
+                          Nothing
                       ]
                   , cfgClients = [ClientDef (ClientId "mtls-cli") "mTLS Client" "127.0.0.1/32" radsecSec]
                   , cfgUpstreams = []
@@ -2243,8 +2243,7 @@ liveIntegrationTests dict =
             mkCfg logReqs =
               AirdashConfig
                 { cfgDictionaries = []
-                , cfgListeners = [ListenerConfig "udp-log" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing]
-                , cfgClients = [ClientDef (ClientId "nas-log") "Log NAS" "127.0.0.1" sec]
+                , cfgListeners = [ListenerConfig "udp-log" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]                , cfgClients = [ClientDef (ClientId "nas-log") "Log NAS" "127.0.0.1" sec]
                 , cfgUpstreams = []
                 , cfgBackends = []
                 , cfgRoutes = []
@@ -2353,8 +2352,7 @@ liveIntegrationTests dict =
         let weakCfg =
               AirdashConfig
                 { cfgDictionaries = []
-                , cfgListeners = [ListenerConfig "udp-in" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing]
-                , cfgClients = [ClientDef (ClientId "weak-nas") "Weak" "127.0.0.1" (SharedSecret "short")]
+                , cfgListeners = [ListenerConfig "udp-in" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]                , cfgClients = [ClientDef (ClientId "weak-nas") "Weak" "127.0.0.1" (SharedSecret "short")]
                 , cfgUpstreams = []
                 , cfgBackends = []
                 , cfgRoutes = []
@@ -2385,8 +2383,8 @@ liveIntegrationTests dict =
               AirdashConfig
                 { cfgDictionaries = []
                 , cfgListeners =
-                    [ ListenerConfig "udp-auth" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing
-                    , ListenerConfig "udp-acct" "127.0.0.1" 0 TransportUDP RoleAcct Nothing Nothing
+                    [ ListenerConfig "udp-auth" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing
+                    , ListenerConfig "udp-acct" "127.0.0.1" 0 TransportUDP RoleAcct Nothing Nothing Nothing
                     ]
                 , cfgClients = [ClientDef (ClientId "strict-nas") "Strict NAS" "127.0.0.1" strongSec]
                 , cfgUpstreams = []
@@ -2449,9 +2447,9 @@ liveIntegrationTests dict =
               AirdashConfig
                 { cfgDictionaries = []
                 , cfgListeners =
-                    [ ListenerConfig "auth-udp" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing
-                    , ListenerConfig "acct-udp" "127.0.0.1" 0 TransportUDP RoleAcct Nothing Nothing
-                    , ListenerConfig "coa-udp" "127.0.0.1" 0 TransportUDP RoleCoA Nothing Nothing
+                    [ ListenerConfig "auth-udp" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing
+                    , ListenerConfig "acct-udp" "127.0.0.1" 0 TransportUDP RoleAcct Nothing Nothing Nothing
+                    , ListenerConfig "coa-udp" "127.0.0.1" 0 TransportUDP RoleCoA Nothing Nothing Nothing
                     ]
                 , cfgClients = [ClientDef (ClientId "metrics-nas") "Metrics NAS" "127.0.0.1" sec]
                 , cfgUpstreams = []
@@ -2602,12 +2600,12 @@ liveIntegrationTests dict =
                       , udMaxPoolSize = 2
                       , udTls = Nothing
                       , udStatusServerProbe = defaultHealthCheckConfig
+                      , udMaxPacketLength = Nothing
                       }
                   cfg =
                     AirdashConfig
                       { cfgDictionaries = []
-                      , cfgListeners = [ListenerConfig "auth-udp" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing]
-                      , cfgClients = [ClientDef (ClientId "up-metrics-nas") "Upstream Metrics NAS" "127.0.0.1" cliSec]
+                      , cfgListeners = [ListenerConfig "auth-udp" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]                      , cfgClients = [ClientDef (ClientId "up-metrics-nas") "Upstream Metrics NAS" "127.0.0.1" cliSec]
                       , cfgUpstreams = [mkUp "up-ok" okPort 1000, mkUp "up-badauth" badPort 150, mkUp "up-late" latePort 100]
                       , cfgBackends = []
                       , cfgRoutes = []
@@ -2686,8 +2684,7 @@ liveIntegrationTests dict =
             cfg =
               AirdashConfig
                 { cfgDictionaries = []
-                , cfgListeners = [ListenerConfig "tcp-auth" "127.0.0.1" 0 TransportTCP RoleAuth Nothing Nothing]
-                , cfgClients = [ClientDef (ClientId "gauge-nas") "Gauge NAS" "127.0.0.1" sec]
+                , cfgListeners = [ListenerConfig "tcp-auth" "127.0.0.1" 0 TransportTCP RoleAuth Nothing Nothing Nothing]                , cfgClients = [ClientDef (ClientId "gauge-nas") "Gauge NAS" "127.0.0.1" sec]
                 , cfgUpstreams = []
                 , cfgBackends = []
                 , cfgRoutes = []
@@ -2776,15 +2773,16 @@ liveIntegrationTests dict =
                   , udTls = Nothing
                   , udStatusServerProbe = defaultHealthCheckConfig
                   , udRetransmit = Nothing
+                  , udMaxPacketLength = Nothing
                   }
               cfg =
                 AirdashConfig
                   { cfgDictionaries = []
                   , cfgListeners =
-                      [ ListenerConfig "auth-udp" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing
-                      , ListenerConfig "acct-udp" "127.0.0.1" 0 TransportUDP RoleAcct Nothing Nothing
-                      , ListenerConfig "coa-udp" "127.0.0.1" 0 TransportUDP RoleCoA Nothing Nothing
-                      , ListenerConfig "auth-tcp" "127.0.0.1" 0 TransportTCP RoleAuth Nothing Nothing
+                      [ ListenerConfig "auth-udp" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing
+                      , ListenerConfig "acct-udp" "127.0.0.1" 0 TransportUDP RoleAcct Nothing Nothing Nothing
+                      , ListenerConfig "coa-udp" "127.0.0.1" 0 TransportUDP RoleCoA Nothing Nothing Nothing
+                      , ListenerConfig "auth-tcp" "127.0.0.1" 0 TransportTCP RoleAuth Nothing Nothing Nothing
                       ]
                   , cfgClients = [ClientDef (ClientId "guard-nas") "Guard NAS" "127.0.0.1" sec]
                   , cfgUpstreams = [upDef]
@@ -2880,8 +2878,7 @@ liveIntegrationTests dict =
             cfg =
               AirdashConfig
                 { cfgDictionaries = []
-                , cfgListeners = [ListenerConfig "auth-udp" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing]
-                , cfgClients = [ClientDef (ClientId "prom-nas") "Prom NAS" "127.0.0.1" sec]
+                , cfgListeners = [ListenerConfig "auth-udp" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]                , cfgClients = [ClientDef (ClientId "prom-nas") "Prom NAS" "127.0.0.1" sec]
                 , cfgUpstreams = []
                 , cfgBackends = []
                 , cfgRoutes = []
@@ -3049,8 +3046,7 @@ liveIntegrationTests dict =
               cfg =
                 AirdashConfig
                   { cfgDictionaries = []
-                  , cfgListeners = [ListenerConfig "auth-udp" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing]
-                  , cfgClients = [ClientDef (ClientId "grpc-nas") "gRPC NAS" "127.0.0.1" sec]
+                  , cfgListeners = [ListenerConfig "auth-udp" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]                  , cfgClients = [ClientDef (ClientId "grpc-nas") "gRPC NAS" "127.0.0.1" sec]
                   , cfgUpstreams = []
                   , cfgBackends = []
                   , cfgRoutes = []
@@ -3120,8 +3116,7 @@ liveIntegrationTests dict =
           let cfg =
                 AirdashConfig
                   { cfgDictionaries = []
-                  , cfgListeners = [ListenerConfig "auth-122" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing]
-                  , cfgClients = [ClientDef (ClientId "nas-122") "NAS" "127.0.0.1" cliSec]
+                  , cfgListeners = [ListenerConfig "auth-122" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]                  , cfgClients = [ClientDef (ClientId "nas-122") "NAS" "127.0.0.1" cliSec]
                   , cfgUpstreams =
                       [ UpstreamDef
                           (TargetId "strip-up")
@@ -3135,6 +3130,7 @@ liveIntegrationTests dict =
                           2
                           Nothing
                           defaultHealthCheckConfig
+                          Nothing
                           Nothing
                       ]
                   , cfgBackends = []
@@ -4078,8 +4074,8 @@ liveIntegrationTests dict =
                 AirdashConfig
                   { cfgDictionaries = []
                   , cfgListeners =
-                      [ ListenerConfig "udp-ok" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing
-                      , ListenerConfig "tcp-busy" "127.0.0.1" busyPort TransportTCP RoleAuth Nothing Nothing
+                      [ ListenerConfig "udp-ok" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing
+                      , ListenerConfig "tcp-busy" "127.0.0.1" busyPort TransportTCP RoleAuth Nothing Nothing Nothing
                       ]
                   , cfgClients = [ClientDef (ClientId "c1") "c1" "127.0.0.1/32" (SharedSecret "testing123")]
                   , cfgUpstreams = []
@@ -4262,6 +4258,7 @@ liveIntegrationTests dict =
                           , udTls = Nothing
                           , udStatusServerProbe = defaultHealthCheckConfig
                           , udRetransmit = Nothing
+                          , udMaxPacketLength = Nothing
                           }
                       udCh = mkUd "up-ch" chPort 1000
                       udAcc = mkUd "up-acc" accPort 1000
@@ -4317,8 +4314,7 @@ liveIntegrationTests dict =
         let baseCfg =
               AirdashConfig
                 { cfgDictionaries = []
-                , cfgListeners = [ListenerConfig "udp-in" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing]
-                , cfgClients = [ClientDef (ClientId "c1") "c1" "127.0.0.1/32" (SharedSecret "testing1234567890")]
+                , cfgListeners = [ListenerConfig "udp-in" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]                , cfgClients = [ClientDef (ClientId "c1") "c1" "127.0.0.1/32" (SharedSecret "testing1234567890")]
                 , cfgUpstreams = []
                 , cfgBackends = []
                 , cfgRoutes = []
@@ -4379,6 +4375,7 @@ liveIntegrationTests dict =
                       , udTls = Nothing
                       , udStatusServerProbe = hcFast
                       , udRetransmit = Nothing
+                      , udMaxPacketLength = Nothing
                       }
                   cfgV1 =
                     baseCfg
@@ -4529,6 +4526,7 @@ liveIntegrationTests dict =
                   , udMaxPoolSize = 2
                   , udTls = Nothing
                   , udStatusServerProbe = defaultHealthCheckConfig
+                  , udMaxPacketLength = Nothing
                   }
           bracket (newUpstreamPoolManager [ud]) closeUpstreamPoolManager $ \mgr -> do
             eUp <-
@@ -4740,7 +4738,7 @@ liveIntegrationTests dict =
               cfgStrip
                 { cfgListeners =
                     cfgListeners cfgStrip
-                      <> [ListenerConfig "radsec-in" "127.0.0.1" 2083 TransportRadSec RoleAuth (Just (TlsConfig Nothing Nothing (Just "/tmp/ca.pem") True False Nothing)) Nothing]
+                      <> [ListenerConfig "radsec-in" "127.0.0.1" 2083 TransportRadSec RoleAuth (Just (TlsConfig Nothing Nothing (Just "/tmp/ca.pem") True False Nothing)) Nothing Nothing]
                 , cfgClients =
                     cfgClients cfgStrip
                       <> [ClientDef (ClientId "radsec-cli") "RadSec" "127.0.0.1/32" (SharedSecret "radsec")]
@@ -4754,7 +4752,7 @@ liveIntegrationTests dict =
         -- Duplicate IDs, bad ports, bad CIDR, bad RpcPrimaryOnly/RpcQuorum/PdcDrainInBackground, negative security/timeouts
         assertBool "Duplicate client ID rejected" (either (const True) (const False) (validateConfig (cfgStrip {cfgClients = cfgClients cfgStrip <> cfgClients cfgStrip})))
         assertBool "Duplicate upstream ID rejected" (either (const True) (const False) (validateConfig (cfgStrip {cfgUpstreams = cfgUpstreams cfgStrip <> cfgUpstreams cfgStrip})))
-        assertBool "Out-of-range listener port rejected" (either (const True) (const False) (validateConfig (cfgStrip {cfgListeners = [ListenerConfig "bad" "127.0.0.1" 70000 TransportUDP RoleAuth Nothing Nothing]})))
+        assertBool "Out-of-range listener port rejected" (either (const True) (const False) (validateConfig (cfgStrip {cfgListeners = [ListenerConfig "bad" "127.0.0.1" 70000 TransportUDP RoleAuth Nothing Nothing Nothing]})))
         assertBool "Zero upstream port rejected" (either (const True) (const False) (validateConfig (cfgStrip {cfgUpstreams = map (\u -> u {udPort = 0}) (cfgUpstreams cfgStrip)})))
         assertBool "Invalid client CIDR rejected" (either (const True) (const False) (validateConfig (cfgStrip {cfgClients = [ClientDef (ClientId "c1") "NAS" "10.0.0.0/33" (SharedSecret "testing1234567890")]})))
         assertBool "Negative security timeout rejected" (either (const True) (const False) (validateConfig (cfgStrip {cfgSecurity = defaultSecurityConfig {secRejectDelayMs = -1}})))
@@ -5085,17 +5083,17 @@ liveIntegrationTests dict =
                         AirdashConfig
                           { cfgDictionaries = []
                           , cfgListeners =
-                              [ ListenerConfig "v6-udp" "::1" 0 TransportUDP RoleAuth Nothing (Just True)
-                              , ListenerConfig "v6-tcp" "::1" 0 TransportTCP RoleAuth Nothing (Just True)
-                              , ListenerConfig "v6-radsec" "::1" 0 TransportRadSec RoleRadSec (Just (TlsConfig (Just srvCert) (Just srvKey) (Just caCert) True False Nothing)) (Just True)
+                              [ ListenerConfig "v6-udp" "::1" 0 TransportUDP RoleAuth Nothing (Just True) Nothing
+                              , ListenerConfig "v6-tcp" "::1" 0 TransportTCP RoleAuth Nothing (Just True) Nothing
+                              , ListenerConfig "v6-radsec" "::1" 0 TransportRadSec RoleRadSec (Just (TlsConfig (Just srvCert) (Just srvKey) (Just caCert) True False Nothing)) (Just True) Nothing
                               ]
                           , cfgClients =
                               [ ClientDef (ClientId "v6-nas") "IPv6 NAS" "::1/128" udpSec
                               ]
                           , cfgUpstreams =
-                              [ UpstreamDef (TargetId "up-v6-udp") "::1" upUdpPort TransportUDP (Just udpSec) 2000 1 1 4 Nothing defaultHealthCheckConfig Nothing
-                              , UpstreamDef (TargetId "up-v6-tcp") "::1" upTcpPort TransportTCP (Just tcpSec) 2000 1 1 4 Nothing defaultHealthCheckConfig Nothing
-                              , UpstreamDef (TargetId "up-v6-radsec") "::1" upRadSecPort TransportRadSec Nothing 2000 1 1 4 (Just (TlsConfig (Just cliCert) (Just cliKey) (Just caCert) False False (Just "radsec-v6.test"))) defaultHealthCheckConfig Nothing
+                              [ UpstreamDef (TargetId "up-v6-udp") "::1" upUdpPort TransportUDP (Just udpSec) 2000 1 1 4 Nothing defaultHealthCheckConfig Nothing Nothing
+                              , UpstreamDef (TargetId "up-v6-tcp") "::1" upTcpPort TransportTCP (Just tcpSec) 2000 1 1 4 Nothing defaultHealthCheckConfig Nothing Nothing
+                              , UpstreamDef (TargetId "up-v6-radsec") "::1" upRadSecPort TransportRadSec Nothing 2000 1 1 4 (Just (TlsConfig (Just cliCert) (Just cliKey) (Just caCert) False False (Just "radsec-v6.test"))) defaultHealthCheckConfig Nothing Nothing
                               ]
                           , cfgBackends = []
                           , cfgRoutes =
@@ -5196,8 +5194,7 @@ liveIntegrationTests dict =
                   srvCfg =
                     AirdashConfig
                       { cfgDictionaries = []
-                      , cfgListeners = [ListenerConfig "udp-pii" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing]
-                      , cfgClients = [ClientDef (ClientId "c-pii") "NAS" "127.0.0.1/32" sec]
+                      , cfgListeners = [ListenerConfig "udp-pii" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]                      , cfgClients = [ClientDef (ClientId "c-pii") "NAS" "127.0.0.1/32" sec]
                       , cfgUpstreams = []
                       , cfgBackends = []
                       , cfgRoutes = [RouteConfig "accept" (RouteMatchConfig Nothing Nothing Nothing Nothing [] Map.empty) [] (ActionAccept [])]
@@ -5354,7 +5351,7 @@ liveIntegrationTests dict =
 
         -- 2. Passive circuit breaker trips on consecutive traffic failures and recovers via half-open
         let cbHc = defaultHealthCheckConfig {hcPassiveFailureThreshold = 2, hcCircuitOpenMs = 150}
-            cbUd = UpstreamDef (TargetId "cb-up") "127.0.0.1" 1812 TransportUDP (Just (SharedSecret "cb-secret-123456")) 1000 0 1 2 Nothing cbHc Nothing
+            cbUd = UpstreamDef (TargetId "cb-up") "127.0.0.1" 1812 TransportUDP (Just (SharedSecret "cb-secret-123456")) 1000 0 1 2 Nothing cbHc Nothing Nothing
         bracket (newUpstreamPoolManager [cbUd]) closeUpstreamPoolManager $ \pm ->
           bracket (startTelemetry (defaultTelemetryConfig {telEnableInMemory = True, telFlushIntervalMs = 20})) shutdownTelemetry $ \tel ->
             bracket (startHealthTracker dict pm tel [cbUd]) stopHealthTracker $ \ht -> do
@@ -5375,8 +5372,7 @@ liveIntegrationTests dict =
             srvCfg =
               AirdashConfig
                 { cfgDictionaries = []
-                , cfgListeners = [ListenerConfig "udp-143" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing]
-                , cfgClients = [ClientDef (ClientId "c-143") "NAS" "127.0.0.1/32" sec]
+                , cfgListeners = [ListenerConfig "udp-143" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]                , cfgClients = [ClientDef (ClientId "c-143") "NAS" "127.0.0.1/32" sec]
                 , cfgUpstreams = []
                 , cfgBackends = []
                 , cfgRoutes = []
@@ -5496,9 +5492,9 @@ liveIntegrationTests dict =
                   AirdashConfig
                     { cfgDictionaries = []
                     , cfgListeners =
-                        [ ListenerConfig "udp-drain" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing
-                        , ListenerConfig "tcp-drain" "127.0.0.1" 0 TransportTCP RoleAuth Nothing Nothing
-                        , ListenerConfig "radsec-drain" "127.0.0.1" 0 TransportRadSec RoleAuth (Just srvTls) Nothing
+                        [ ListenerConfig "udp-drain" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing
+                        , ListenerConfig "tcp-drain" "127.0.0.1" 0 TransportTCP RoleAuth Nothing Nothing Nothing
+                        , ListenerConfig "radsec-drain" "127.0.0.1" 0 TransportRadSec RoleAuth (Just srvTls) Nothing Nothing
                         ]
                     , cfgClients =
                         [ ClientDef (ClientId "c-142") "Test NAS" "127.0.0.1/32" cliSec
@@ -5517,6 +5513,7 @@ liveIntegrationTests dict =
                             , udMaxPoolSize = 4
                             , udTls = Nothing
                             , udStatusServerProbe = defaultHealthCheckConfig
+                            , udMaxPacketLength = Nothing
                             }
                         ]
                     , cfgBackends = []
@@ -5600,8 +5597,7 @@ liveIntegrationTests dict =
           let stuckCfg =
                 AirdashConfig
                   { cfgDictionaries = []
-                  , cfgListeners = [ListenerConfig "tcp-stuck" "127.0.0.1" 0 TransportTCP RoleAuth Nothing Nothing]
-                  , cfgClients = [ClientDef (ClientId "c-stuck") "Stuck NAS" "127.0.0.1/32" stuckCliSec]
+                  , cfgListeners = [ListenerConfig "tcp-stuck" "127.0.0.1" 0 TransportTCP RoleAuth Nothing Nothing Nothing]                  , cfgClients = [ClientDef (ClientId "c-stuck") "Stuck NAS" "127.0.0.1/32" stuckCliSec]
                   , cfgUpstreams =
                       [ UpstreamDef
                           { udId = TargetId "stuck-up"
@@ -5616,6 +5612,7 @@ liveIntegrationTests dict =
                           , udMaxPoolSize = 2
                           , udTls = Nothing
                           , udStatusServerProbe = defaultHealthCheckConfig
+                          , udMaxPacketLength = Nothing
                           }
                       ]
                   , cfgBackends = []
@@ -5694,7 +5691,7 @@ liveIntegrationTests dict =
                     `catch` (\(_ :: SomeException) -> Sock.close cSock `catch` (\(_ :: SomeException) -> pure ()))
                 acceptLoop
           withAsync acceptLoop $ \_ -> do
-            let ud = UpstreamDef (TargetId "scale-tcp") "127.0.0.1" tcpPort TransportTCP (Just tcpSec) 5000 0 1 4 Nothing defaultHealthCheckConfig Nothing
+            let ud = UpstreamDef (TargetId "scale-tcp") "127.0.0.1" tcpPort TransportTCP (Just tcpSec) 5000 0 1 4 Nothing defaultHealthCheckConfig Nothing Nothing
             mgr <- newUpstreamPoolManager [ud]
             results <-
               ( mapConcurrently
@@ -5712,7 +5709,7 @@ liveIntegrationTests dict =
         -- Part B: True UDP pool exhaustion (maxSlots=1, 257 concurrent requests -> 256 ok, 1 exhausted)
         hits <- newTVarIO (0 :: Int)
         bracket (startMockUdpUpstream dict (SharedSecret "exh-sec") hits False 150_000 "ok") (\(_, s, a) -> cancel a >> Sock.close s) $ \(upPort, _, _) -> do
-          let ud = UpstreamDef (TargetId "exh-up") "127.0.0.1" upPort TransportUDP (Just (SharedSecret "exh-sec")) 5000 0 1 1 Nothing defaultHealthCheckConfig Nothing
+          let ud = UpstreamDef (TargetId "exh-up") "127.0.0.1" upPort TransportUDP (Just (SharedSecret "exh-sec")) 5000 0 1 1 Nothing defaultHealthCheckConfig Nothing Nothing
           mgr <- newUpstreamPoolManager [ud]
           results <-
             ( mapConcurrently
@@ -5733,8 +5730,7 @@ liveIntegrationTests dict =
             cfg =
               AirdashConfig
                 { cfgDictionaries = []
-                , cfgListeners = [ListenerConfig "tcp-race" "127.0.0.1" 0 TransportTCP RoleAuth Nothing Nothing]
-                , cfgClients = [ClientDef (ClientId "c-149") "Test NAS" "127.0.0.1/32" cliSec]
+                , cfgListeners = [ListenerConfig "tcp-race" "127.0.0.1" 0 TransportTCP RoleAuth Nothing Nothing Nothing]                , cfgClients = [ClientDef (ClientId "c-149") "Test NAS" "127.0.0.1/32" cliSec]
                 , cfgUpstreams = []
                 , cfgBackends = []
                 , cfgRoutes = []
@@ -5805,8 +5801,8 @@ liveIntegrationTests dict =
         bracket (startMockUdpUpstream dict upSec fastHits False 0 "fast-ok") (\(_, s, a) -> cancel a >> Sock.close s) $ \(fastPort, _, _) ->
           bracket (startMockUdpUpstream dict upSec slowHits False 150_000 "slow-ok") (\(_, s, a) -> cancel a >> Sock.close s) $ \(slowPort, _, _) -> do
             let hcPassive = HealthCheckConfig False 1000 500 2 2 2 10000
-                udFast = UpstreamDef (TargetId "fast-153") "127.0.0.1" fastPort TransportUDP (Just upSec) 2000 0 1 2 Nothing hcPassive Nothing
-                udSlow = UpstreamDef (TargetId "slow-153") "127.0.0.1" slowPort TransportUDP (Just upSec) 2000 0 1 2 Nothing hcPassive Nothing
+                udFast = UpstreamDef (TargetId "fast-153") "127.0.0.1" fastPort TransportUDP (Just upSec) 2000 0 1 2 Nothing hcPassive Nothing Nothing
+                udSlow = UpstreamDef (TargetId "slow-153") "127.0.0.1" slowPort TransportUDP (Just upSec) 2000 0 1 2 Nothing hcPassive Nothing Nothing
                 upMap = Map.fromList [(udId udFast, udFast), (udId udSlow, udSlow)]
             tel <- newNoopTelemetry
             mgr <- newUpstreamPoolManager [udFast, udSlow]
@@ -5853,7 +5849,7 @@ liveIntegrationTests dict =
         udpHits <- newTVarIO (0 :: Int)
         let udpSec = SharedSecret "leak-154-udp-sec"
         bracket (startMockUdpUpstream dict udpSec udpHits False 0 "udp-ok") (\(_, s, a) -> cancel a >> Sock.close s) $ \(upPort, _, _) -> do
-          let ud = UpstreamDef (TargetId "udp-154") "127.0.0.1" upPort TransportUDP (Just udpSec) 2000 0 1 1 Nothing defaultHealthCheckConfig Nothing
+          let ud = UpstreamDef (TargetId "udp-154") "127.0.0.1" upPort TransportUDP (Just udpSec) 2000 0 1 1 Nothing defaultHealthCheckConfig Nothing Nothing
           mgr <- newUpstreamPoolManager [ud]
           ( do
               replicateM_ 300 $ do
@@ -5872,7 +5868,7 @@ liveIntegrationTests dict =
         tcpHits <- newTVarIO (0 :: Int)
         let tcpSec = SharedSecret "leak-154-tcp-sec"
         bracket (startMockTcpUpstream dict tcpSec tcpHits "tcp-ok") (\(_, s, a) -> cancel a >> Sock.close s) $ \(tcpPort, _, _) -> do
-          let ud = UpstreamDef (TargetId "tcp-154") "127.0.0.1" tcpPort TransportTCP (Just tcpSec) 2000 0 1 1 Nothing defaultHealthCheckConfig Nothing
+          let ud = UpstreamDef (TargetId "tcp-154") "127.0.0.1" tcpPort TransportTCP (Just tcpSec) 2000 0 1 1 Nothing defaultHealthCheckConfig Nothing Nothing
           mgr <- newUpstreamPoolManager [ud]
           ( do
               replicateM_ 300 $ do
@@ -5902,7 +5898,7 @@ liveIntegrationTests dict =
     , testCase "Issue #156: HealthTracker recordTargetOutcome does not resurrect removed targets and sync/stop serialize cleanly" $ do
         tel <- newNoopTelemetry
         let hcPassive = HealthCheckConfig False 1000 500 2 2 1 10000
-            ud1 = UpstreamDef (TargetId "up-156") "127.0.0.1" 18129 TransportUDP (Just (SharedSecret "sec")) 500 0 1 1 Nothing hcPassive Nothing
+            ud1 = UpstreamDef (TargetId "up-156") "127.0.0.1" 18129 TransportUDP (Just (SharedSecret "sec")) 500 0 1 1 Nothing hcPassive Nothing Nothing
         mgr <- newUpstreamPoolManager [ud1]
         ht <- startHealthTracker dict mgr tel [ud1]
         -- Remove up-156 via reload
@@ -5948,7 +5944,7 @@ liveIntegrationTests dict =
     , testCase "Issue #162: reloadServer rejected after stopServer and syncUpstreamPools is no-op after close" $ do
         -- 1. UpstreamPoolManager: sync after close must be a no-op with 0 slots
         let hcOff = HealthCheckConfig False 1000 500 2 2 1 10000
-            ud = UpstreamDef (TargetId "up-162") "127.0.0.1" 18129 TransportUDP (Just (SharedSecret "sec")) 500 0 1 1 Nothing hcOff Nothing
+            ud = UpstreamDef (TargetId "up-162") "127.0.0.1" 18129 TransportUDP (Just (SharedSecret "sec")) 500 0 1 1 Nothing hcOff Nothing Nothing
         mgr <- newUpstreamPoolManager [ud]
         closeUpstreamPoolManager mgr
         syncUpstreamPools mgr [ud]
@@ -6011,6 +6007,208 @@ liveIntegrationTests dict =
               `finally` atomically (modifyTVar' cleaned (+ 1))
         waitUntil 2000 (fmap (== n) (readTVarIO cleaned))
         readTVarIO cleaned >>= (@?= n)
+    , testCase "Issue #109: RFC 7930 >4096B TCP/RadSec framing, per-listener caps, and Protocol-Error (Code 52) replies" $ do
+        -- 1. Config defaults, YAML parsing, and UDP 4096B cap enforcement
+        secMaxStreamPacketLength defaultSecurityConfig @?= 65535
+        secEnableProtocolError defaultSecurityConfig @?= True
+        let mkRfc7930Yaml lTransport lMax uTransport uMax secMax peFlag =
+              BS8.unlines
+                [ "listeners:"
+                , "  - name: l1"
+                , "    host: 127.0.0.1"
+                , "    port: 1812"
+                , "    transport: " <> lTransport
+                , "    role: auth"
+                , lMax
+                , "clients:"
+                , "  - id: c1"
+                , "    address: 127.0.0.1/32"
+                , "    secret: rfc7930-test-secret"
+                , "upstreams:"
+                , "  - id: u1"
+                , "    host: 127.0.0.1"
+                , "    port: 1812"
+                , "    transport: " <> uTransport
+                , "    secret: rfc7930-up-secret"
+                , uMax
+                , "security:"
+                , "  max_stream_packet_length: " <> secMax
+                , "  enable_protocol_error: " <> peFlag
+                , "routes:"
+                , "  - name: r1"
+                , "    match: { packet_codes: [access-request, protocol-error] }"
+                , "    action: { type: accept }"
+                ]
+        cfgOk <- either (assertFailure . T.unpack) pure (parseConfigYaml (mkRfc7930Yaml "tcp" "    max_packet_length: 16384" "tcp" "    max_packet_length: 32768" "20000" "false"))
+        validateConfig cfgOk @?= Right ()
+        secMaxStreamPacketLength (cfgSecurity cfgOk) @?= 20000
+        secEnableProtocolError (cfgSecurity cfgOk) @?= False
+        assertBool "UDP listener >4096 rejected" (either (const True) (const False) (parseConfigYaml (mkRfc7930Yaml "udp" "    max_packet_length: 8192" "tcp" "" "65535" "true") >>= validateConfig))
+        assertBool "UDP upstream >4096 rejected" (either (const True) (const False) (parseConfigYaml (mkRfc7930Yaml "tcp" "" "udp" "    max_packet_length: 8192" "65535" "true") >>= validateConfig))
+        assertBool "Stream max_packet_length <4096 rejected" (either (const True) (const False) (parseConfigYaml (mkRfc7930Yaml "tcp" "    max_packet_length: 2048" "tcp" "" "65535" "true") >>= validateConfig))
+        assertBool "security.max_stream_packet_length >65535 rejected" (either (const True) (const False) (parseConfigYaml (mkRfc7930Yaml "tcp" "" "tcp" "" "70000" "true") >>= validateConfig))
+
+        -- 2. Live >4096B TCP & RadSec proxy round-trip + Protocol-Error (601 & 404) + UDP 4096B cap
+        withSystemTempDirectory "airdash-109-rfc7930" $ \tmpDir -> do
+          let srvCert = tmpDir </> "srv.crt"
+              srvKey = tmpDir </> "srv.key"
+          callProcess
+            "openssl"
+            [ "req"
+            , "-x509"
+            , "-newkey"
+            , "rsa:2048"
+            , "-nodes"
+            , "-keyout"
+            , srvKey
+            , "-out"
+            , srvCert
+            , "-days"
+            , "1"
+            , "-subj"
+            , "/CN=127.0.0.1"
+            ]
+          let upSec = SharedSecret "up-rfc7930-secret"
+              cliSec = SharedSecret "cli-rfc7930-secret"
+              bigRespAvps = replicate 42 (RawAvp 18 (BS.replicate 200 0x52)) -- ~8500B > 4096B
+              hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Stream}
+          aiUp <- resolveAddrOne hints "127.0.0.1" "0"
+          bracket (Sock.openSocket aiUp) Sock.close $ \upListenSock -> do
+            Sock.setSocketOption upListenSock Sock.ReuseAddr 1
+            Sock.bind upListenSock (addrAddress aiUp)
+            Sock.listen upListenSock 16
+            upPort <- fromIntegral <$> Sock.socketPort upListenSock
+            let upAccept = do
+                  (cSock, _) <- Sock.accept upListenSock
+                  _ <- async $
+                    ( do
+                        bs <- socketToByteStream cSock "up-109"
+                        runStreamServerLoop bs $ \raw ->
+                          case decodePacketWithMaxLen maxStreamPacketLength raw of
+                            Left _ -> pure Nothing
+                            Right req -> do
+                              let psEcho = [a | a <- pktAvps req, avpType a == 33]
+                                  resp = finalizeResponse dict upSec (pktAuthenticator req) True (Packet AccessAccept (pktId req) (pktAuthenticator req) (bigRespAvps <> psEcho))
+                              pure (either (const Nothing) Just (encodePacketWithMaxLen maxStreamPacketLength resp))
+                    )
+                      `catch` (\(_ :: SomeException) -> Sock.close cSock `catch` (\(_ :: SomeException) -> pure ()))
+                  upAccept
+            withAsync upAccept $ \_ -> do
+              let srvTls = TlsConfig (Just srvCert) (Just srvKey) Nothing False False Nothing
+                  cliTls = TlsConfig Nothing Nothing Nothing False True (Just "127.0.0.1")
+                  cfg =
+                    AirdashConfig
+                      { cfgDictionaries = []
+                      , cfgListeners =
+                          [ ListenerConfig "tcp-big" "127.0.0.1" 0 TransportTCP RoleAuth Nothing Nothing Nothing
+                          , ListenerConfig "radsec-big" "127.0.0.1" 0 TransportRadSec RoleAuth (Just srvTls) Nothing Nothing
+                          , ListenerConfig "tcp-capped" "127.0.0.1" 0 TransportTCP RoleAuth Nothing Nothing (Just 4096)
+                          , ListenerConfig "udp-auth" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing
+                          ]
+                      , cfgClients =
+                          [ ClientDef (ClientId "c-109") "RFC 7930 NAS" "127.0.0.1/32" cliSec
+                          ]
+                      , cfgUpstreams =
+                          [ UpstreamDef
+                              { udId = TargetId "up-tcp-big"
+                              , udHost = "127.0.0.1"
+                              , udPort = upPort
+                              , udTransport = TransportTCP
+                              , udSecret = Just upSec
+                              , udTimeoutMs = 3000
+                              , udRetries = 0
+                              , udMinPoolSize = 1
+                              , udMaxPoolSize = 4
+                              , udTls = Nothing
+                              , udStatusServerProbe = defaultHealthCheckConfig
+                              , udRetransmit = Nothing
+                              , udMaxPacketLength = Nothing
+                              }
+                          ]
+                      , cfgBackends = []
+                      , cfgRoutes =
+                          [ RouteConfig
+                              "fwd-big"
+                              (RouteMatchConfig Nothing Nothing Nothing Nothing [] Map.empty)
+                              []
+                              (ActionForward (ForwardActionConfig [TargetId "up-tcp-big"] (RpcPrimaryOnly Nothing) AmcFromPrimary PdcCancelRemaining False False False))
+                          ]
+                      , cfgDedup = DedupConfig 4 5 64
+                      , cfgStatePin = StatePinConfig 4 60 64
+                      , cfgSecurity =
+                          defaultSecurityConfig
+                            { secMaxStreamPacketLength = 65535
+                            , secEnableProtocolError = True
+                            }
+                      , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = False}
+                      }
+              eSrv <- runServerFromConfig cfg
+              srv <- either (assertFailure . T.unpack) pure eSrv
+              flip finally (stopServer srv) $ do
+                let tcpBigPort = serverBoundPorts srv Map.! "tcp-big"
+                    radBigPort = serverBoundPorts srv Map.! "radsec-big"
+                    tcpCapPort = serverBoundPorts srv Map.! "tcp-capped"
+                    udpPort = serverBoundPorts srv Map.! "udp-auth"
+                    bigReqAttrs = ("User-Name", "big-user") : replicate 30 ("Reply-Message", T.replicate 200 "Q") -- ~6100B request
+
+                -- 2a. >4096B request + >8000B response round-trips over TCP
+                rTcp <-
+                  sendClientRequest dict (ClientTarget "127.0.0.1" tcpBigPort cliSec TransportTCP Nothing) (singleShotPolicy 4000) (Just 1) True AccessRequest bigReqAttrs (\_ _ -> pure ())
+                    >>= either (assertFailure . ("TCP >4096B failed: " <>) . T.unpack) pure
+                pktCode (cerResponse rTcp) @?= AccessAccept
+                cerResponseAuthValid rTcp @?= True
+                cerMessageAuthValid rTcp @?= Just True
+                tcpRespWire <- either (assertFailure . show) pure (encodePacketWithMaxLen maxStreamPacketLength (cerResponse rTcp))
+                assertBool ("Expected TCP response > 8000B, got " <> show (BS.length tcpRespWire)) (BS.length tcpRespWire > 8000)
+
+                -- 2b. >4096B request + >8000B response round-trips over RadSec
+                rRad <-
+                  sendClientRequest dict (ClientTarget "127.0.0.1" radBigPort cliSec TransportRadSec (Just cliTls)) (singleShotPolicy 4000) (Just 2) True AccessRequest bigReqAttrs (\_ _ -> pure ())
+                    >>= either (assertFailure . ("RadSec >4096B failed: " <>) . T.unpack) pure
+                pktCode (cerResponse rRad) @?= AccessAccept
+                cerResponseAuthValid rRad @?= True
+                cerMessageAuthValid rRad @?= Just True
+                radRespWire <- either (assertFailure . show) pure (encodePacketWithMaxLen maxStreamPacketLength (cerResponse rRad))
+                assertBool ("Expected RadSec response > 8000B, got " <> show (BS.length radRespWire)) (BS.length radRespWire > 8000)
+
+                -- 2c. Per-listener capped TCP (4096B) receiving 8500B upstream reply emits Protocol-Error (601 Response-Too-Big)
+                rCap <-
+                  sendClientRequest dict (ClientTarget "127.0.0.1" tcpCapPort cliSec TransportTCP Nothing) (singleShotPolicy 4000) (Just 3) True AccessRequest [("User-Name", "cap-user")] (\_ _ -> pure ())
+                    >>= either (assertFailure . ("TCP capped Protocol-Error failed: " <>) . T.unpack) pure
+                pktCode (cerResponse rCap) @?= ProtocolError
+                cerResponseAuthValid rCap @?= True
+                cerResponseCodeValid rCap @?= True
+                cerMessageAuthValid rCap @?= Just True
+                assertBool "Message-Authenticator placed first on Protocol-Error (601)" (isMessageAuthenticatorFirst dict (cerResponse rCap))
+                getAttrByName dict "Original-Packet-Code" (cerResponse rCap) @?= Right (Just (ValWord32 1))
+                getAttrByName dict "Error-Cause" (cerResponse rCap) @?= Right (Just (ValWord32 601))
+
+                -- 2d. Authenticated Accounting-Request on RoleAuth TCP & RadSec listeners emits Protocol-Error (404 Invalid-Request)
+                rDisallowedTcp <-
+                  sendClientRequest dict (ClientTarget "127.0.0.1" tcpBigPort cliSec TransportTCP Nothing) (singleShotPolicy 4000) (Just 4) True AccountingRequest [("User-Name", "acct-on-auth"), ("Acct-Status-Type", "1")] (\_ _ -> pure ())
+                    >>= either (assertFailure . ("TCP disallowed role Protocol-Error failed: " <>) . T.unpack) pure
+                pktCode (cerResponse rDisallowedTcp) @?= ProtocolError
+                cerResponseAuthValid rDisallowedTcp @?= True
+                cerMessageAuthValid rDisallowedTcp @?= Just True
+                getAttrByName dict "Original-Packet-Code" (cerResponse rDisallowedTcp) @?= Right (Just (ValWord32 4))
+                getAttrByName dict "Error-Cause" (cerResponse rDisallowedTcp) @?= Right (Just (ValWord32 404))
+
+                rDisallowedRad <-
+                  sendClientRequest dict (ClientTarget "127.0.0.1" radBigPort cliSec TransportRadSec (Just cliTls)) (singleShotPolicy 4000) (Just 5) True AccountingRequest [("User-Name", "acct-on-auth"), ("Acct-Status-Type", "1")] (\_ _ -> pure ())
+                    >>= either (assertFailure . ("RadSec disallowed role Protocol-Error failed: " <>) . T.unpack) pure
+                pktCode (cerResponse rDisallowedRad) @?= ProtocolError
+                getAttrByName dict "Original-Packet-Code" (cerResponse rDisallowedRad) @?= Right (Just (ValWord32 4))
+                getAttrByName dict "Error-Cause" (cerResponse rDisallowedRad) @?= Right (Just (ValWord32 404))
+
+                -- 2e. Unauthenticated Accounting-Request on TCP RoleAuth is silently dropped (no Protocol-Error oracle)
+                eUnauth <- sendClientRequest dict (ClientTarget "127.0.0.1" tcpBigPort (SharedSecret "wrong-secret") TransportTCP Nothing) (singleShotPolicy 250) (Just 6) True AccountingRequest [("User-Name", "bad"), ("Acct-Status-Type", "1")] (\_ _ -> pure ())
+                assertBool "Unauthenticated disallowed packet must be silently dropped" (either (const True) (const False) eUnauth)
+
+                -- 2f. UDP listener drops oversized 8500B upstream response and disallowed role packets (never emits Protocol-Error on UDP)
+                eUdpBig <- sendClientRequest dict (ClientTarget "127.0.0.1" udpPort cliSec TransportUDP Nothing) (singleShotPolicy 250) (Just 7) True AccessRequest [("User-Name", "udp-big")] (\_ _ -> pure ())
+                assertBool "UDP must drop >4096B response without sending Protocol-Error" (either (const True) (const False) eUdpBig)
+                eUdpDisallowed <- sendClientRequest dict (ClientTarget "127.0.0.1" udpPort cliSec TransportUDP Nothing) (singleShotPolicy 250) (Just 8) True AccountingRequest [("User-Name", "udp-acct"), ("Acct-Status-Type", "1")] (\_ _ -> pure ())
+                assertBool "UDP must silently drop disallowed role packet without Protocol-Error" (either (const True) (const False) eUdpDisallowed)
     ]
   where
     sendUdpOnceMaybe _ port wire =

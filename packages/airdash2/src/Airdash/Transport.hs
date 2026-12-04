@@ -14,10 +14,12 @@ module Airdash.Transport
   , UpstreamPoolManager
   , newUpstreamPoolManager
   , newUpstreamPoolManagerWithDropHook
+  , newUpstreamPoolManagerWithConfig
   , closeUpstreamPoolManager
   , syncUpstreamPools
   , buildUpstreamTlsMap
   , syncUpstreamPoolsWithTls
+  , syncUpstreamPoolsWithConfig
   , sendToUpstream
   , sendToUpstreamWithRetransmit
   , upstreamPoolSlotCount
@@ -34,9 +36,9 @@ import Network.Radius'.Crypto (verifyResponseAuth)
 import Network.Radius'.Types (Packet (..), PacketId)
 import Network.TLS qualified as TLS
 import Airdash.Retransmit (RetransmitPolicy)
-import Airdash.Transport.RadSec (buildClientTlsParams, newRadSecClientPoolDynamicWithDropHook)
+import Airdash.Transport.RadSec (buildClientTlsParams, newRadSecClientPoolDynamicWithMaxLen)
 import Airdash.Transport.Stream
-import Airdash.Transport.TCP (newTcpClientPoolWithDropHook)
+import Airdash.Transport.TCP (newTcpClientPoolWithMaxLen)
 import Airdash.Transport.UDP
 import Airdash.Types
 
@@ -55,6 +57,7 @@ poolDef (PoolRadSec d _ _) = d
 data UpstreamPoolManager = UpstreamPoolManager
   { upmPools :: !(TVar (Map TargetId UpstreamPool))
   , upmOnDrop :: !(TargetId -> Text -> IO ())
+  , upmSecurity :: !(TVar SecurityConfig)
   , upmClosed :: !(TVar Bool)
   , upmLock :: !(MVar ())
   }
@@ -67,16 +70,23 @@ newUpstreamPoolManager = newUpstreamPoolManagerWithDropHook (\_ _ -> pure ())
 -- an upstream pool reader drops an unsolicited/late (@"unmatched_id"@) or
 -- undecodable (@"malformed"@) reply.
 newUpstreamPoolManagerWithDropHook :: (TargetId -> Text -> IO ()) -> [UpstreamDef] -> IO UpstreamPoolManager
-newUpstreamPoolManagerWithDropHook onDrop defs = mask_ $ do
+newUpstreamPoolManagerWithDropHook onDrop =
+  newUpstreamPoolManagerWithConfig defaultSecurityConfig onDrop
+
+-- | Like 'newUpstreamPoolManagerWithDropHook', applying the given 't:SecurityConfig'
+-- (such as @secMaxStreamPacketLength@) when opening TCP and RadSec pools.
+newUpstreamPoolManagerWithConfig :: SecurityConfig -> (TargetId -> Text -> IO ()) -> [UpstreamDef] -> IO UpstreamPoolManager
+newUpstreamPoolManagerWithConfig secCfg onDrop defs = mask_ $ do
   pairs <- openAll [] defs
   var <- newTVarIO (Map.fromList pairs)
+  secVar <- newTVarIO secCfg
   closedVar <- newTVarIO False
   lock <- newMVar ()
-  pure UpstreamPoolManager {upmPools = var, upmOnDrop = onDrop, upmClosed = closedVar, upmLock = lock}
+  pure UpstreamPoolManager {upmPools = var, upmOnDrop = onDrop, upmSecurity = secVar, upmClosed = closedVar, upmLock = lock}
   where
     openAll acc [] = pure (reverse acc)
     openAll acc (d : rest) = do
-      p <- openPoolWithTls onDrop Map.empty d `onException` mapM_ (closePool . snd) acc
+      p <- openPoolWithTls secCfg onDrop Map.empty d `onException` mapM_ (closePool . snd) acc
       openAll ((udId d, p) : acc) rest
 
 -- | Eagerly build and validate 'TLS.ClientParams' for all RadSec upstreams.
@@ -94,19 +104,20 @@ buildUpstreamTlsMap = go Map.empty
             Left err -> pure (Left ("RadSec upstream " <> unTargetId (udId ud) <> ": " <> err))
             Right params -> go (Map.insert (udId ud) params acc) rest
 
-openPoolWithTls :: (TargetId -> Text -> IO ()) -> Map TargetId TLS.ClientParams -> UpstreamDef -> IO UpstreamPool
-openPoolWithTls onDrop tlsMap ud =
+openPoolWithTls :: SecurityConfig -> (TargetId -> Text -> IO ()) -> Map TargetId TLS.ClientParams -> UpstreamDef -> IO UpstreamPool
+openPoolWithTls secCfg onDrop tlsMap ud =
   let dropFor = onDrop (udId ud)
+      maxLen = effectiveUpstreamMaxPacketLen secCfg ud
    in case udTransport ud of
         TransportUDP -> PoolUDP ud <$> newUdpClientPoolWithDropHook (udHost ud) (udPort ud) (udMaxPoolSize ud) dropFor
-        TransportTCP -> PoolTCP ud <$> newTcpClientPoolWithDropHook (udHost ud) (udPort ud) (udMaxPoolSize ud) dropFor
+        TransportTCP -> PoolTCP ud <$> newTcpClientPoolWithMaxLen (udHost ud) (udPort ud) (udMaxPoolSize ud) maxLen dropFor
         TransportRadSec -> do
           eParams <-
             case Map.lookup (udId ud) tlsMap of
               Just p -> pure (Right p)
               Nothing -> buildClientTlsParams (udHost ud) (udPort ud) (udTls ud)
           tlsVar <- newTVarIO eParams
-          pool <- newRadSecClientPoolDynamicWithDropHook (udHost ud) (udPort ud) (udMaxPoolSize ud) tlsVar dropFor
+          pool <- newRadSecClientPoolDynamicWithMaxLen (udHost ud) (udPort ud) (udMaxPoolSize ud) maxLen tlsVar dropFor
           pure (PoolRadSec ud tlsVar pool)
 
 closePool :: UpstreamPool -> IO ()
@@ -139,15 +150,30 @@ syncUpstreamPoolsWithTls ::
   [UpstreamDef] ->
   Map TargetId TLS.ClientParams ->
   IO ()
-syncUpstreamPoolsWithTls mgr newDefs tlsMap =
+syncUpstreamPoolsWithTls mgr newDefs tlsMap = do
+  secCfg <- readTVarIO (upmSecurity mgr)
+  syncUpstreamPoolsWithConfig mgr secCfg newDefs tlsMap
+
+-- | Like 'syncUpstreamPoolsWithTls', also updating the 't:SecurityConfig' used
+-- to compute effective RFC 7930 stream packet length caps on TCP/RadSec pools.
+syncUpstreamPoolsWithConfig ::
+  UpstreamPoolManager ->
+  SecurityConfig ->
+  [UpstreamDef] ->
+  Map TargetId TLS.ClientParams ->
+  IO ()
+syncUpstreamPoolsWithConfig mgr newSecCfg newDefs tlsMap =
   withMVar (upmLock mgr) $ \_ -> mask_ $ do
     closed <- readTVarIO (upmClosed mgr)
     unless closed $ do
       let var = upmPools mgr
           onDrop = upmOnDrop mgr
       oldMap <- readTVarIO var
+      oldSecCfg <- readTVarIO (upmSecurity mgr)
       let newDefMap = Map.fromList [(udId d, d) | d <- newDefs]
           removed = Map.elems (Map.difference oldMap newDefMap)
+          sameMaxLen oldD d =
+            effectiveUpstreamMaxPacketLen oldSecCfg oldD == effectiveUpstreamMaxPacketLen newSecCfg d
           reconcile _ accRebuilt accReplaced [] =
             pure (reverse accRebuilt, reverse accReplaced)
           reconcile accOpened accRebuilt accReplaced (d : rest) =
@@ -156,23 +182,26 @@ syncUpstreamPoolsWithTls mgr newDefs tlsMap =
                 | udTransport d == TransportRadSec
                     && udHost oldD == udHost d
                     && udPort oldD == udPort d
-                    && udMaxPoolSize oldD == udMaxPoolSize d -> do
+                    && udMaxPoolSize oldD == udMaxPoolSize d
+                    && sameMaxLen oldD d -> do
                     case Map.lookup (udId d) tlsMap of
                       Just newParams -> do
                         atomically (writeTVar tlsVar (Right newParams))
                         retireStreamPoolSlots pool
                       Nothing -> pure ()
                     reconcile accOpened ((udId d, PoolRadSec d tlsVar pool) : accRebuilt) accReplaced rest
-              Just existing | poolDef existing == d ->
+              Just existing | poolDef existing == d && sameMaxLen (poolDef existing) d ->
                 reconcile accOpened ((udId d, existing) : accRebuilt) accReplaced rest
               Just existing -> do
-                newPool <- openPoolWithTls onDrop tlsMap d `onException` mapM_ closePool accOpened
+                newPool <- openPoolWithTls newSecCfg onDrop tlsMap d `onException` mapM_ closePool accOpened
                 reconcile (newPool : accOpened) ((udId d, newPool) : accRebuilt) (existing : accReplaced) rest
               Nothing -> do
-                newPool <- openPoolWithTls onDrop tlsMap d `onException` mapM_ closePool accOpened
+                newPool <- openPoolWithTls newSecCfg onDrop tlsMap d `onException` mapM_ closePool accOpened
                 reconcile (newPool : accOpened) ((udId d, newPool) : accRebuilt) accReplaced rest
       (rebuilt, replaced) <- reconcile [] [] [] newDefs
-      atomically $ writeTVar var (Map.fromList rebuilt)
+      atomically $ do
+        writeTVar (upmSecurity mgr) newSecCfg
+        writeTVar var (Map.fromList rebuilt)
       mapM_ closePool (removed <> replaced)
 
 -- | Send a single-shot request to the named upstream target with a millisecond timeout,

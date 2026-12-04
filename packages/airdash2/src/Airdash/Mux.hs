@@ -52,7 +52,7 @@ import Network.Radius'.Attribute (getAttrByName, setAttrByName)
 import Network.Radius'.Crypto
 import Network.Radius'.NAI (formatNai, parseNai, stripDecoration)
 import Network.Radius'.Types
-import Network.Radius'.Wire (encodePacketStrict)
+import Network.Radius'.Wire (encodePacketWithMaxLen, maxAvpValueLength, maxPacketLength, maxStreamPacketLength)
 import Text.Printf (printf)
 import Airdash.Auth.Backend (AuthBackendDriver (..), BackendRegistry, withBackend)
 import Airdash.Mux.ChallengePin (ChallengePinCache, insertChallengePinForClient, lookupChallengePinForClient)
@@ -342,10 +342,38 @@ realizeDecision dict upMap mr ctx spanCtx req decision = do
       cidTxt = unClientId (cdId (rcClient ctx))
       reqCodeTxt = packetCodeMetricLabel (pktCode req)
       reqAuth = pktAuthenticator req
+      isStream = rcTransport ctx /= TransportUDP
+      maxTransportLen = if isStream then maxStreamPacketLength else maxPacketLength
       needMa =
         hasMessageAuthenticator dict req
           || secRequireMessageAuthenticator secCfg
           || secRequireMessageAuthenticatorAll secCfg
+      handleOversized wireLen =
+        if isStream && secEnableProtocolError secCfg
+          then do
+            recordCounter (mrTelemetry mr) "airdash.packets.oversized_response" 1 []
+            recordCounter (mrTelemetry mr) "airdash.packets.protocol_error" 1 [("client", cidTxt), ("error_cause", "601")]
+            emitLog (mrTelemetry mr) (Just spanCtx) LogWarn ("Outbound response exceeded stream limit (" <> T.pack (show wireLen) <> " bytes); returning RFC 7930 Protocol-Error (601)") []
+            pure (Just (buildProtocolError dict secret req 601 []))
+          else do
+            emitLog (mrTelemetry mr) (Just spanCtx) LogError ("Outbound response exceeded " <> T.pack (show maxTransportLen) <> "-byte limit (" <> T.pack (show wireLen) <> " bytes)") []
+            recordCounter (mrTelemetry mr) "airdash.packets.oversized_response" 1 []
+            recordCounter (mrTelemetry mr) "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
+            pure Nothing
+      safeFinalizeResp code avps =
+        if any (\a -> BS.length (avpValue a) > maxAvpValueLength) avps
+          then do
+            emitLog (mrTelemetry mr) (Just spanCtx) LogError "Outbound response contains AVP exceeding 253 bytes" []
+            recordCounter (mrTelemetry mr) "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "encode_error")]
+            pure Nothing
+          else
+            let rawPkt = Packet code (pktId req) reqAuth avps
+                willNeedMa = needMa || hasEapMessage dict rawPkt || code == ProtocolError || hasMessageAuthenticator dict rawPkt
+                withoutMaLen = sum [BS.length (avpValue a) + 2 | a <- avps, avpType a /= 80]
+                estLen = 20 + withoutMaLen + (if willNeedMa then 18 else 0)
+             in if estLen > maxTransportLen
+                  then handleOversized estLen
+                  else pure (Just (finalizeResponse dict secret reqAuth needMa rawPkt))
   mPkt <-
     case decision of
       DecisionDrop reason -> do
@@ -361,27 +389,22 @@ realizeDecision dict upMap mr ctx spanCtx req decision = do
                 CoARequest -> CoAAck
                 _ -> AccessAccept
             avpsWithPs = echoInboundProxyState dict req avps
-        pure (Just (finalizeResponse dict secret reqAuth needMa (Packet code (pktId req) reqAuth avpsWithPs)))
+        safeFinalizeResp code avpsWithPs
       DecisionReject avps -> do
         case pktCode req of
-          DisconnectRequest -> do
-            let avpsWithPs = echoInboundProxyState dict req avps
-            pure (Just (finalizeResponse dict secret reqAuth needMa (Packet DisconnectNak (pktId req) reqAuth avpsWithPs)))
-          CoARequest -> do
-            let avpsWithPs = echoInboundProxyState dict req avps
-            pure (Just (finalizeResponse dict secret reqAuth needMa (Packet CoANak (pktId req) reqAuth avpsWithPs)))
-          AccessRequest -> do
-            let avpsWithPs = echoInboundProxyState dict req avps
-            pure (Just (finalizeResponse dict secret reqAuth needMa (Packet AccessReject (pktId req) reqAuth avpsWithPs)))
+          DisconnectRequest ->
+            safeFinalizeResp DisconnectNak (echoInboundProxyState dict req avps)
+          CoARequest ->
+            safeFinalizeResp CoANak (echoInboundProxyState dict req avps)
+          AccessRequest ->
+            safeFinalizeResp AccessReject (echoInboundProxyState dict req avps)
           _ -> do
             -- Per RFC 2866, Accounting-Request has no reject reply code; drop silently.
             emitLog (mrTelemetry mr) (Just spanCtx) LogDebug ("Suppressed invalid reject reply for " <> reqCodeTxt) []
             recordCounter (mrTelemetry mr) "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "policy_reject")]
             pure Nothing
-      DecisionRespond customPkt -> do
-        let avpsWithPs = echoInboundProxyState dict req (pktAvps customPkt)
-            fixedPkt = customPkt {pktId = pktId req, pktAvps = avpsWithPs}
-        pure (Just (finalizeResponse dict secret reqAuth needMa fixedPkt))
+      DecisionRespond customPkt ->
+        safeFinalizeResp (pktCode customPkt) (echoInboundProxyState dict req (pktAvps customPkt))
       DecisionMux plan -> do
         eResp <- executeMux mr dict upMap ctx (Just spanCtx) plan
         case eResp of
@@ -394,12 +417,8 @@ realizeDecision dict upMap mr ctx spanCtx req decision = do
   case mPkt of
     Nothing -> pure Nothing
     Just resp ->
-      case encodePacketStrict resp of
-        Left (CodecPacketTooLong wireLen) -> do
-          emitLog (mrTelemetry mr) (Just spanCtx) LogError ("Outbound response exceeded 4096-byte RFC 2865 limit (" <> T.pack (show wireLen) <> " bytes)") []
-          recordCounter (mrTelemetry mr) "airdash.packets.oversized_response" 1 []
-          recordCounter (mrTelemetry mr) "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
-          pure Nothing
+      case encodePacketWithMaxLen maxTransportLen resp of
+        Left (CodecPacketTooLong wireLen) -> handleOversized wireLen
         Left err -> do
           emitLog (mrTelemetry mr) (Just spanCtx) LogError ("Outbound response failed wire encoding: " <> T.pack (show err)) []
           recordCounter (mrTelemetry mr) "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "encode_error")]

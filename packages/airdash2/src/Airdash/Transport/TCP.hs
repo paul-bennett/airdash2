@@ -16,6 +16,7 @@ module Airdash.Transport.TCP
   , openTcpByteStreamWithTimeout
   , newTcpClientPool
   , newTcpClientPoolWithDropHook
+  , newTcpClientPoolWithMaxLen
   ) where
 
 import Control.Concurrent (threadDelay)
@@ -167,7 +168,7 @@ startTcpListenerWithLimits host port getLimits onPacket = do
                                   ( restoreChild $ do
                                       Sock.setSocketOption connSock Sock.NoDelay 1
                                       bs <- socketToByteStream connSock (paHost peer <> ":" <> T.pack (show (paPort peer)))
-                                      runStreamServerLoopWithDrain (sllReadTimeoutMs limits) (sllWriteTimeoutMs limits) (sllShutdown limits) bs (onPacket peer)
+                                      runStreamServerLoopWithOptions (sllMaxPacketLength limits) (sllReadTimeoutMs limits) (sllWriteTimeoutMs limits) (sllShutdown limits) bs (onPacket peer)
                                   )
                                     `catchSync` (\_ -> closeQuietly connSock)
                                     `finally` do
@@ -215,3 +216,9 @@ newTcpClientPool host port maxSlots =
 newTcpClientPoolWithDropHook :: String -> Int -> Int -> (Text -> IO ()) -> IO StreamClientPool
 newTcpClientPoolWithDropHook host port maxSlots onDrop =
   newStreamClientPoolWithDropHook maxSlots onDrop (openTcpByteStream host port)
+
+-- | Like 'newTcpClientPoolWithDropHook', enforcing an explicit RFC 7930
+-- maximum packet length (clamped to @[4096..65535]@).
+newTcpClientPoolWithMaxLen :: String -> Int -> Int -> Int -> (Text -> IO ()) -> IO StreamClientPool
+newTcpClientPoolWithMaxLen host port maxSlots maxPktLen onDrop =
+  newStreamClientPoolWithMaxLen maxSlots maxPktLen onDrop (openTcpByteStream host port)

@@ -28,6 +28,7 @@ module Airdash.Transport.RadSec
   , newRadSecClientPool
   , newRadSecClientPoolDynamic
   , newRadSecClientPoolDynamicWithDropHook
+  , newRadSecClientPoolDynamicWithMaxLen
   ) where
 
 import Control.Concurrent (threadDelay)
@@ -595,7 +596,7 @@ startRadSecListenerDynamic host port tlsParamsVar getLimits onPacket = do
                                           tlsParams
                                           connSock
                                           (paHost peer <> ":" <> T.pack (show (paPort peer)))
-                                      runStreamServerLoopWithDrain (sllReadTimeoutMs limits) (sllWriteTimeoutMs limits) (sllShutdown limits) bs (onPacket peer)
+                                      runStreamServerLoopWithOptions (sllMaxPacketLength limits) (sllReadTimeoutMs limits) (sllWriteTimeoutMs limits) (sllShutdown limits) bs (onPacket peer)
                                   )
                                     `catchSync` (\_ -> closeQuietly connSock)
                                     `finally` do
@@ -644,7 +645,20 @@ newRadSecClientPoolDynamicWithDropHook ::
   (Text -> IO ()) ->
   IO StreamClientPool
 newRadSecClientPoolDynamicWithDropHook host port maxSlots tlsParamsVar onDrop =
-  newStreamClientPoolWithDropHook maxSlots onDrop $ mask $ \restore -> do
+  newRadSecClientPoolDynamicWithMaxLen host port maxSlots 65535 tlsParamsVar onDrop
+
+-- | Like 'newRadSecClientPoolDynamicWithDropHook', enforcing an explicit RFC 7930
+-- maximum packet length (clamped to @[4096..65535]@).
+newRadSecClientPoolDynamicWithMaxLen ::
+  String ->
+  Int ->
+  Int ->
+  Int ->
+  TVar (Either Text TLS.ClientParams) ->
+  (Text -> IO ()) ->
+  IO StreamClientPool
+newRadSecClientPoolDynamicWithMaxLen host port maxSlots maxPktLen tlsParamsVar onDrop =
+  newStreamClientPoolWithMaxLen maxSlots maxPktLen onDrop $ mask $ \restore -> do
     eParams <- readTVarIO tlsParamsVar
     case eParams of
       Left err -> pure (Left err)

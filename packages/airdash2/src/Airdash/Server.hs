@@ -69,7 +69,7 @@ import Network.Radius'.Attribute (getAttrByName, getAttrsByName, setAttrByName)
 import Network.Radius'.Crypto
 import Network.Radius'.NAI (naiRoutingRealm, normalizeNai, parseNai)
 import Network.Radius'.Types
-import Network.Radius'.Wire (decodePacket, encodePacketStrict)
+import Network.Radius'.Wire (decodePacketWithMaxLen, encodePacketWithMaxLen, maxStreamPacketLength)
 import Network.Socket (Socket)
 import Network.Socket qualified as Sock
 import Network.Socket.ByteString qualified as SB
@@ -269,7 +269,8 @@ startServerWithDict dict cfg mCustomPolicy runner =
         pinCache <- newChallengePinCacheBounded (spShards (cfgStatePin cfg)) (spTtlSeconds (cfgStatePin cfg)) (spMaxEntriesPerShard (cfgStatePin cfg))
         bracketOnError (startTelemetry (cfgTelemetry cfg)) shutdownTelemetry $ \tel ->
           bracketOnError
-            ( newUpstreamPoolManagerWithDropHook
+            ( newUpstreamPoolManagerWithConfig
+                (cfgSecurity cfg)
                 (\tid reason -> recordCounter tel "airdash.upstream.packets_dropped" 1 [("target", unTargetId tid), ("reason", reason)])
                 (cfgUpstreams cfg)
             )
@@ -493,7 +494,7 @@ reloadServerLocked srv newCfg = do
                                 atomically $ mapM_ (uncurry writeTVar) srvTlsUpdates
                                 replaceBackendRegistry (srvBackends srv) newBackendsMap
                                 setMuxSecurity (srvMux srv) (cfgSecurity newCfg)
-                                syncUpstreamPoolsWithTls (srvPoolMgr srv) (cfgUpstreams newCfg) cliTlsMap
+                                syncUpstreamPoolsWithConfig (srvPoolMgr srv) (cfgSecurity newCfg) (cfgUpstreams newCfg) cliTlsMap
                                 syncHealthTracker (srvHealth srv) (cfgUpstreams newCfg)
                                 flushDedup (srvDedup srv)
                                 let activeClientIds = Map.fromList [(cdId c, ()) | c <- cfgClients newCfg]
@@ -649,7 +650,7 @@ startOneListener ::
   ListenerConfig ->
   IO (Either Text (Int, Socket, Async (), Maybe (TVar TLS.ServerParams)))
 startOneListener store dedup muxRt reg tel inFlightVar udpInFlightVar shutdownVars@(drainingVar, _) trafficCtl runner lc =
-  let handler peer raw = handleRawPacket store dedup muxRt reg tel inFlightVar trafficCtl runner (lcTransport lc) (lcRole lc) peer raw
+  let handler peer raw = handleRawPacket store dedup muxRt reg tel inFlightVar trafficCtl runner lc peer raw
       transportLabel :: Text
       transportLabel =
         case lcTransport lc of
@@ -670,6 +671,7 @@ startOneListener store dedup muxRt reg tel inFlightVar udpInFlightVar shutdownVa
         rcfg <- readConfigStore store
         let sec = cfgSecurity (rcfgRaw rcfg)
             clients = cfgClients (rcfgRaw rcfg)
+            activeLc = maybe lc id (find (\l -> lcName l == lcName lc) (cfgListeners (rcfgRaw rcfg)))
         pure
           StreamListenerLimits
             { sllMaxConnections = secMaxTcpConnections sec
@@ -677,6 +679,7 @@ startOneListener store dedup muxRt reg tel inFlightVar udpInFlightVar shutdownVa
             , sllReadTimeoutMs = secStreamReadTimeoutMs sec
             , sllWriteTimeoutMs = secStreamWriteTimeoutMs sec
             , sllTlsHandshakeTimeoutMs = secTlsHandshakeTimeoutMs sec
+            , sllMaxPacketLength = effectiveListenerMaxPacketLen sec activeLc
             , sllIpv6Only = lcIpv6Only lc
             , sllShutdown = Just shutdownVars
             , sllAllowPeer = \peer -> do
@@ -846,12 +849,11 @@ handleRawPacket ::
   TVar Int ->
   TrafficControl ->
   PolicyRunner ->
-  TransportKind ->
-  ListenerRole ->
+  ListenerConfig ->
   PeerAddr ->
   ByteString ->
   IO (Maybe ByteString)
-handleRawPacket store dedup muxRt reg tel inFlightVar trafficCtl runner transport role peer raw = do
+handleRawPacket store dedup muxRt reg tel inFlightVar trafficCtl runner lc peer raw = do
   rcfg <- readConfigStore store
   let secCfg = cfgSecurity (rcfgRaw rcfg)
       maxInFlight = secMaxInFlightRequests secCfg
@@ -872,7 +874,7 @@ handleRawPacket store dedup muxRt reg tel inFlightVar trafficCtl runner transpor
       else
         ( do
             recordUpDownCounter tel "airdash.server.inflight_requests" 1 []
-            restore (handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner transport role peer raw)
+            restore (handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner lc peer raw)
               `finally` recordUpDownCounter tel "airdash.server.inflight_requests" (-1) []
         )
           `finally` atomically (modifyTVar' inFlightVar (\n -> max 0 (n - 1)))
@@ -891,15 +893,20 @@ handleRawPacketBody ::
   TelemetryHandle ->
   TrafficControl ->
   PolicyRunner ->
-  TransportKind ->
-  ListenerRole ->
+  ListenerConfig ->
   PeerAddr ->
   ByteString ->
   IO (Maybe (ByteString, Bool))
-handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner transport role peer raw = do
+handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner lc peer raw = do
   tStart <- getMonotonicTimeNSec
   let dict = rcfgDictionary rcfg
       clients = cfgClients (rcfgRaw rcfg)
+      secCfg = cfgSecurity (rcfgRaw rcfg)
+      transport = lcTransport lc
+      role = lcRole lc
+      activeLc = maybe lc id (find (\l -> lcName l == lcName lc) (cfgListeners (rcfgRaw rcfg)))
+      maxPktLen = effectiveListenerMaxPacketLen secCfg activeLc
+      allowProtocolError = transport /= TransportUDP && secEnableProtocolError secCfg
   case matchClient clients peer transport role of
     Nothing -> do
       recordCounter tel "airdash.packets.unknown_client" 1 [("transport", T.pack (show transport)), ("role", T.pack (show role))]
@@ -908,20 +915,43 @@ handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner transport role pe
     Just ctx -> do
       let cid = cdId (rcClient ctx)
           cidTxt = unClientId cid
-      withinRate <- allowClientPacket (tcRateLimiter trafficCtl) (cfgSecurity (rcfgRaw rcfg)) cid (paHost peer) tStart
+          secret = cdSecret (rcClient ctx)
+          isRequestAuthenticated pkt =
+            let authOk = verifyRequestAuth secret pkt
+                authForHmac =
+                  if usesZeroAuthRequestHash (pktCode pkt)
+                    then zeroAuthenticator
+                    else pktAuthenticator pkt
+                maOk =
+                  case validateStrictMessageAuthenticator dict secret authForHmac (secRequireMessageAuthenticator secCfg) (secRequireMessageAuthenticatorAll secCfg) (secLimitProxyState secCfg) pkt of
+                    Right () -> True
+                    Left _ -> False
+             in authOk && maOk
+      withinRate <- allowClientPacket (tcRateLimiter trafficCtl) secCfg cid (paHost peer) tStart
       if not withinRate
         then do
           recordCounter tel "airdash.packets.rate_limited" 1 [("client", cidTxt)]
           recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", "unknown"), ("reason", "rate_limited")]
           pure Nothing
-        else case decodePacket raw of
+        else case decodePacketWithMaxLen maxPktLen raw of
           Left _ -> do
             recordCounter tel "airdash.packets.malformed" 1 [("client", cidTxt)]
             recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", "unknown"), ("reason", "malformed")]
             pure Nothing
           Right pkt ->
-            let maxAvps = secMaxAvpsPerPacket (cfgSecurity (rcfgRaw rcfg))
+            let maxAvps = secMaxAvpsPerPacket secCfg
                 reqCodeTxt = packetCodeMetricLabel (pktCode pkt)
+                emitProtocolError spanCtx errorCause =
+                  let pePkt = buildProtocolError dict secret pkt errorCause []
+                   in case encodePacketWithMaxLen maxPktLen pePkt of
+                        Left _ -> pure Nothing
+                        Right encodedPe -> do
+                          recordCounter tel "airdash.packets.protocol_error" 1 [("client", cidTxt), ("error_cause", T.pack (show errorCause))]
+                          recordCounter tel "airdash.packets.sent" 1 [("client", cidTxt), ("code", packetCodeMetricLabel ProtocolError)]
+                          tEnd <- getMonotonicTimeNSec
+                          let latMs = if tEnd >= tStart then fromIntegral (tEnd - tStart) / 1_000_000.0 else 0.0
+                          emitAccessLog tel (cfgTelemetry (rcfgRaw rcfg)) dict ctx spanCtx pkt ProtocolError latMs Nothing
+                          pure (Just encodedPe)
              in if maxAvps > 0 && length (pktAvps pkt) > maxAvps
                   then do
                     recordCounter tel "airdash.packets.too_many_avps" 1 [("client", cidTxt)]
@@ -942,9 +972,14 @@ handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner transport role pe
               if not (isPacketAllowedForRole role (pktCode pkt))
                 then do
                   recordCounter tel "airdash.packets.invalid_code" 1 [("code", reqCodeTxt), ("role", T.pack (show role))]
-                  recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "invalid_code")]
-                  emitLog tel (Just spanCtx) LogDebug ("Discarded disallowed packet code " <> reqCodeTxt <> " on " <> T.pack (show role)) []
-                  pure Nothing
+                  if allowProtocolError && isRequestAuthenticated pkt
+                    then do
+                      emitLog tel (Just spanCtx) LogDebug ("Disallowed packet code " <> reqCodeTxt <> " on " <> T.pack (show role) <> "; returning RFC 7930 Protocol-Error (404)") []
+                      fmap (,False) <$> emitProtocolError spanCtx 404
+                    else do
+                      recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "invalid_code")]
+                      emitLog tel (Just spanCtx) LogDebug ("Discarded disallowed packet code " <> reqCodeTxt <> " on " <> T.pack (show role)) []
+                      pure Nothing
                 else
                   if pktCode pkt == StatusServer
                     then case handleStatusServer dict ctx pkt of
@@ -953,7 +988,7 @@ handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner transport role pe
                         recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "auth_failed")]
                         pure Nothing
                       Just replyPkt -> do
-                        case encodePacketStrict replyPkt of
+                        case encodePacketWithMaxLen maxPktLen replyPkt of
                           Left _ -> do
                             recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
                             pure Nothing
@@ -965,18 +1000,7 @@ handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner transport role pe
                             emitAccessLog tel (cfgTelemetry (rcfgRaw rcfg)) dict ctx spanCtx pkt (pktCode replyPkt) latMs Nothing
                             pure (Just (encoded, False))
                     else do
-                      let secCfg = cfgSecurity (rcfgRaw rcfg)
-                          secret = cdSecret (rcClient ctx)
-                          authOk = verifyRequestAuth secret pkt
-                          authForHmac =
-                            if usesZeroAuthRequestHash (pktCode pkt)
-                              then zeroAuthenticator
-                              else pktAuthenticator pkt
-                          maOk =
-                            case validateStrictMessageAuthenticator dict secret authForHmac (secRequireMessageAuthenticator secCfg) (secRequireMessageAuthenticatorAll secCfg) (secLimitProxyState secCfg) pkt of
-                              Right () -> True
-                              Left _ -> False
-                      if not (authOk && maOk)
+                      if not (isRequestAuthenticated pkt)
                         then do
                           recordCounter tel "airdash.packets.auth_failed" 1 [("client", cidTxt)]
                           recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "auth_failed")]
@@ -994,14 +1018,14 @@ handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner transport role pe
                                       setAttrByName dict "Error-Cause" (ValWord32 404) $
                                         Packet nakCode (pktId pkt) (pktAuthenticator pkt) (echoInboundProxyState dict pkt [])
                                   needNakMa = hasMessageAuthenticator dict pkt || secRequireMessageAuthenticatorAll secCfg
-                              case encodePacketStrict baseNak of
+                              case encodePacketWithMaxLen maxPktLen baseNak of
                                 Left _ -> do
                                   recordCounter tel "airdash.packets.oversized_response" 1 []
                                   recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
                                   pure Nothing
                                 Right _ -> do
                                   let signedNak = finalizeResponse dict secret (pktAuthenticator pkt) needNakMa baseNak
-                                  case encodePacketStrict signedNak of
+                                  case encodePacketWithMaxLen maxPktLen signedNak of
                                     Left _ -> do
                                       recordCounter tel "airdash.packets.oversized_response" 1 []
                                       recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
@@ -1020,14 +1044,14 @@ handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner transport role pe
                                       let rejAvps = echoInboundProxyState dict pkt [RawAvp 18 "RADIUS proxy loop detected"]
                                           needMa = hasMessageAuthenticator dict pkt || secRequireMessageAuthenticator secCfg || secRequireMessageAuthenticatorAll secCfg
                                           baseRej = Packet AccessReject (pktId pkt) (pktAuthenticator pkt) rejAvps
-                                      case encodePacketStrict baseRej of
+                                      case encodePacketWithMaxLen maxPktLen baseRej of
                                         Left _ -> do
                                           recordCounter tel "airdash.packets.oversized_response" 1 []
                                           recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
                                           pure Nothing
                                         Right _ -> do
                                           let rejPkt = finalizeResponse dict secret (pktAuthenticator pkt) needMa baseRej
-                                          case encodePacketStrict rejPkt of
+                                          case encodePacketWithMaxLen maxPktLen rejPkt of
                                             Left _ -> do
                                               recordCounter tel "airdash.packets.oversized_response" 1 []
                                               recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
@@ -1068,7 +1092,7 @@ handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner transport role pe
                                           recordCounter tel "airdash.dedup.cache_hit" 1 [("client", cidTxt), ("code", reqCodeTxt)]
                                           tEnd <- getMonotonicTimeNSec
                                           let latMs = if tEnd >= tStart then fromIntegral (tEnd - tStart) / 1_000_000.0 else 0.0
-                                              cachedCode = either (const (UnknownCode 0)) pktCode (decodePacket cached)
+                                              cachedCode = either (const (UnknownCode 0)) pktCode (decodePacketWithMaxLen maxStreamPacketLength cached)
                                           recordCounter tel "airdash.packets.sent" 1 [("client", cidTxt), ("code", packetCodeMetricLabel cachedCode)]
                                           emitAccessLog tel (cfgTelemetry (rcfgRaw rcfg)) dict ctx spanCtx pkt cachedCode latMs (Just "cache_hit")
                                           pure (Just (cached, False))
@@ -1103,11 +1127,27 @@ handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner transport role pe
                                                         recordCounter tel "airdash.acct.no_records" 1 [("client", cidTxt)]
                                                       pure Nothing
                                                     Just replyPkt ->
-                                                      case encodePacketStrict replyPkt of
+                                                      case encodePacketWithMaxLen maxPktLen replyPkt of
+                                                        Left (CodecPacketTooLong _) -> do
+                                                          recordCounter tel "airdash.packets.oversized_response" 1 []
+                                                          if allowProtocolError
+                                                            then do
+                                                              mPe <- emitProtocolError spanCtx 601
+                                                              case mPe of
+                                                                Nothing -> do
+                                                                  cancelOwn
+                                                                  recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
+                                                                  pure Nothing
+                                                                Just encodedPe -> do
+                                                                  completeOwn encodedPe
+                                                                  pure (Just (encodedPe, False))
+                                                            else do
+                                                              cancelOwn
+                                                              recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
+                                                              pure Nothing
                                                         Left _ -> do
                                                           cancelOwn
-                                                          recordCounter tel "airdash.packets.oversized_response" 1 []
-                                                          recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
+                                                          recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "encode_error")]
                                                           pure Nothing
                                                         Right encoded -> do
                                                           when (not throttled && pktCode replyPkt == AccessReject) $
