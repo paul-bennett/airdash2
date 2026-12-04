@@ -37,6 +37,7 @@ library
         Airdash.Transport.UDP
         Airdash.Transport.Stream
         Airdash.Transport.TCP
+        Airdash.Transport.CertMatch
         Airdash.Transport.RadSec
         Airdash.Policy
         Airdash.Pipeline

@@ -23,6 +23,9 @@ module Airdash.Types
   , defaultSecurityConfig
   , strictSecurityConfig
   , ClientDef (..)
+  , CertMatchConfig (..)
+  , emptyCertMatchConfig
+  , isCertMatchEmpty
   , UpstreamDef (..)
   , upstreamSecret
   , effectiveRetransmitPolicy
@@ -45,7 +48,8 @@ module Airdash.Types
   , isPositiveResponse
   ) where
 
-import Data.Aeson (FromJSON (..), ToJSON (..), object, withObject, withText, (.!=), (.:), (.:?), (.=))
+import Data.Aeson (FromJSON (..), ToJSON (..), Value (..), object, withObject, withText, (.!=), (.:), (.:?), (.=))
+import Data.Aeson.Types (Parser)
 import Data.ByteString (ByteString)
 import Data.Hashable (Hashable)
 import Data.Map.Strict (Map)
@@ -325,18 +329,100 @@ instance ToJSON SecurityConfig where
       , "enable_protocol_error" .= secEnableProtocolError sc
       ]
 
--- | Configured RADIUS client (NAS) definition with IP/CIDR matcher and shared secret.
+-- | Pure X.509 peer leaf certificate identity matcher for RadSec 't:ClientDef' entries.
+-- Every non-empty list field must match (logical AND across fields, logical OR within each list).
+data CertMatchConfig = CertMatchConfig
+  { cmSubjectCn :: ![Text]
+  -- ^ Exact Subject Common Name (OID @2.5.4.3@) matchers.
+  , cmSanDns :: ![Text]
+  -- ^ Case-insensitive SubjectAlternativeName @dNSName@ matchers, supporting RFC 6125
+  -- single-label leading wildcards (e.g., @\"*.partner.example\"@ matches @\"rad1.partner.example\"@
+  -- but not @\"a.b.partner.example\"@).
+  , cmSanUri :: ![Text]
+  -- ^ Exact SubjectAlternativeName @uniformResourceIdentifier@ matchers.
+  , cmSanIp :: ![Text]
+  -- ^ Canonical IPv4 or IPv6 SubjectAlternativeName @iPAddress@ matchers.
+  , cmSha256 :: ![Text]
+  -- ^ SHA-256 fingerprints of the DER-encoded leaf certificate (case-insensitive hex,
+  -- optional colons or @\"sha256:\"@ prefix).
+  }
+  deriving stock (Eq, Show, Generic)
+
+-- | Empty 't:CertMatchConfig' with no identity constraints configured.
+emptyCertMatchConfig :: CertMatchConfig
+emptyCertMatchConfig = CertMatchConfig [] [] [] [] []
+
+-- | Return @True@ if no certificate identity criteria are configured.
+isCertMatchEmpty :: CertMatchConfig -> Bool
+isCertMatchEmpty cm =
+  null (cmSubjectCn cm)
+    && null (cmSanDns cm)
+    && null (cmSanUri cm)
+    && null (cmSanIp cm)
+    && null (cmSha256 cm)
+
+parseTextOrList :: Value -> Parser [Text]
+parseTextOrList (String s) = pure [s]
+parseTextOrList v = parseJSON v
+
+instance FromJSON CertMatchConfig where
+  parseJSON = withObject "CertMatchConfig" $ \o -> do
+    cn1 <- maybe (pure []) parseTextOrList =<< o .:? "subject_cn"
+    cn2 <- maybe (pure []) parseTextOrList =<< o .:? "cn"
+    dns <- maybe (pure []) parseTextOrList =<< o .:? "san_dns"
+    uri <- maybe (pure []) parseTextOrList =<< o .:? "san_uri"
+    ip <- maybe (pure []) parseTextOrList =<< o .:? "san_ip"
+    fp <- maybe (pure []) parseTextOrList =<< o .:? "sha256"
+    pure
+      CertMatchConfig
+        { cmSubjectCn = cn1 <> cn2
+        , cmSanDns = dns
+        , cmSanUri = uri
+        , cmSanIp = ip
+        , cmSha256 = fp
+        }
+
+instance ToJSON CertMatchConfig where
+  toJSON cm =
+    object
+      [ "subject_cn" .= cmSubjectCn cm
+      , "san_dns" .= cmSanDns cm
+      , "san_uri" .= cmSanUri cm
+      , "san_ip" .= cmSanIp cm
+      , "sha256" .= cmSha256 cm
+      ]
+
+-- | Configured RADIUS client (NAS) definition with IP/CIDR matcher, shared secret,
+-- and optional X.509 client-certificate identity matcher for RadSec (RFC 6614).
 data ClientDef = ClientDef
   { cdId :: !ClientId
   , cdName :: !Text
   , cdAddress :: !Text
   -- ^ IPv4 or IPv6 address, family-scoped CIDR (e.g., @"10.0.0.0/8"@, @"0.0.0.0/0"@ for IPv4, @"2001:db8::/32"@, @"::/0"@ for IPv6), or @"*"@ wildcard matching both families.
   , cdSecret :: !SharedSecret
+  , cdCertMatch :: !(Maybe CertMatchConfig)
+  -- ^ Optional X.509 peer leaf certificate identity matcher (RadSec only; @Nothing@ = IP/CIDR matching only).
   }
   deriving stock (Eq, Show, Generic)
 
 instance FromJSON ClientDef where
   parseJSON = withObject "ClientDef" $ \o -> do
+    mNested <- o .:? "cert_match"
+    fCn <- maybe (pure []) parseTextOrList =<< o .:? "cert_cn"
+    fDns <- maybe (pure []) parseTextOrList =<< o .:? "cert_san_dns"
+    fUri <- maybe (pure []) parseTextOrList =<< o .:? "cert_san_uri"
+    fIp <- maybe (pure []) parseTextOrList =<< o .:? "cert_san_ip"
+    fSha <- maybe (pure []) parseTextOrList =<< o .:? "cert_sha256"
+    let flatCm = CertMatchConfig fCn fDns fUri fIp fSha
+        hasFlat = not (isCertMatchEmpty flatCm)
+    mCertMatch <-
+      case (mNested, hasFlat) of
+        (Just _, True) ->
+          fail "ClientDef cannot combine nested cert_match with flat cert_* fields"
+        (Just cm, False) -> pure (Just cm)
+        (Nothing, True) -> pure (Just flatCm)
+        (Nothing, False) -> pure Nothing
+    let hasCert = maybe False (const True) mCertMatch
     mSec <- o .:? "secret"
     mFile <- o .:? "secret_file"
     mEnv <- o .:? "secret_env"
@@ -345,15 +431,21 @@ instance FromJSON ClientDef where
         (Just s, Nothing, Nothing) -> pure s
         (Nothing, Just fp, Nothing) -> pure ("file:" <> fp)
         (Nothing, Nothing, Just ev) -> pure ("env:" <> ev)
-        (Nothing, Nothing, Nothing) ->
-          fail "ClientDef requires one of secret, secret_file, or secret_env"
+        (Nothing, Nothing, Nothing)
+          | hasCert -> pure "radsec"
+          | otherwise -> fail "ClientDef requires one of secret, secret_file, or secret_env"
         _ ->
           fail "ClientDef secret, secret_file, and secret_env are mutually exclusive"
+    addr <-
+      if hasCert
+        then o .:? "address" .!= "*"
+        else o .: "address"
     ClientDef
       <$> o .: "id"
       <*> o .:? "name" .!= "unnamed-client"
-      <*> o .: "address"
+      <*> pure addr
       <*> pure (SharedSecret (TE.encodeUtf8 secTxt))
+      <*> pure mCertMatch
 
 -- | Configured upstream RADIUS server target (UDP, TCP, or RadSec) with pooling,
 -- health probing, and RFC 5080 retransmission settings.

@@ -50,6 +50,8 @@ module Airdash.Config
   , reloadConfigFromFile
   , setCustomPolicy
   , matchClient
+  , matchClientCert
+  , matchClientCertChain
   , addressMatches
   ) where
 
@@ -68,6 +70,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Word (Word32, Word64)
+import Data.X509 qualified as X509
 import Data.Yaml qualified as Yaml
 import GHC.Generics (Generic)
 import Network.ProtoDict
@@ -78,6 +81,7 @@ import Airdash.Auth.Backend
 import Airdash.Pipeline
 import Airdash.Policy (Policy, WeightedTarget (..), defaultHashAttrs)
 import Airdash.Telemetry.Types (TelemetryConfig (..), defaultTelemetryConfig)
+import Airdash.Transport.CertMatch (matchClientCertWith, validateCertMatchConfig)
 import Airdash.Types
 
 -- | YAML declaration of a local authentication or attribute-lookup backend.
@@ -681,6 +685,8 @@ validateConfig cfg = do
     validateClient c
       | not (isValidAddressSpec (cdAddress c)) =
           Left ("Client '" <> unClientId (cdId c) <> "' has invalid address/CIDR: '" <> cdAddress c <> "'")
+      | Just cm <- cdCertMatch c =
+          either (\e -> Left ("Client '" <> unClientId (cdId c) <> "': " <> e)) Right (validateCertMatchConfig cm)
       | otherwise = Right ()
 
     validateUpstream u
@@ -1235,15 +1241,41 @@ buildRuntimeConfig dict cfg gen mCustom =
     , rcfgGeneration = gen
     }
 
--- | Match an incoming peer IP address against configured RADIUS clients (exact IP, CIDR, or @*@).
+-- | Match an incoming peer IP address against configured IP-only RADIUS clients
+-- (exact IP, CIDR, or @*@). Clients configured with 'cdCertMatch' never match
+-- without a verified RadSec client certificate; see 'matchClientCert'.
 matchClient :: [ClientDef] -> PeerAddr -> TransportKind -> ListenerRole -> Maybe RequestContext
-matchClient clients peer transport role = go clients
-  where
-    go [] = Nothing
-    go (c : cs)
-      | addressMatches (cdAddress c) (paHost peer) =
-          Just (RequestContext c peer transport role)
-      | otherwise = go cs
+matchClient clients = matchClientCert clients Nothing
+
+-- | Match an incoming peer IP address and optional verified X.509 leaf
+-- certificate against configured 't:ClientDef' entries.
+-- On 'TransportRadSec' with a verified leaf certificate, cert-specific clients
+-- are checked first (requiring both IP/CIDR and certificate identity match),
+-- then IP-only clients in declaration order.
+matchClientCert ::
+  [ClientDef] ->
+  Maybe X509.SignedCertificate ->
+  PeerAddr ->
+  TransportKind ->
+  ListenerRole ->
+  Maybe RequestContext
+matchClientCert = matchClientCertWith addressMatches
+
+-- | Convenience wrapper around 'matchClientCert' accepting a 'X509.CertificateChain'
+-- and extracting its leaf certificate.
+matchClientCertChain ::
+  [ClientDef] ->
+  X509.CertificateChain ->
+  PeerAddr ->
+  TransportKind ->
+  ListenerRole ->
+  Maybe RequestContext
+matchClientCertChain clients (X509.CertificateChain certs) =
+  let mLeaf =
+        case certs of
+          (leaf : _) -> Just leaf
+          [] -> Nothing
+   in matchClientCert clients mLeaf
 
 -- | Match an incoming peer IP (IPv4 or IPv6) against a client address specification
 -- (@*@ for any family, @0.0.0.0/0@ for IPv4 only, @::/0@ for IPv6 only, exact
