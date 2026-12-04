@@ -27,6 +27,7 @@ module Airdash.Transport.Stream
   , ConnRegistry
   , newConnRegistry
   , spawnTrackedConn
+  , spawnTrackedConnWithUnmask
   , waitAllTrackedConnsOrForce
   , closeAllTrackedConns
   , runStreamServerLoop
@@ -222,7 +223,18 @@ newConnRegistry = ConnRegistry <$> newTVarIO 0 <*> newTVarIO IntMap.empty <*> ne
 -- socket is always closed and deregistered when the handler terminates, even under
 -- asynchronous exceptions or concurrent registry shutdown.
 spawnTrackedConn :: ConnRegistry -> Socket -> IO () -> IO ()
-spawnTrackedConn reg sock action = mask_ $ do
+spawnTrackedConn reg sock action =
+  spawnTrackedConnWithUnmask reg sock (\restore -> restore action)
+
+-- | Like 'spawnTrackedConn', passing the child thread's unmask action so callers
+-- can install per-connection counter/metric 'finally' handlers while masked before
+-- unmasking the connection body.
+spawnTrackedConnWithUnmask ::
+  ConnRegistry ->
+  Socket ->
+  ((forall a. IO a -> IO a) -> IO ()) ->
+  IO ()
+spawnTrackedConnWithUnmask reg sock actionWithRestore = mask_ $ do
   cid <- atomically $ do
     i <- readTVar (crNextId reg)
     writeTVar (crNextId reg) (i + 1)
@@ -230,7 +242,7 @@ spawnTrackedConn reg sock action = mask_ $ do
   doneVar <- newTVarIO False
   a <-
     asyncWithUnmask $ \restore ->
-      restore action `finally` do
+      actionWithRestore restore `finally` do
         atomically $ do
           writeTVar doneVar True
           modifyTVar' (crActive reg) (IntMap.delete cid)

@@ -26,9 +26,9 @@ module Airdash.Transport.Dial
   , dialUdpAddrsFallback
   ) where
 
-import Control.Concurrent.Async (Async, async, cancel)
+import Control.Concurrent.Async (Async, async, uninterruptibleCancel)
 import Control.Concurrent.STM
-import Control.Exception (SomeException, bracketOnError, catch, finally, mask, mask_, try)
+import Control.Exception (SomeAsyncException, SomeException, bracketOnError, catch, fromException, mask, mask_, onException, throwIO, try)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Network.Socket (AddrInfo (..), Family (..), Socket, SocketType (..))
@@ -38,6 +38,28 @@ import System.Timeout (timeout)
 -- | Default RFC 8305 §5 Connection Attempt Delay in milliseconds (@250@ ms).
 defaultConnectionAttemptDelayMs :: Int
 defaultConnectionAttemptDelayMs = 250
+
+trySync :: IO a -> IO (Either SomeException a)
+trySync act = do
+  eRes <- try act
+  case eRes of
+    Left ex ->
+      case fromException @SomeAsyncException ex of
+        Just _ -> throwIO ex
+        Nothing -> pure (Left ex)
+    Right x -> pure (Right x)
+
+catchSync :: IO a -> (SomeException -> IO a) -> IO a
+catchSync act handler =
+  act `catch` \ex ->
+    case fromException @SomeAsyncException ex of
+      Just _ -> throwIO ex
+      Nothing -> handler ex
+
+data TcpRaceState
+  = RaceOpen
+  | RaceWon !(Socket, AddrInfo)
+  | RaceClosed
 
 -- | Interleave resolved 'AddrInfo' entries by address family per RFC 8305 §4,
 -- preferring IPv6 first (@AF_INET6@, @AF_INET@, @AF_INET6@, ...), preserving
@@ -72,9 +94,9 @@ dialTcpHappyEyeballs totalTimeoutMs =
 dialTcpHappyEyeballsWithDelay :: Int -> Int -> String -> Int -> IO (Either Text (Socket, AddrInfo))
 dialTcpHappyEyeballsWithDelay totalTimeoutMs attemptDelayMs host port = do
   let hints = Sock.defaultHints {addrSocketType = Stream}
-  eAddrs <- try (Sock.getAddrInfo (Just hints) (Just host) (Just (show port)))
+  eAddrs <- trySync (Sock.getAddrInfo (Just hints) (Just host) (Just (show port)))
   case eAddrs of
-    Left (ex :: SomeException) ->
+    Left ex ->
       pure (Left ("Failed to resolve " <> T.pack host <> ": " <> T.pack (show ex)))
     Right [] ->
       pure (Left ("No address resolved for " <> T.pack host))
@@ -89,9 +111,9 @@ dialTcpHappyEyeballsWithDelay totalTimeoutMs attemptDelayMs host port = do
 dialTcpAddrsHappyEyeballs :: Int -> Int -> [AddrInfo] -> IO (Either Text (Socket, AddrInfo))
 dialTcpAddrsHappyEyeballs _ _ [] = pure (Left "No target addresses to dial")
 dialTcpAddrsHappyEyeballs totalTimeoutMs _ [ai] = do
-  eRes <- try $
+  eRes <- trySync $
     bracketOnError (Sock.openSocket ai) closeQuietly $ \sock -> do
-      Sock.setSocketOption sock Sock.NoDelay 1 `catch` (\(_ :: SomeException) -> pure ())
+      Sock.setSocketOption sock Sock.NoDelay 1 `catchSync` (\_ -> pure ())
       if totalTimeoutMs <= 0
         then Sock.connect sock (addrAddress ai)
         else do
@@ -101,10 +123,10 @@ dialTcpAddrsHappyEyeballs totalTimeoutMs _ [ai] = do
             Nothing -> ioError (userError "TCP connect timed out")
       pure (sock, ai)
   pure $ case eRes of
-    Left (ex :: SomeException) -> Left ("TCP connect failed: " <> T.pack (show ex))
+    Left ex -> Left ("TCP connect failed: " <> T.pack (show ex))
     Right ok -> Right ok
 dialTcpAddrsHappyEyeballs totalTimeoutMs attemptDelayMs addrs = do
-  winnerVar <- newTVarIO (Nothing :: Maybe (Socket, AddrInfo))
+  raceStateVar <- newTVarIO RaceOpen
   failedCountVar <- newTVarIO (0 :: Int)
   lastErrVar <- newTVarIO (Nothing :: Maybe Text)
   workersVar <- newTVarIO ([] :: [Async ()])
@@ -112,88 +134,101 @@ dialTcpAddrsHappyEyeballs totalTimeoutMs attemptDelayMs addrs = do
       delayUs = max 1 attemptDelayMs * 1000
 
       runRace = do
-        launchAll winnerVar failedCountVar lastErrVar workersVar delayUs addrs
+        launchAll raceStateVar failedCountVar lastErrVar workersVar delayUs addrs
         atomically $ do
-          mWin <- readTVar winnerVar
+          st <- readTVar raceStateVar
           failed <- readTVar failedCountVar
-          case mWin of
-            Just _ -> pure ()
-            Nothing ->
+          case st of
+            RaceWon _ -> pure ()
+            RaceClosed -> pure ()
+            RaceOpen ->
               if failed >= totalCount
                 then pure ()
                 else retry
 
-      cleanupAll = do
-        ws <- atomically (swapTVar workersVar [])
-        mapM_ (\w -> cancel w `catch` (\(_ :: SomeException) -> pure ())) ws
-        mLeftover <- atomically (swapTVar winnerVar Nothing)
+      closeAndCancelAll = do
+        (ws, mLeftover) <- atomically $ do
+          ws0 <- swapTVar workersVar []
+          st <- swapTVar raceStateVar RaceClosed
+          pure (ws0, case st of RaceWon pair -> Just pair; _ -> Nothing)
+        mapM_ uninterruptibleCancel ws
         case mLeftover of
           Just (s, _) -> closeQuietly s
           Nothing -> pure ()
 
-  mask $ \restore ->
-    ( do
-        timedOut <-
-          if totalTimeoutMs <= 0
-            then restore runRace >> pure False
-            else do
-              mDone <- restore (timeout (totalTimeoutMs * 1000) runRace)
-              pure (maybe True (const False) mDone)
-        mWin <- atomically (swapTVar winnerVar Nothing)
-        case mWin of
-          Just pair -> pure (Right pair)
-          Nothing -> do
-            mErr <- readTVarIO lastErrVar
-            pure $
-              Left $
-                if timedOut
-                  then maybe "TCP connect timed out" (\e -> "TCP connect timed out (" <> e <> ")") mErr
-                  else maybe "All TCP connection attempts failed" id mErr
-    )
-      `finally` cleanupAll
+      finishAndClaimWinner = do
+        (ws, mWin) <- atomically $ do
+          ws0 <- swapTVar workersVar []
+          st <- swapTVar raceStateVar RaceClosed
+          pure (ws0, case st of RaceWon pair -> Just pair; _ -> Nothing)
+        mapM_ uninterruptibleCancel ws
+        pure mWin
+
+  mask $ \restore -> do
+    timedOut <-
+      ( if totalTimeoutMs <= 0
+          then restore runRace >> pure False
+          else do
+            mDone <- restore (timeout (totalTimeoutMs * 1000) runRace)
+            pure (maybe True (const False) mDone)
+        )
+        `onException` closeAndCancelAll
+    mWin <- finishAndClaimWinner
+    case mWin of
+      Just pair -> pure (Right pair)
+      Nothing -> do
+        mErr <- readTVarIO lastErrVar
+        pure $
+          Left $
+            if timedOut
+              then maybe "TCP connect timed out" (\e -> "TCP connect timed out (" <> e <> ")") mErr
+              else maybe "All TCP connection attempts failed" id mErr
   where
     launchAll _ _ _ _ _ [] = pure ()
-    launchAll winnerVar failedCountVar lastErrVar workersVar delayUs (ai : rest) = do
-      alreadyWon <- maybe False (const True) <$> readTVarIO winnerVar
-      if alreadyWon
-        then pure ()
-        else do
+    launchAll raceStateVar failedCountVar lastErrVar workersVar delayUs (ai : rest) = do
+      st0 <- readTVarIO raceStateVar
+      case st0 of
+        RaceWon _ -> pure ()
+        RaceClosed -> pure ()
+        RaceOpen -> do
           attemptFailedVar <- newTVarIO False
-          w <- async (tryOne ai winnerVar failedCountVar lastErrVar attemptFailedVar)
-          atomically (modifyTVar' workersVar (w :))
+          mask_ $ do
+            w <- async (tryOne ai raceStateVar failedCountVar lastErrVar attemptFailedVar)
+            atomically (modifyTVar' workersVar (w :))
           case rest of
             [] -> pure ()
             _ -> do
               _ <-
                 timeout delayUs $
                   atomically $ do
-                    mWin <- readTVar winnerVar
+                    st <- readTVar raceStateVar
                     failed <- readTVar attemptFailedVar
-                    case mWin of
-                      Just _ -> pure ()
-                      Nothing -> if failed then pure () else retry
-              launchAll winnerVar failedCountVar lastErrVar workersVar delayUs rest
+                    case st of
+                      RaceWon _ -> pure ()
+                      RaceClosed -> pure ()
+                      RaceOpen -> if failed then pure () else retry
+              launchAll raceStateVar failedCountVar lastErrVar workersVar delayUs rest
 
-    tryOne ai winnerVar failedCountVar lastErrVar attemptFailedVar = do
-      eConn <- try $
+    tryOne ai raceStateVar failedCountVar lastErrVar attemptFailedVar = mask $ \restore -> do
+      eConn <- trySync $
         bracketOnError (Sock.openSocket ai) closeQuietly $ \sock -> do
-          Sock.setSocketOption sock Sock.NoDelay 1 `catch` (\(_ :: SomeException) -> pure ())
-          Sock.connect sock (addrAddress ai)
+          Sock.setSocketOption sock Sock.NoDelay 1 `catchSync` (\_ -> pure ())
+          restore (Sock.connect sock (addrAddress ai))
           pure sock
       case eConn of
-        Left (ex :: SomeException) ->
+        Left ex ->
           atomically $ do
             writeTVar lastErrVar (Just ("TCP connect failed: " <> T.pack (show ex)))
             modifyTVar' failedCountVar (+ 1)
             writeTVar attemptFailedVar True
-        Right sock -> mask_ $ do
+        Right sock -> do
           claimed <- atomically $ do
-            mWin <- readTVar winnerVar
-            case mWin of
-              Nothing -> do
-                writeTVar winnerVar (Just (sock, ai))
+            st <- readTVar raceStateVar
+            case st of
+              RaceOpen -> do
+                writeTVar raceStateVar (RaceWon (sock, ai))
                 pure True
-              Just _ -> pure False
+              _ -> pure False
           if claimed
             then pure ()
             else closeQuietly sock
@@ -205,9 +240,9 @@ dialTcpAddrsHappyEyeballs totalTimeoutMs attemptDelayMs addrs = do
 dialUdpHappyEyeballs :: String -> Int -> Int -> IO (Either Text (Socket, AddrInfo))
 dialUdpHappyEyeballs host port rotOffset = do
   let hints = Sock.defaultHints {addrSocketType = Datagram}
-  eAddrs <- try (Sock.getAddrInfo (Just hints) (Just host) (Just (show port)))
+  eAddrs <- trySync (Sock.getAddrInfo (Just hints) (Just host) (Just (show port)))
   case eAddrs of
-    Left (ex :: SomeException) ->
+    Left ex ->
       pure (Left ("UDP resolve failed for " <> T.pack host <> ": " <> T.pack (show ex)))
     Right [] ->
       pure (Left ("No address resolved for " <> T.pack host))
@@ -229,14 +264,14 @@ dialUdpAddrsFallback rotOffset addrs =
     go mLastErr [] =
       pure (Left (maybe "All UDP dial attempts failed" id mLastErr))
     go _ (ai : rest) = do
-      eSock <- try $
+      eSock <- trySync $
         bracketOnError (Sock.openSocket ai) closeQuietly $ \sock -> do
           Sock.connect sock (addrAddress ai)
           pure (sock, ai)
       case eSock of
         Right ok -> pure (Right ok)
-        Left (ex :: SomeException) ->
+        Left ex ->
           go (Just ("UDP connect failed: " <> T.pack (show ex))) rest
 
 closeQuietly :: Socket -> IO ()
-closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
+closeQuietly s = Sock.close s `catchSync` (\_ -> pure ())

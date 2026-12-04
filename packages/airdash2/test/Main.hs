@@ -5942,6 +5942,72 @@ liveIntegrationTests dict =
         mRes @?= Just (Right Nothing)
         readTVarIO closedVar >>= (@?= True)
         closeBackendRegistry reg
+    , testCase "Issue #162: reloadServer rejected after stopServer and syncUpstreamPools is no-op after close" $ do
+        -- 1. UpstreamPoolManager: sync after close must be a no-op with 0 slots
+        let hcOff = HealthCheckConfig False 1000 500 2 2 1 10000
+            ud = UpstreamDef (TargetId "up-162") "127.0.0.1" 18129 TransportUDP (Just (SharedSecret "sec")) 500 0 1 1 Nothing hcOff Nothing
+        mgr <- newUpstreamPoolManager [ud]
+        closeUpstreamPoolManager mgr
+        syncUpstreamPools mgr [ud]
+        slots <- upstreamPoolSlotCount mgr (TargetId "up-162")
+        slots @?= 0
+        -- 2. Server: reloadServer / reloadTlsCertificates must fail after stopServer
+        let yaml162 =
+              BS8.unlines
+                [ "listeners:"
+                , "  - name: auth-162"
+                , "    transport: udp"
+                , "    role: auth"
+                , "    host: 127.0.0.1"
+                , "    port: 0"
+                , "clients:"
+                , "  - id: c-162"
+                , "    name: Test"
+                , "    address: 127.0.0.1/32"
+                , "    secret: sec"
+                ]
+        cfg <- either (assertFailure . T.unpack) pure (parseConfigYaml yaml162)
+        srv <- either (assertFailure . T.unpack) pure =<< startServer cfg Nothing
+        stopServer srv
+        eReload <- reloadServer srv cfg
+        case eReload of
+          Left err -> assertBool ("Expected shutdown rejection, got: " <> T.unpack err) ("shutting down" `T.isInfixOf` err)
+          Right gen -> assertFailure ("Expected reloadServer to fail after stopServer, got gen=" <> show gen)
+        eTls <- reloadTlsCertificates srv
+        case eTls of
+          Left err -> assertBool ("Expected shutdown rejection, got: " <> T.unpack err) ("shutting down" `T.isInfixOf` err)
+          Right n -> assertFailure ("Expected reloadTlsCertificates to fail after stopServer, got " <> show n)
+    , testCase "Issue #163: dialTcpHappyEyeballs propagates cancellation promptly without hanging" $ do
+        -- Start a local listener to verify normal Happy Eyeballs dial still succeeds
+        let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Stream}
+        ai <- resolveAddrOne hints "127.0.0.1" "0"
+        bracket (Sock.openSocket ai) Sock.close $ \lSock -> do
+          Sock.setSocketOption lSock Sock.ReuseAddr 1
+          Sock.bind lSock (addrAddress ai)
+          Sock.listen lSock 8
+          lPort <- fromIntegral <$> Sock.socketPort lSock
+          eDial <- dialTcpHappyEyeballs 2000 "127.0.0.1" lPort
+          case eDial of
+            Left err -> assertFailure ("Expected Happy Eyeballs dial to succeed: " <> T.unpack err)
+            Right (cSock, _) -> Sock.close cSock
+        -- Cancelling an in-flight dial must return promptly (never swallow SomeAsyncException)
+        mDone <- timeout 1_000_000 $
+          withAsync (dialTcpHappyEyeballs 5000 "192.0.2.1" 81) $ \a -> do
+            threadDelay 20_000
+            cancel a
+        isJust mDone @?= True
+    , testCase "Issue #164: spawnTrackedConnWithUnmask runs caller finally cleanup even when ConnRegistry is already closed" $ do
+        reg <- newConnRegistry
+        closeAllTrackedConns reg
+        cleaned <- newTVarIO (0 :: Int)
+        let n = 20 :: Int
+        replicateM_ n $ do
+          s <- Sock.socket Sock.AF_INET Sock.Stream Sock.defaultProtocol
+          spawnTrackedConnWithUnmask reg s $ \restore ->
+            restore (threadDelay 5_000_000)
+              `finally` atomically (modifyTVar' cleaned (+ 1))
+        waitUntil 2000 (fmap (== n) (readTVarIO cleaned))
+        readTVarIO cleaned >>= (@?= n)
     ]
   where
     sendUdpOnceMaybe _ port wire =

@@ -33,7 +33,7 @@ module Airdash.Transport.RadSec
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, async)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, writeTVar)
-import Control.Exception (IOException, SomeException, bracketOnError, catch, finally, mask_, onException, try)
+import Control.Exception (IOException, SomeAsyncException, SomeException, bracketOnError, catch, finally, fromException, mask, onException, throwIO, try)
 import Control.Monad (unless)
 import Data.Bits (shiftR)
 import Data.ByteString (ByteString)
@@ -56,11 +56,35 @@ import Network.Socket qualified as Sock
 import Network.TLS qualified as TLS
 import Network.TLS.Extra.Cipher qualified as TLSCipher
 import System.Environment (lookupEnv)
+import System.IO.Error (ioeGetErrorType, isEOFError, isIllegalOperation)
 import System.Timeout (timeout)
 import Airdash.Transport.Dial (dialTcpHappyEyeballs)
 import Airdash.Transport.Stream
 import Airdash.Transport.UDP (sockAddrToPeer)
 import Airdash.Types (PeerAddr (..), TlsConfig (..))
+
+trySync :: IO a -> IO (Either SomeException a)
+trySync act = do
+  eRes <- try act
+  case eRes of
+    Left ex ->
+      case fromException @SomeAsyncException ex of
+        Just _ -> throwIO ex
+        Nothing -> pure (Left ex)
+    Right x -> pure (Right x)
+
+catchSync :: IO a -> (SomeException -> IO a) -> IO a
+catchSync act handler =
+  act `catch` \ex ->
+    case fromException @SomeAsyncException ex of
+      Just _ -> throwIO ex
+      Nothing -> handler ex
+
+isFatalAcceptErr :: IOException -> Bool
+isFatalAcceptErr ex =
+  isIllegalOperation ex
+    || isEOFError ex
+    || show (ioeGetErrorType ex) `elem` ["invalid argument", "hardware fault", "does not exist"]
 
 -- | Load the host operating system's CA trust store by checking @SSL_CERT_FILE@
 -- followed by standard Linux/BSD/macOS PEM bundle paths, falling back to an
@@ -340,32 +364,34 @@ buildTlsManagerSettings mTls =
     { managerTlsConnection = pure openTlsHttpConn
     }
   where
-    openTlsHttpConn _mHostAddr host port = do
-      eParams <- buildClientTlsParams host port mTls
+    openTlsHttpConn _mHostAddr host port = mask $ \restore -> do
+      eParams <- restore (buildClientTlsParams host port mTls)
       tlsParams <- either (ioError . userError . T.unpack) pure eParams
-      eDial <- dialTcpHappyEyeballs 10000 host port
+      eDial <- restore (dialTcpHappyEyeballs 10000 host port)
       (sock, _) <- either (ioError . userError . T.unpack) pure eDial
-      let closeSock = Sock.close sock `catch` (\(_ :: SomeException) -> pure ())
+      let closeSock = Sock.close sock `catchSync` (\_ -> pure ())
       ( do
           ctx <- TLS.contextNew sock tlsParams
-          mHs <- timeout (10000 * 1000) (TLS.handshake ctx)
-          case mHs of
-            Just () -> pure ()
-            Nothing -> do
-              TLS.contextClose ctx `catch` (\(_ :: SomeException) -> pure ())
-              ioError (userError "HTTPS TLS handshake timed out")
-          let closeConn =
-                ( do
-                    _ <- timeout 150_000 (TLS.bye ctx `catch` (\(_ :: SomeException) -> pure ()))
-                    pure ()
-                )
-                  `finally` ( (TLS.contextClose ctx `catch` (\(_ :: SomeException) -> pure ()))
-                                `finally` closeSock
-                            )
-          makeConnection
-            (TLS.recvData ctx)
-            (\bs -> TLS.sendData ctx (BL.fromStrict bs))
-            closeConn
+          let closeCtxAndSock =
+                (TLS.contextClose ctx `catchSync` (\_ -> pure ()))
+                  `finally` closeSock
+          ( do
+              mHs <- restore (timeout (10000 * 1000) (TLS.handshake ctx))
+              case mHs of
+                Just () -> pure ()
+                Nothing -> ioError (userError "HTTPS TLS handshake timed out")
+              let closeConn =
+                    ( do
+                        _ <- timeout 150_000 (TLS.bye ctx `catchSync` (\_ -> pure ()))
+                        pure ()
+                    )
+                      `finally` closeCtxAndSock
+              makeConnection
+                (TLS.recvData ctx)
+                (\bs -> TLS.sendData ctx (BL.fromStrict bs))
+                closeConn
+            )
+            `onException` closeCtxAndSock
         )
         `onException` closeSock
 
@@ -380,15 +406,15 @@ acceptRadSec = acceptRadSecWithTimeout 10000
 
 -- | Perform a server-side RadSec TLS handshake with an explicit timeout in milliseconds (@0@ = disabled).
 acceptRadSecWithTimeout :: Int -> TLS.ServerParams -> Socket -> Text -> IO ByteStream
-acceptRadSecWithTimeout hsTimeoutMs params sock peer = do
+acceptRadSecWithTimeout hsTimeoutMs params sock peer = mask $ \restore -> do
   ctx <- TLS.contextNew sock params
-  let closeOnErr = do
-        TLS.contextClose ctx `catch` (\(_ :: SomeException) -> pure ())
-        Sock.close sock `catch` (\(_ :: SomeException) -> pure ())
+  let closeOnErr =
+        (TLS.contextClose ctx `catchSync` (\_ -> pure ()))
+          `finally` (Sock.close sock `catchSync` (\_ -> pure ()))
   ( if hsTimeoutMs <= 0
-      then TLS.handshake ctx
+      then restore (TLS.handshake ctx)
       else do
-        mDone <- timeout (hsTimeoutMs * 1000) (TLS.handshake ctx)
+        mDone <- restore (timeout (hsTimeoutMs * 1000) (TLS.handshake ctx))
         case mDone of
           Just () -> pure ()
           Nothing -> ioError (userError "RadSec TLS handshake timed out")
@@ -404,17 +430,17 @@ connectRadSec = connectRadSecWithTimeout 10000
 -- | Perform a client-side RadSec TLS handshake on a connected 'Socket' with an explicit timeout
 -- in milliseconds (@0@ = disabled) and wrap it as a 't:ByteStream'.
 connectRadSecWithTimeout :: Int -> TLS.ClientParams -> Socket -> Text -> IO ByteStream
-connectRadSecWithTimeout hsTimeoutMs params sock peer = do
+connectRadSecWithTimeout hsTimeoutMs params sock peer = mask $ \restore -> do
   ctx <- TLS.contextNew sock params
   ( if hsTimeoutMs <= 0
-      then TLS.handshake ctx
+      then restore (TLS.handshake ctx)
       else do
-        mDone <- timeout (hsTimeoutMs * 1000) (TLS.handshake ctx)
+        mDone <- restore (timeout (hsTimeoutMs * 1000) (TLS.handshake ctx))
         case mDone of
           Just () -> pure ()
           Nothing -> ioError (userError "RadSec client TLS handshake timed out")
     )
-    `onException` (TLS.contextClose ctx `catch` (\(_ :: SomeException) -> pure ()))
+    `onException` (TLS.contextClose ctx `catchSync` (\_ -> pure ()))
   tlsToByteStream ctx sock peer
 
 tlsToByteStream :: TLS.Context -> Socket -> Text -> IO ByteStream
@@ -424,11 +450,11 @@ tlsToByteStream ctx sock peer = do
         alreadyClosed <- atomicModifyIORef' closedRef (\c -> (True, c))
         unless alreadyClosed $
           ( do
-              _ <- timeout 150_000 (TLS.bye ctx `catch` (\(_ :: SomeException) -> pure ()))
+              _ <- timeout 150_000 (TLS.bye ctx `catchSync` (\_ -> pure ()))
               pure ()
           )
-            `finally` ( (TLS.contextClose ctx `catch` (\(_ :: SomeException) -> pure ()))
-                          `finally` (Sock.close sock `catch` (\(_ :: SomeException) -> pure ()))
+            `finally` ( (TLS.contextClose ctx `catchSync` (\_ -> pure ()))
+                          `finally` (Sock.close sock `catchSync` (\_ -> pure ()))
                       )
   mkBufferedByteStream
     (TLS.recvData ctx)
@@ -499,7 +525,7 @@ startRadSecListenerDynamic host port tlsParamsVar getLimits onPacket = do
         Left ex -> Left ("Failed to start RadSec listener: " <> T.pack (show ex))
         Right started -> Right started
   where
-    closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
+    closeQuietly s = Sock.close s `catchSync` (\_ -> pure ())
 
     decPeerIp activePerIp peerIp =
       modifyTVar' activePerIp $ \m ->
@@ -511,77 +537,84 @@ startRadSecListenerDynamic host port tlsParamsVar getLimits onPacket = do
 
     acceptLoop :: Socket -> TVar Int -> TVar (Map Text Int) -> ConnRegistry -> IO ()
     acceptLoop sock activeConns activePerIp connReg = do
-      eConn <- try (Sock.accept sock)
-      case eConn of
-        Left (_ :: IOException) -> do
-          limits <- getLimits
-          draining <- maybe (pure False) (\(dv, _) -> readTVarIO dv) (sllShutdown limits)
-          if draining
-            then pure ()
-            else do
-              threadDelay 50_000
-              acceptLoop sock activeConns activePerIp connReg
-        Right (connSock, peerSa) -> do
-          limits <- getLimits
-          draining <- maybe (pure False) (\(dv, _) -> readTVarIO dv) (sllShutdown limits)
-          if draining
-            then closeQuietly connSock
-            else do
-              let peer = sockAddrToPeer peerSa
-                  peerIp = paHost peer
-              allowed <- sllAllowPeer limits peer `catch` (\(_ :: SomeException) -> pure False)
-              if not allowed
-                then do
-                  sllOnConnRejected limits "unauthorized" `catch` (\(_ :: SomeException) -> pure ())
-                  closeQuietly connSock
-                else mask_ $ do
-                  let maxConns = sllMaxConnections limits
-                      maxPerIp = sllMaxConnectionsPerIp limits
-                  admitRes <- atomically $ do
-                    cur <- readTVar activeConns
-                    ipMap <- readTVar activePerIp
-                    let curIp = Map.findWithDefault 0 peerIp ipMap
-                    if maxConns > 0 && cur >= maxConns
-                      then pure (Left "max_connections")
-                      else
-                        if maxPerIp > 0 && curIp >= maxPerIp
-                          then pure (Left "max_connections_per_ip")
-                          else do
-                            writeTVar activeConns (cur + 1)
-                            writeTVar activePerIp (Map.insert peerIp (curIp + 1) ipMap)
-                            pure (Right ())
-                  case admitRes of
-                    Left reason -> do
-                      sllOnConnRejected limits reason `catch` (\(_ :: SomeException) -> pure ())
-                      closeQuietly connSock
-                    Right () ->
-                      ( do
-                          sllOnConnOpen limits `catch` (\(_ :: SomeException) -> pure ())
-                          spawnTrackedConn connReg connSock $
+      continue <- mask $ \restore -> do
+        eConn <- try (restore (Sock.accept sock))
+        case eConn of
+          Left (ex :: IOException) -> do
+            limits <- getLimits `catchSync` (\_ -> pure defaultStreamListenerLimits)
+            draining <- maybe (pure False) (\(dv, _) -> readTVarIO dv) (sllShutdown limits)
+            if draining || isFatalAcceptErr ex
+              then pure False
+              else do
+                restore (threadDelay 50_000)
+                pure True
+          Right (connSock, peerSa) ->
+            ( do
+                limits <- restore getLimits
+                draining <- maybe (pure False) (\(dv, _) -> readTVarIO dv) (sllShutdown limits)
+                if draining
+                  then closeQuietly connSock
+                  else do
+                    let peer = sockAddrToPeer peerSa
+                        peerIp = paHost peer
+                    allowed <- restore (sllAllowPeer limits peer) `catchSync` (\_ -> pure False)
+                    if not allowed
+                      then do
+                        sllOnConnRejected limits "unauthorized" `catchSync` (\_ -> pure ())
+                        closeQuietly connSock
+                      else do
+                        let maxConns = sllMaxConnections limits
+                            maxPerIp = sllMaxConnectionsPerIp limits
+                        admitRes <- atomically $ do
+                          cur <- readTVar activeConns
+                          ipMap <- readTVar activePerIp
+                          let curIp = Map.findWithDefault 0 peerIp ipMap
+                          if maxConns > 0 && cur >= maxConns
+                            then pure (Left "max_connections")
+                            else
+                              if maxPerIp > 0 && curIp >= maxPerIp
+                                then pure (Left "max_connections_per_ip")
+                                else do
+                                  writeTVar activeConns (cur + 1)
+                                  writeTVar activePerIp (Map.insert peerIp (curIp + 1) ipMap)
+                                  pure (Right ())
+                        case admitRes of
+                          Left reason -> do
+                            sllOnConnRejected limits reason `catchSync` (\_ -> pure ())
+                            closeQuietly connSock
+                          Right () ->
                             ( do
-                                Sock.setSocketOption connSock Sock.NoDelay 1
-                                tlsParams <- readTVarIO tlsParamsVar
-                                bs <-
-                                  acceptRadSecWithTimeout
-                                    (sllTlsHandshakeTimeoutMs limits)
-                                    tlsParams
-                                    connSock
-                                    (paHost peer <> ":" <> T.pack (show (paPort peer)))
-                                runStreamServerLoopWithDrain (sllReadTimeoutMs limits) (sllWriteTimeoutMs limits) (sllShutdown limits) bs (onPacket peer)
+                                sllOnConnOpen limits `catchSync` (\_ -> pure ())
+                                spawnTrackedConnWithUnmask connReg connSock $ \restoreChild ->
+                                  ( restoreChild $ do
+                                      Sock.setSocketOption connSock Sock.NoDelay 1
+                                      tlsParams <- readTVarIO tlsParamsVar
+                                      bs <-
+                                        acceptRadSecWithTimeout
+                                          (sllTlsHandshakeTimeoutMs limits)
+                                          tlsParams
+                                          connSock
+                                          (paHost peer <> ":" <> T.pack (show (paPort peer)))
+                                      runStreamServerLoopWithDrain (sllReadTimeoutMs limits) (sllWriteTimeoutMs limits) (sllShutdown limits) bs (onPacket peer)
+                                  )
+                                    `catchSync` (\_ -> closeQuietly connSock)
+                                    `finally` do
+                                      sllOnConnClose limits `catchSync` (\_ -> pure ())
+                                      atomically $ do
+                                        modifyTVar' activeConns (\c -> max 0 (c - 1))
+                                        decPeerIp activePerIp peerIp
                             )
-                              `catch` (\(_ :: SomeException) -> closeQuietly connSock)
-                              `finally` do
-                                sllOnConnClose limits `catch` (\(_ :: SomeException) -> pure ())
+                              `onException` do
                                 atomically $ do
                                   modifyTVar' activeConns (\c -> max 0 (c - 1))
                                   decPeerIp activePerIp peerIp
-                      )
-                        `onException` do
-                          atomically $ do
-                            modifyTVar' activeConns (\c -> max 0 (c - 1))
-                            decPeerIp activePerIp peerIp
-                          closeQuietly connSock
-              acceptLoop sock activeConns activePerIp connReg
+                                closeQuietly connSock
+                pure True
+            )
+              `onException` closeQuietly connSock
+      if continue
+        then acceptLoop sock activeConns activePerIp connReg
+        else pure ()
 
 -- | Create an auto-scaling RFC 6614 RadSec TLS/TCP upstream client pool.
 newRadSecClientPool :: String -> Int -> Int -> Maybe TlsConfig -> IO StreamClientPool
@@ -611,19 +644,19 @@ newRadSecClientPoolDynamicWithDropHook ::
   (Text -> IO ()) ->
   IO StreamClientPool
 newRadSecClientPoolDynamicWithDropHook host port maxSlots tlsParamsVar onDrop =
-  newStreamClientPoolWithDropHook maxSlots onDrop $ do
+  newStreamClientPoolWithDropHook maxSlots onDrop $ mask $ \restore -> do
     eParams <- readTVarIO tlsParamsVar
     case eParams of
       Left err -> pure (Left err)
       Right tlsParams -> do
-        eDial <- dialTcpHappyEyeballs 10000 host port
+        eDial <- restore (dialTcpHappyEyeballs 10000 host port)
         case eDial of
           Left err -> pure (Left ("RadSec " <> err))
           Right (sock, _) -> do
-            let closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
-            eBs <- try $
-              connectRadSecWithTimeout 10000 tlsParams sock (T.pack host <> ":" <> T.pack (show port))
+            let closeQuietly s = Sock.close s `catchSync` (\_ -> pure ())
+            eBs <- trySync $
+              restore (connectRadSecWithTimeout 10000 tlsParams sock (T.pack host <> ":" <> T.pack (show port)))
                 `onException` closeQuietly sock
             case eBs of
-              Left (ex :: SomeException) -> pure (Left ("RadSec connect failed: " <> T.pack (show ex)))
+              Left ex -> pure (Left ("RadSec connect failed: " <> T.pack (show ex)))
               Right bs -> pure (Right bs)
