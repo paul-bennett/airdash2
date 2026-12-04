@@ -381,23 +381,48 @@ runStreamServerLoopWithDrain readTimeoutMs writeTimeoutMs mShutdown stream handl
                 Left () -> Left "Listener draining"
                 Right res -> res
 
-    waitForSlot inFlightVar stalledVar =
-      let waitAct = atomically $ do
-            isStalled <- readTVar stalledVar
-            if isStalled
-              then pure False
+    waitForSlot inFlightVar stalledVar = do
+      mFast <- atomically $ do
+        isStalled <- readTVar stalledVar
+        if isStalled
+          then pure (Just False)
+          else do
+            cur <- readTVar inFlightVar
+            if cur >= maxStreamInFlightPerConn
+              then pure Nothing
               else do
-                cur <- readTVar inFlightVar
-                if cur >= maxStreamInFlightPerConn
-                  then retry
-                  else do
-                    writeTVar inFlightVar (cur + 1)
-                    pure True
-       in if readTimeoutMs <= 0
-            then waitAct
+                writeTVar inFlightVar (cur + 1)
+                pure (Just True)
+      case mFast of
+        Just ok -> pure ok
+        Nothing ->
+          if readTimeoutMs <= 0
+            then atomically $ do
+              isStalled <- readTVar stalledVar
+              if isStalled
+                then pure False
+                else do
+                  cur <- readTVar inFlightVar
+                  if cur >= maxStreamInFlightPerConn
+                    then retry
+                    else do
+                      writeTVar inFlightVar (cur + 1)
+                      pure True
             else do
-              mAdmitted <- timeout (readTimeoutMs * 1000) waitAct
-              pure (maybe False id mAdmitted)
+              timedOutVar <- registerDelay (readTimeoutMs * 1000)
+              atomically $ do
+                isStalled <- readTVar stalledVar
+                if isStalled
+                  then pure False
+                  else do
+                    cur <- readTVar inFlightVar
+                    if cur < maxStreamInFlightPerConn
+                      then do
+                        writeTVar inFlightVar (cur + 1)
+                        pure True
+                      else do
+                        timedOut <- readTVar timedOutVar
+                        if timedOut then pure False else retry
 
     readerLoop writeQ inFlightVar stalledVar nextHandlerId handlersVar = do
       stalled <- readTVarIO stalledVar
@@ -409,8 +434,8 @@ runStreamServerLoopWithDrain readTimeoutMs writeTimeoutMs mShutdown stream handl
           case ePkt of
             Left _ -> pure ()
             Right raw -> do
-              mSpawned <- mask $ \restore -> do
-                admitted <- restore (waitForSlot inFlightVar stalledVar)
+              mSpawned <- mask_ $ do
+                admitted <- waitForSlot inFlightVar stalledVar
                 if not admitted
                   then pure Nothing
                   else
@@ -705,46 +730,50 @@ sendViaStreamPoolVerified ::
   IO (Either Text Packet)
 sendViaStreamPoolVerified pool timeoutMs validateResp buildPkt = do
   let boundedMs = max 50 timeoutMs
-  eLease <- acquireSlotAndIdWithTimeout pool boundedMs 1
-  case eLease of
-    Left err -> pure (Left err)
-    Right (slot, pid, sawBadVar, respVar) ->
-      bracket (pure ()) (\_ -> releaseSlotId slot pid) $ \_ -> do
-        pkt <- buildPkt pid
-        atomically $
-          modifyTVar'
-            (ssPending slot)
-            (IntMap.insert (fromIntegral pid) (StreamPendingWaiter (validateResp pkt) sawBadVar respVar))
-        case encodePacketStrict pkt of
-          Left err -> pure (Left ("Stream encode error: " <> T.pack (show err)))
-          Right wire -> do
-            mQueued <-
-              timeout (boundedMs * 1000) $
-                atomically $ do
-                  ok <- readTVar (ssAlive slot)
-                  if not ok
-                    then pure False
-                    else do
-                      writeTBQueue (ssWriteQ slot) wire
-                      pure True
-            case mQueued of
-              Nothing -> do
-                markSlotDead pool slot "Stream write queue timed out"
-                pure (Left "Stream send timed out (write queue full)")
-              Just False -> do
-                markSlotDead pool slot "stream slot disconnected"
-                pure (Left "Stream send failed: stream slot disconnected")
-              Just True -> do
-                mResp <- timeout (boundedMs * 1000) (atomically (takeTMVar respVar))
-                case mResp of
-                  Nothing -> do
-                    hadBad <- readTVarIO sawBadVar
-                    pure $
-                      Left $
-                        if hadBad
-                          then "Invalid upstream response authenticator"
-                          else "Stream upstream timed out"
-                  Just res -> pure res
+  bracket
+    (acquireSlotAndIdWithTimeout pool boundedMs 1)
+    (either (const (pure ())) (\(slot, pid, _, _) -> releaseSlotId slot pid))
+    $ \eLease ->
+      case eLease of
+        Left err -> pure (Left err)
+        Right (slot, pid, sawBadVar, respVar) -> do
+          pkt <- buildPkt pid
+          atomically $ do
+            alive <- readTVar (ssAlive slot)
+            unless (not alive) $
+              modifyTVar'
+                (ssPending slot)
+                (IntMap.insert (fromIntegral pid) (StreamPendingWaiter (validateResp pkt) sawBadVar respVar))
+          case encodePacketStrict pkt of
+            Left err -> pure (Left ("Stream encode error: " <> T.pack (show err)))
+            Right wire -> do
+              mQueued <-
+                timeout (boundedMs * 1000) $
+                  atomically $ do
+                    ok <- readTVar (ssAlive slot)
+                    if not ok
+                      then pure False
+                      else do
+                        writeTBQueue (ssWriteQ slot) wire
+                        pure True
+              case mQueued of
+                Nothing -> do
+                  markSlotDead pool slot "Stream write queue timed out"
+                  pure (Left "Stream send timed out (write queue full)")
+                Just False -> do
+                  markSlotDead pool slot "stream slot disconnected"
+                  pure (Left "Stream send failed: stream slot disconnected")
+                Just True -> do
+                  mResp <- timeout (boundedMs * 1000) (atomically (takeTMVar respVar))
+                  case mResp of
+                    Nothing -> do
+                      hadBad <- readTVarIO sawBadVar
+                      pure $
+                        Left $
+                          if hadBad
+                            then "Invalid upstream response authenticator"
+                            else "Stream upstream timed out"
+                    Just res -> pure res
 
 -- | Send a request over a pooled TCP / RadSec stream following 't:RetransmitPolicy'.
 -- On reliable stream transports (RFC 6613 / RFC 6614), TCP handles segment loss;
