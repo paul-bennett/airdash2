@@ -690,6 +690,14 @@ validateConfig cfg = do
     validateListener l
       | lcPort l < 0 || lcPort l > 65535 =
           Left ("Listener '" <> lcName l <> "' has out-of-range port: " <> T.pack (show (lcPort l)))
+      | secStrictRadSecPorts (cfgSecurity cfg) && lcTransport l == TransportRadSec && lcPort l `elem` legacyPlaintextRadiusPorts =
+          Left
+            ( "RadSec listener '"
+                <> lcName l
+                <> "' cannot bind to legacy plaintext RADIUS port "
+                <> T.pack (show (lcPort l))
+                <> " when security.strict_radsec_ports is enabled; use port 2083 (draft-ietf-radext-radiusdtls-bis)"
+            )
       | Just n <- lcMaxPacketLength l, lcTransport l == TransportUDP && n /= maxPacketLength =
           Left ("UDP listener '" <> lcName l <> "' max_packet_length must be 4096 (RFC 2865); RFC 7930 >4096B packets require TCP or RadSec")
       | Just n <- lcMaxPacketLength l, n < maxPacketLength || n > maxStreamPacketLength =
@@ -879,6 +887,7 @@ validateConfig cfg = do
                 (missing : _) ->
                   Left ("Route " <> rcName route <> " references unknown upstream: " <> unTargetId missing)
                 [] -> do
+                  validateNoPlaintextFallback (rcName route) (facTargets fac)
                   case facResponsePolicy fac of
                     RpcPrimaryOnly (Just p)
                       | p `notElem` facTargets fac ->
@@ -910,7 +919,8 @@ validateConfig cfg = do
                   case filter (`notElem` knownTargets) allTargets of
                     (missing : _) ->
                       Left ("Route " <> rcName route <> " references unknown upstream: " <> unTargetId missing)
-                    [] ->
+                    [] -> do
+                      validateNoPlaintextFallback (rcName route) allTargets
                       case [(k, w) | (k, w) <- Map.toList (lbacWeights lbac), w <= 0] of
                         ((badTarget, badW) : _) ->
                           Left
@@ -922,6 +932,28 @@ validateConfig cfg = do
                                 <> badTarget
                             )
                         [] -> Right ()
+
+    validateNoPlaintextFallback rName targetIds
+      | not (secForbidPlaintextFallback (cfgSecurity cfg)) = Right ()
+      | routeMixesRadSecAndPlaintext upstreamTransportMap targetIds =
+          Left
+            ( "Route "
+                <> rName
+                <> " mixes RadSec and plaintext UDP/TCP upstreams, which is forbidden when security.forbid_plaintext_fallback is enabled (draft-ietf-radext-radiusdtls-bis anti-downgrade)"
+            )
+      | otherwise = Right ()
+
+    upstreamTransportMap = Map.fromList [(udId u, udTransport u) | u <- cfgUpstreams cfg]
+
+legacyPlaintextRadiusPorts :: [Int]
+legacyPlaintextRadiusPorts = [1812, 1813, 3799]
+
+routeMixesRadSecAndPlaintext :: Map TargetId TransportKind -> [TargetId] -> Bool
+routeMixesRadSecAndPlaintext transportMap tids =
+  let kinds = [k | tid <- tids, Just k <- [Map.lookup tid transportMap]]
+      hasRadSec = TransportRadSec `elem` kinds
+      hasPlain = any (\k -> k == TransportUDP || k == TransportTCP) kinds
+   in hasRadSec && hasPlain
 
 isValidAddressSpec :: Text -> Bool
 isValidAddressSpec spec
@@ -946,13 +978,23 @@ parseStrictNonNegInt t
       let n = T.foldl' (\acc c -> acc * 10 + fromIntegral (fromEnum c - fromEnum '0')) (0 :: Integer) t
        in if n <= fromIntegral (maxBound :: Int) then Just (fromIntegral n) else Nothing
 
--- | Produce non-fatal @draft-ietf-radext-deprecating-radius@ security audit
--- warnings for an 't:AirdashConfig' (e.g., UDP shared secrets shorter than
--- 16 octets, plaintext REST backends, RadSec listeners without mTLS, or
--- @insecure_skip_verify: true@), suitable for @airdash2 --check-config@.
+-- | Produce non-fatal @draft-ietf-radext-deprecating-radius@ and
+-- @draft-ietf-radext-radiusdtls-bis@ security audit warnings for an
+-- 't:AirdashConfig' (e.g., UDP shared secrets shorter than 16 octets, plaintext
+-- REST backends, RadSec listeners without mTLS or on legacy plaintext ports,
+-- mixed RadSec/plaintext downgrade routes, wildcard RadSec clients without
+-- @cert_match@, or @insecure_skip_verify: true@), suitable for @airdash2 --check-config@.
 auditConfigWarnings :: AirdashConfig -> [Text]
 auditConfigWarnings cfg =
   let hasUdpListener = any (\l -> lcTransport l == TransportUDP) (cfgListeners cfg)
+      hasMtlsRadSecListener =
+        any
+          ( \l ->
+              lcTransport l == TransportRadSec
+                && maybe True tlsRequireClientCert (lcTls l)
+          )
+          (cfgListeners cfg)
+      upstreamTransportMap = Map.fromList [(udId u, udTransport u) | u <- cfgUpstreams cfg]
       clientWarns =
         if hasUdpListener
           then
@@ -989,12 +1031,46 @@ auditConfigWarnings cfg =
       radsecNoMtlsWarns =
         [ "RadSec listener '"
             <> lcName l
-            <> "' has tls.require_client_cert disabled; RFC 6614 requires mutual TLS authentication"
+            <> "' has tls.require_client_cert disabled; draft-ietf-radext-radiusdtls-bis requires mutual TLS authentication"
         | l <- cfgListeners cfg
         , lcTransport l == TransportRadSec
         , Just t <- [lcTls l]
         , not (tlsRequireClientCert t)
         ]
+      radsecLegacyPortWarns =
+        [ "RadSec listener '"
+            <> lcName l
+            <> "' is bound to legacy plaintext RADIUS port "
+            <> T.pack (show (lcPort l))
+            <> "; draft-ietf-radext-radiusdtls-bis mandates separating RadSec onto port 2083"
+        | l <- cfgListeners cfg
+        , lcTransport l == TransportRadSec
+        , lcPort l `elem` legacyPlaintextRadiusPorts
+        ]
+      radsecDowngradeWarns =
+        [ "Route '"
+            <> rcName r
+            <> "' mixes RadSec and plaintext UDP/TCP upstreams; enable security.forbid_plaintext_fallback to prevent TLS downgrade attacks"
+        | r <- cfgRoutes cfg
+        , let tids =
+                case rcAction r of
+                  ActionForward fac -> facTargets fac
+                  ActionLoadBalance lbac ->
+                    lbacTargets lbac <> map TargetId (Map.keys (lbacWeights lbac))
+                  _ -> []
+        , routeMixesRadSecAndPlaintext upstreamTransportMap tids
+        ]
+      radsecWildcardNoCertMatchWarns =
+        if hasMtlsRadSecListener
+          then
+            [ "Client '"
+                <> unClientId (cdId c)
+                <> "' matches wildcard address '*' without cert_match; draft-ietf-radext-radiusdtls-bis / RFC 9525 recommends binding RadSec peers via X.509 subjectAltName (cert_match)"
+            | c <- cfgClients cfg
+            , cdAddress c == "*"
+            , cdCertMatch c == Nothing
+            ]
+          else []
       insecureTlsWarns =
         [ "Listener '" <> lcName l <> "' has tls.insecure_skip_verify enabled; disable in production"
         | l <- cfgListeners cfg
@@ -1015,7 +1091,14 @@ auditConfigWarnings cfg =
              | Just t <- [telOtlpTls (cfgTelemetry cfg)]
              , tlsInsecureSkipVerify t
              ]
-   in clientWarns <> upstreamWarns <> restWarns <> radsecNoMtlsWarns <> insecureTlsWarns
+   in clientWarns
+        <> upstreamWarns
+        <> restWarns
+        <> radsecNoMtlsWarns
+        <> radsecLegacyPortWarns
+        <> radsecDowngradeWarns
+        <> radsecWildcardNoCertMatchWarns
+        <> insecureTlsWarns
 
 -- | Build all YAML-configured auth/directory backend drivers into a fresh 'Map'
 -- without mutating any live 'BackendRegistry'. If any backend fails to initialize,

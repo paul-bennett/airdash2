@@ -17,6 +17,7 @@ module Airdash.Types
   , TransportKind (..)
   , ListenerRole (..)
   , TlsConfig (..)
+  , TlsMinVersion (..)
   , OcspFailMode (..)
   , defaultTlsConfig
   , defaultRadSecAlpn
@@ -156,12 +157,37 @@ instance ToJSON OcspFailMode where
   toJSON OcspSoftFail = toJSON ("soft" :: Text)
   toJSON OcspHardFail = toJSON ("hard" :: Text)
 
+-- | Minimum TLS protocol version permitted for RadSec and outbound TLS
+-- connections per RFC 9325 (BCP 195) and @draft-ietf-radext-radiusdtls-bis@.
+data TlsMinVersion
+  = TlsMin12
+  -- ^ Allow TLS 1.3 and TLS 1.2 (RFC 9325 baseline; default).
+  | TlsMin13
+  -- ^ Require TLS 1.3 or later only (strict BCP 195 / RFC 9765 RADIUS/1.1).
+  deriving stock (Eq, Ord, Show, Generic)
+
+instance FromJSON TlsMinVersion where
+  parseJSON = withText "TlsMinVersion" $ \t ->
+    case T.toLower (T.strip t) of
+      "1.2" -> pure TlsMin12
+      "tls1.2" -> pure TlsMin12
+      "tls12" -> pure TlsMin12
+      "1.3" -> pure TlsMin13
+      "tls1.3" -> pure TlsMin13
+      "tls13" -> pure TlsMin13
+      other -> fail ("Unknown tls min_version (expected '1.2' or '1.3'): " <> T.unpack other)
+
+instance ToJSON TlsMinVersion where
+  toJSON TlsMin12 = toJSON ("1.2" :: Text)
+  toJSON TlsMin13 = toJSON ("1.3" :: Text)
+
 -- | Default RadSec ALPN protocol list (@[\"radius/1.0\"]@).
 defaultRadSecAlpn :: [Text]
 defaultRadSecAlpn = ["radius/1.0"]
 
--- | TLS / mTLS certificate, revocation (CRL/OCSP), ALPN, and verification
--- configuration for RadSec (RFC 6614) and outbound HTTPS/gRPC clients.
+-- | TLS / mTLS certificate, revocation (CRL/OCSP), ALPN, minimum version, and
+-- verification configuration for RadSec (RFC 6614 / @draft-ietf-radext-radiusdtls-bis@)
+-- and outbound HTTPS/gRPC clients.
 data TlsConfig = TlsConfig
   { tlsCertFile :: !(Maybe FilePath)
   , tlsKeyFile :: !(Maybe FilePath)
@@ -183,11 +209,14 @@ data TlsConfig = TlsConfig
   -- ^ Failure policy on OCSP responder network/timeout errors (default 'OcspSoftFail'; explicit @revoked@ always rejects).
   , tlsOcspTimeoutMs :: !Int
   -- ^ HTTP OCSP responder query timeout in milliseconds (default @3000@).
+  , tlsMinVersion :: !TlsMinVersion
+  -- ^ Minimum TLS protocol version per RFC 9325 (@\"1.2\"@ default, or @\"1.3\"@ strict).
   }
   deriving stock (Eq, Show, Generic)
 
 -- | Default 't:TlsConfig' (mTLS client cert required on servers, strict verification,
--- @[\"radius/1.0\"]@ ALPN offered without requiring ALPN, no CRL/OCSP configured).
+-- TLS 1.2+ minimum per RFC 9325, @[\"radius/1.0\"]@ ALPN offered without requiring ALPN,
+-- no CRL/OCSP configured).
 defaultTlsConfig :: TlsConfig
 defaultTlsConfig =
   TlsConfig
@@ -204,6 +233,7 @@ defaultTlsConfig =
     , tlsOcspResponderUrl = Nothing
     , tlsOcspFailMode = OcspSoftFail
     , tlsOcspTimeoutMs = 3000
+    , tlsMinVersion = TlsMin12
     }
 
 instance FromJSON TlsConfig where
@@ -222,6 +252,7 @@ instance FromJSON TlsConfig where
       <*> o .:? "ocsp_responder_url"
       <*> o .:? "ocsp_fail_mode" .!= OcspSoftFail
       <*> o .:? "ocsp_timeout_ms" .!= 3000
+      <*> o .:? "min_version" .!= TlsMin12
 
 -- | RFC 5997 @Status-Server@ active health probe and passive circuit-breaker
 -- configuration for an upstream target.
@@ -301,6 +332,10 @@ data SecurityConfig = SecurityConfig
   -- ^ Default maximum RADIUS packet length in octets for TCP and RadSec (RFC 7930, range @4096..65535@; default @65535@). UDP is always locked at @4096@.
   , secEnableProtocolError :: !Bool
   -- ^ Emit signed RFC 7930 @Protocol-Error@ (Code 52) replies on TCP and RadSec for authenticated @Response-Too-Big@ (601) and disallowed role packet codes (404) (default @True@).
+  , secForbidPlaintextFallback :: !Bool
+  -- ^ @draft-ietf-radext-radiusdtls-bis@ anti-downgrade: reject routes that mix RadSec with plaintext UDP/TCP upstreams (default @False@; @True@ in strict profile).
+  , secStrictRadSecPorts :: !Bool
+  -- ^ @draft-ietf-radext-radiusdtls-bis@ port separation: reject RadSec listeners bound to legacy plaintext ports 1812/1813/3799 (default @False@; @True@ in strict profile).
   }
   deriving stock (Eq, Show, Generic)
 
@@ -330,11 +365,15 @@ defaultSecurityConfig =
     , secShutdownDrainTimeoutMs = 5000
     , secMaxStreamPacketLength = maxStreamPacketLength
     , secEnableProtocolError = True
+    , secForbidPlaintextFallback = False
+    , secStrictRadSecPorts = False
     }
 
--- | Opt-in strict @draft-ietf-radext-deprecating-radius@ hardening profile:
--- requires @Message-Authenticator@ on all packet types, disables plaintext UDP,
--- enforces @>= 16@-octet shared secrets, and enables Blast-RADIUS proxy-state checks.
+-- | Opt-in strict @draft-ietf-radext-deprecating-radius@ & @draft-ietf-radext-radiusdtls-bis@
+-- hardening profile: requires @Message-Authenticator@ on all packet types, disables
+-- plaintext UDP, enforces @>= 16@-octet shared secrets, forbids RadSec-to-plaintext
+-- route downgrade, enforces RadSec port separation from 1812/1813/3799, and enables
+-- Blast-RADIUS proxy-state checks.
 strictSecurityConfig :: SecurityConfig
 strictSecurityConfig =
   defaultSecurityConfig
@@ -342,6 +381,8 @@ strictSecurityConfig =
     , secRequireMessageAuthenticatorAll = True
     , secDisableUdp = True
     , secMinUdpSecretBytes = 16
+    , secForbidPlaintextFallback = True
+    , secStrictRadSecPorts = True
     }
 
 instance FromJSON SecurityConfig where
@@ -371,6 +412,8 @@ instance FromJSON SecurityConfig where
       <*> o .:? "shutdown_drain_timeout_ms" .!= secShutdownDrainTimeoutMs baseCfg
       <*> o .:? "max_stream_packet_length" .!= secMaxStreamPacketLength baseCfg
       <*> o .:? "enable_protocol_error" .!= secEnableProtocolError baseCfg
+      <*> o .:? "forbid_plaintext_fallback" .!= secForbidPlaintextFallback baseCfg
+      <*> o .:? "strict_radsec_ports" .!= secStrictRadSecPorts baseCfg
 
 instance ToJSON SecurityConfig where
   toJSON sc =
@@ -397,6 +440,8 @@ instance ToJSON SecurityConfig where
       , "shutdown_drain_timeout_ms" .= secShutdownDrainTimeoutMs sc
       , "max_stream_packet_length" .= secMaxStreamPacketLength sc
       , "enable_protocol_error" .= secEnableProtocolError sc
+      , "forbid_plaintext_fallback" .= secForbidPlaintextFallback sc
+      , "strict_radsec_ports" .= secStrictRadSecPorts sc
       ]
 
 -- | Pure X.509 peer leaf certificate identity matcher for RadSec 't:ClientDef' entries.

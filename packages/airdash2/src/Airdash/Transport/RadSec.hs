@@ -13,6 +13,9 @@
 module Airdash.Transport.RadSec
   ( RadSecServerContext (..)
   , RadSecClientContext (..)
+  , RadSecSessionInfo (..)
+  , rfc9325Ciphers
+  , supportedTlsVersionsFor
   , buildServerTlsParams
   , buildServerRadSecContext
   , buildClientTlsParams
@@ -25,9 +28,11 @@ module Airdash.Transport.RadSec
   , acceptRadSec
   , acceptRadSecWithTimeout
   , acceptRadSecWithPeerCert
+  , acceptRadSecWithSessionInfo
   , connectRadSec
   , connectRadSecWithTimeout
   , connectRadSecWithContext
+  , connectRadSecWithSessionInfo
   , startRadSecListener
   , startRadSecListenerWithLimits
   , startRadSecListenerDynamic
@@ -80,7 +85,7 @@ import Airdash.Transport.Revocation
   )
 import Airdash.Transport.Stream
 import Airdash.Transport.UDP (sockAddrToPeer)
-import Airdash.Types (PeerAddr (..), TlsConfig (..), defaultTlsConfig)
+import Airdash.Types (PeerAddr (..), TlsConfig (..), TlsMinVersion (..), defaultTlsConfig)
 
 trySync :: IO a -> IO (Either SomeException a)
 trySync act = do
@@ -150,6 +155,27 @@ data RadSecClientContext = RadSecClientContext
   , rccRequireAlpn :: !Bool
   , rccAlpnProtocols :: ![ByteString]
   }
+
+-- | Negotiated TLS session metadata returned immediately after a RadSec
+-- handshake (verified peer leaf certificate, negotiated ALPN protocol, and
+-- negotiated TLS protocol version).
+data RadSecSessionInfo = RadSecSessionInfo
+  { rsiPeerLeafCert :: !(Maybe X509.SignedCertificate)
+  , rsiNegotiatedAlpn :: !(Maybe ByteString)
+  , rsiTlsVersion :: !(Maybe TLS.Version)
+  }
+  deriving stock (Eq, Show)
+
+-- | RFC 9325 (BCP 195) & @draft-ietf-radext-radiusdtls-bis@ audited AEAD + PFS
+-- cipher suites for TLS 1.3 and TLS 1.2 (zero CBC, zero static-RSA, zero RC4,
+-- zero 3DES, zero NULL, zero SHA-1).
+rfc9325Ciphers :: [TLS.Cipher]
+rfc9325Ciphers = TLSCipher.ciphersuite_strong
+
+-- | Supported 'TLS.Version' list derived from 't:TlsMinVersion' per RFC 9325.
+supportedTlsVersionsFor :: TlsMinVersion -> [TLS.Version]
+supportedTlsVersionsFor TlsMin12 = [TLS.TLS13, TLS.TLS12]
+supportedTlsVersionsFor TlsMin13 = [TLS.TLS13]
 
 normalizeAlpnProtocols :: [Text] -> [ByteString]
 normalizeAlpnProtocols = filter (not . BS.null) . map (TE.encodeUtf8 . T.strip)
@@ -266,6 +292,10 @@ buildServerRadSecContext cfg =
                                 pure (Just (c, m))
                               else pure Nothing
                           let alpnBytes = normalizeAlpnProtocols (tlsAlpnProtocols cfg)
+                              effMinVer =
+                                if alpnBytes == ["radius/1.1"]
+                                  then TlsMin13
+                                  else tlsMinVersion cfg
                               alpnHook =
                                 if null alpnBytes
                                   then Nothing
@@ -288,8 +318,8 @@ buildServerRadSecContext cfg =
                                   }
                               supported =
                                 def
-                                  { TLS.supportedCiphers = TLSCipher.ciphersuite_strong
-                                  , TLS.supportedVersions = [TLS.TLS13, TLS.TLS12]
+                                  { TLS.supportedCiphers = rfc9325Ciphers
+                                  , TLS.supportedVersions = supportedTlsVersionsFor effMinVer
                                   }
                               hooks =
                                 def
@@ -388,7 +418,7 @@ validateServerCertificateForIp host ipBytes store cache _sid chain@(X509.Certifi
   pure (reasons <> ipReasons)
 
 -- | Build a TLS 1.2/1.3 't:RadSecClientContext' (including ALPN offer & requirement,
--- local CRL verification, and optional active HTTP OCSP verification).
+-- minimum TLS version, local CRL verification, and optional active HTTP OCSP verification).
 buildClientRadSecContext :: String -> Int -> Maybe TlsConfig -> IO (Either Text RadSecClientContext)
 buildClientRadSecContext host _port mCfg = do
   let cfg = maybe (defaultTlsConfig {tlsRequireClientCert = False}) id mCfg
@@ -400,6 +430,10 @@ buildClientRadSecContext host _port mCfg = do
           Just _ -> ("", False)
           Nothing -> (targetName, not (null targetName))
       alpnBytes = normalizeAlpnProtocols (tlsAlpnProtocols cfg)
+      effMinVer =
+        if alpnBytes == ["radius/1.1"]
+          then TlsMin13
+          else tlsMinVersion cfg
   eCred <-
     case (tlsCertFile cfg, tlsKeyFile cfg) of
       (Just certPath, Just keyPath) ->
@@ -447,8 +481,8 @@ buildClientRadSecContext host _port mCfg = do
                       }
                   supported =
                     (TLS.clientSupported baseParams)
-                      { TLS.supportedCiphers = TLSCipher.ciphersuite_strong
-                      , TLS.supportedVersions = [TLS.TLS13, TLS.TLS12]
+                      { TLS.supportedCiphers = rfc9325Ciphers
+                      , TLS.supportedVersions = supportedTlsVersionsFor effMinVer
                       }
                   baseServerCertHook =
                     case mLiteralIp of
@@ -586,7 +620,20 @@ acceptRadSecWithPeerCert ::
   Socket ->
   Text ->
   IO (ByteStream, Maybe X509.SignedCertificate)
-acceptRadSecWithPeerCert hsTimeoutMs rsc sock peer = mask $ \restore -> do
+acceptRadSecWithPeerCert hsTimeoutMs rsc sock peer = do
+  (bs, info) <- acceptRadSecWithSessionInfo hsTimeoutMs rsc sock peer
+  pure (bs, rsiPeerLeafCert info)
+
+-- | Perform a server-side RadSec TLS handshake using a 't:RadSecServerContext',
+-- enforcing @require_alpn@ when configured and returning both the 't:ByteStream'
+-- and full 't:RadSecSessionInfo' (peer leaf cert, negotiated ALPN, and TLS version).
+acceptRadSecWithSessionInfo ::
+  Int ->
+  RadSecServerContext ->
+  Socket ->
+  Text ->
+  IO (ByteStream, RadSecSessionInfo)
+acceptRadSecWithSessionInfo hsTimeoutMs rsc sock peer = mask $ \restore -> do
   ctx <- TLS.contextNew sock (rscServerParams rsc)
   let closeOnErr =
         (TLS.contextClose ctx `catchSync` (\_ -> pure ()))
@@ -602,13 +649,25 @@ acceptRadSecWithPeerCert hsTimeoutMs rsc sock peer = mask $ \restore -> do
       whenRequireAlpn ctx (rscRequireAlpn rsc) (rscAlpnProtocols rsc)
     )
     `onException` closeOnErr
+  sessionInfo <- readRadSecSessionInfo ctx
+  bs <- tlsToByteStream ctx sock peer
+  pure (bs, sessionInfo)
+
+readRadSecSessionInfo :: TLS.Context -> IO RadSecSessionInfo
+readRadSecSessionInfo ctx = do
   mChain <- TLS.getClientCertificateChain ctx
   let mLeaf =
         case mChain of
           Just (X509.CertificateChain (leaf : _)) -> Just leaf
           _ -> Nothing
-  bs <- tlsToByteStream ctx sock peer
-  pure (bs, mLeaf)
+  mAlpn <- TLS.getNegotiatedProtocol ctx
+  mInfo <- TLS.contextGetInformation ctx
+  pure
+    RadSecSessionInfo
+      { rsiPeerLeafCert = mLeaf
+      , rsiNegotiatedAlpn = mAlpn
+      , rsiTlsVersion = fmap TLS.infoVersion mInfo
+      }
 
 whenRequireAlpn :: TLS.Context -> Bool -> [ByteString] -> IO ()
 whenRequireAlpn _ False _ = pure ()
@@ -634,7 +693,14 @@ connectRadSecWithTimeout hsTimeoutMs params sock peer =
 -- | Perform a client-side RadSec TLS handshake using a 't:RadSecClientContext',
 -- enforcing @require_alpn@ when configured, and wrap it as a 't:ByteStream'.
 connectRadSecWithContext :: Int -> RadSecClientContext -> Socket -> Text -> IO ByteStream
-connectRadSecWithContext hsTimeoutMs rcc sock peer = mask $ \restore -> do
+connectRadSecWithContext hsTimeoutMs rcc sock peer =
+  fst <$> connectRadSecWithSessionInfo hsTimeoutMs rcc sock peer
+
+-- | Perform a client-side RadSec TLS handshake using a 't:RadSecClientContext',
+-- enforcing @require_alpn@ when configured, and returning both the 't:ByteStream'
+-- and negotiated 't:RadSecSessionInfo'.
+connectRadSecWithSessionInfo :: Int -> RadSecClientContext -> Socket -> Text -> IO (ByteStream, RadSecSessionInfo)
+connectRadSecWithSessionInfo hsTimeoutMs rcc sock peer = mask $ \restore -> do
   ctx <- TLS.contextNew sock (rccClientParams rcc)
   ( do
       if hsTimeoutMs <= 0
@@ -647,7 +713,9 @@ connectRadSecWithContext hsTimeoutMs rcc sock peer = mask $ \restore -> do
       whenRequireAlpn ctx (rccRequireAlpn rcc) (rccAlpnProtocols rcc)
     )
     `onException` (TLS.contextClose ctx `catchSync` (\_ -> pure ()))
-  tlsToByteStream ctx sock peer
+  sessionInfo <- readRadSecSessionInfo ctx
+  bs <- tlsToByteStream ctx sock peer
+  pure (bs, sessionInfo)
 
 tlsToByteStream :: TLS.Context -> Socket -> Text -> IO ByteStream
 tlsToByteStream ctx sock peer = do

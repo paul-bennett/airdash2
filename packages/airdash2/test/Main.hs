@@ -6773,6 +6773,172 @@ liveIntegrationTests dict =
               assertBool ("Expected reload to unreachable OCSP hard-fail to succeed, got: " <> show eHardDown) (either (const False) (const True) eHardDown)
               rHardDown <- sendClientRequest dict (mkCli radPort cliGoodCert cliGoodKey) (singleShotPolicy 1200) (Just 6) True AccessRequest [("User-Name", "hard-down")] (\_ _ -> pure ())
               assertBool ("Expected OcspHardFail to reject handshake on unreachable responder, got: " <> show rHardDown) (either (const True) (const False) rHardDown)
+    , testCase "Issue #20: RFC 9325 cipher suite audit, TLS 1.3 min_version, anti-downgrade & port separation, and multi-connection RadSec" $ do
+        -- 1. Pure RFC 9325 (BCP 195) cipher suite audit: strictly AEAD + PFS, zero legacy primitives
+        assertBool "rfc9325Ciphers must be non-empty" (not (null rfc9325Ciphers))
+        let cipherNames = map (T.pack . TLS.cipherName) rfc9325Ciphers
+            forbiddenSubstrings = ["CBC", "RC4", "3DES", "DES", "NULL", "SHA1", "_SHA", "MD5", "EXPORT", "TLS_RSA_"]
+            hasForbidden nm =
+              any
+                ( \bad ->
+                    if bad == "_SHA"
+                      then "_SHA" `T.isSuffixOf` nm
+                      else bad `T.isInfixOf` nm
+                )
+                forbiddenSubstrings
+            isAead nm = "GCM" `T.isInfixOf` nm || "CCM" `T.isInfixOf` nm || "POLY1305" `T.isInfixOf` nm
+        mapM_
+          ( \nm -> do
+              assertBool ("Forbidden non-RFC9325 cipher: " <> T.unpack nm) (not (hasForbidden nm))
+              assertBool ("Non-AEAD cipher in rfc9325Ciphers: " <> T.unpack nm) (isAead nm)
+          )
+          cipherNames
+        supportedTlsVersionsFor TlsMin12 @?= [TLS.TLS13, TLS.TLS12]
+        supportedTlsVersionsFor TlsMin13 @?= [TLS.TLS13]
+
+        -- 2. Anti-downgrade (forbid_plaintext_fallback), port separation (strict_radsec_ports), and auditConfigWarnings
+        let mixedDowngradeYaml strictFlags =
+              BS8.unlines $
+                [ "security:" ]
+                  <> strictFlags
+                  <> [ "listeners:"
+                     , "  - name: radsec-legacy-port"
+                     , "    host: 127.0.0.1"
+                     , "    port: 1812"
+                     , "    transport: radsec"
+                     , "    role: radsec"
+                     , "    tls:"
+                     , "      cert_file: /tmp/s.crt"
+                     , "      key_file: /tmp/s.key"
+                     , "      ca_file: /tmp/ca.crt"
+                     , "      min_version: '1.3'"
+                     , "clients:"
+                     , "  - id: wild-radsec"
+                     , "    address: '*'"
+                     , "    secret: radsec"
+                     , "upstreams:"
+                     , "  - id: up-radsec"
+                     , "    host: 127.0.0.1"
+                     , "    port: 2083"
+                     , "    transport: radsec"
+                     , "  - id: up-udp"
+                     , "    host: 127.0.0.1"
+                     , "    port: 1812"
+                     , "    transport: udp"
+                     , "    secret: super-long-secret-0123456789"
+                     , "routes:"
+                     , "  - name: mixed-route"
+                     , "    action:"
+                     , "      type: forward"
+                     , "      targets: [up-radsec, up-udp]"
+                     ]
+        -- With opt-in flags off (default), config is accepted but auditConfigWarnings flags all 3 hazards
+        cfgWarn <- either (assertFailure . T.unpack) pure (parseConfigYaml (mixedDowngradeYaml ["  forbid_plaintext_fallback: false", "  strict_radsec_ports: false"]))
+        validateConfig cfgWarn @?= Right ()
+        let warns = auditConfigWarnings cfgWarn
+        assertBool ("Expected legacy RadSec port 1812 audit warning, got: " <> show warns) (any ("port 1812" `T.isInfixOf`) warns)
+        assertBool ("Expected mixed RadSec/plaintext downgrade audit warning, got: " <> show warns) (any ("forbid_plaintext_fallback" `T.isInfixOf`) warns)
+        assertBool ("Expected wildcard RadSec client without cert_match audit warning, got: " <> show warns) (any ("cert_match" `T.isInfixOf`) warns)
+        -- With strict_radsec_ports: true -> rejected on port 1812
+        case parseConfigYaml (mixedDowngradeYaml ["  strict_radsec_ports: true", "  forbid_plaintext_fallback: false"]) of
+          Left err -> assertBool ("Expected strict_radsec_ports error, got: " <> T.unpack err) ("strict_radsec_ports" `T.isInfixOf` err)
+          Right _ -> assertFailure "Expected strict_radsec_ports: true to reject RadSec on port 1812"
+        -- With forbid_plaintext_fallback: true -> rejected on mixed RadSec + UDP route
+        case parseConfigYaml (mixedDowngradeYaml ["  strict_radsec_ports: false", "  forbid_plaintext_fallback: true"]) of
+          Left err -> assertBool ("Expected forbid_plaintext_fallback error, got: " <> T.unpack err) ("forbid_plaintext_fallback" `T.isInfixOf` err)
+          Right _ -> assertFailure "Expected forbid_plaintext_fallback: true to reject mixed RadSec+UDP route"
+
+        -- 3. Live TLS 1.3-only min_version enforcement, RadSecSessionInfo, and 4 concurrent RadSec sessions from same client
+        withSystemTempDirectory "airdash-20-bis" $ \tmpDir -> do
+          (caCert, srvCert, srvKey, cliCert, cliKey, _, _, _, _) <- generateTestCaAndPeers tmpDir Nothing
+          let srvTls =
+                defaultTlsConfig
+                  { tlsCertFile = Just srvCert
+                  , tlsKeyFile = Just srvKey
+                  , tlsCaFile = Just caCert
+                  , tlsRequireClientCert = True
+                  , tlsMinVersion = TlsMin13
+                  }
+              cfg =
+                AirdashConfig
+                  { cfgDictionaries = []
+                  , cfgListeners = [ListenerConfig "radsec-bis" "127.0.0.1" 0 TransportRadSec RoleRadSec (Just srvTls) Nothing Nothing]
+                  , cfgClients =
+                      [ ClientDef (ClientId "partner-a") "Partner A" "*" (SharedSecret "radsec") (Just (emptyCertMatchConfig {cmSanDns = ["*.partner-a.example"]}))
+                      ]
+                  , cfgUpstreams = []
+                  , cfgBackends = []
+                  , cfgRoutes = []
+                  , cfgDedup = defaultDedupConfig
+                  , cfgStatePin = defaultStatePinConfig
+                  , cfgSecurity = defaultSecurityConfig
+                  , cfgTelemetry = defaultTelemetryConfig
+                  }
+              echoUserPol :: Policy
+              echoUserPol pkt = do
+                d <- getDictionary
+                let uname = case getAttrByName d "User-Name" pkt of
+                      Right (Just (ValText u)) -> u
+                      _ -> "unknown"
+                pure (DecisionAccept [RawAvp 18 (TE.encodeUtf8 uname)])
+          bracket (runServerWithPolicy cfg echoUserPol >>= either (assertFailure . T.unpack) pure) stopServer $ \srv -> do
+            radPort <- maybe (assertFailure "Missing radsec-bis port") pure (Map.lookup "radsec-bis" (serverBoundPorts srv))
+            let cliTls13 =
+                  defaultTlsConfig
+                    { tlsCertFile = Just cliCert
+                    , tlsKeyFile = Just cliKey
+                    , tlsCaFile = Just caCert
+                    , tlsRequireClientCert = False
+                    , tlsServerName = Just "localhost"
+                    , tlsMinVersion = TlsMin13
+                    }
+            -- 3a. TLS 1.2-only client MUST be rejected by TLS 1.3-only server
+            Right baseCli12 <- buildClientTlsParams "127.0.0.1" radPort (Just (cliTls13 {tlsMinVersion = TlsMin12}))
+            let tls12OnlyParams =
+                  baseCli12
+                    { TLS.clientSupported = (TLS.clientSupported baseCli12) {TLS.supportedVersions = [TLS.TLS12]}
+                    }
+                hints = Sock.defaultHints {addrSocketType = Stream}
+            ai <- resolveAddrOne hints "127.0.0.1" (show radPort)
+            eTls12 <-
+              try @SomeException $
+                bracket (Sock.openSocket ai) Sock.close $ \sock -> do
+                  Sock.connect sock (addrAddress ai)
+                  ctx <- TLS.contextNew sock tls12OnlyParams
+                  TLS.handshake ctx
+            assertBool ("Expected TLS 1.2-only client to be rejected by min_version=1.3 server, got: " <> show eTls12) (either (const True) (const False) eTls12)
+
+            -- 3b. connectRadSecWithSessionInfo confirms negotiated TLS 1.3 + ALPN radius/1.0
+            Right rcc <- buildClientRadSecContext "127.0.0.1" radPort (Just cliTls13)
+            sessInfo <-
+              bracket (Sock.openSocket ai) Sock.close $ \sock -> do
+                Sock.connect sock (addrAddress ai)
+                (bs, info) <- connectRadSecWithSessionInfo 3000 rcc sock "127.0.0.1"
+                bsClose bs
+                pure info
+            rsiTlsVersion sessInfo @?= Just TLS.TLS13
+            rsiNegotiatedAlpn sessInfo @?= Just "radius/1.0"
+
+            -- 3c. 4 concurrent RadSec connections from the same cert-matched client identity succeed cleanly
+            let target = ClientTarget "127.0.0.1" radPort (SharedSecret "radsec") TransportRadSec (Just cliTls13)
+            results <-
+              mapConcurrently
+                ( \idx ->
+                    let uname = "conc-user-" <> T.pack (show (idx :: Int))
+                     in do
+                          eRes <- sendClientRequest dict target (singleShotPolicy 3000) (Just (fromIntegral idx)) True AccessRequest [("User-Name", uname)] (\_ _ -> pure ())
+                          pure (uname, eRes)
+                )
+                [1 .. 4]
+            mapM_
+              ( \(uname, eRes) ->
+                  case eRes of
+                    Right exch -> do
+                      pktCode (cerResponse exch) @?= AccessAccept
+                      getAttrByName dict "Reply-Message" (cerResponse exch) @?= Right (Just (ValText uname))
+                    Left err -> assertFailure ("Concurrent RadSec session " <> T.unpack uname <> " failed: " <> T.unpack err)
+              )
+              results
     ]
   where
     sendUdpOnceMaybe _ port wire =
