@@ -60,6 +60,7 @@ import Airdash.Transport
 import Airdash.Transport.CertMatch
 import Airdash.Transport.Dial
 import Airdash.Transport.RadSec
+import Airdash.Transport.Revocation
 import Airdash.Transport.Stream
 import Airdash.Transport.TCP (startTcpListenerWithLimits)
 import Airdash.Transport.UDP (sockAddrToPeer, startUdpListenerWithFilter, startUdpListenerWithOptions)
@@ -78,6 +79,17 @@ main = do
       , propertyTests
       , liveIntegrationTests dict
       ]
+
+mkTls :: Maybe FilePath -> Maybe FilePath -> Maybe FilePath -> Bool -> Bool -> Maybe String -> TlsConfig
+mkTls certF keyF caF reqCli skipVer sni =
+  defaultTlsConfig
+    { tlsCertFile = certF
+    , tlsKeyFile = keyF
+    , tlsCaFile = caF
+    , tlsRequireClientCert = reqCli
+    , tlsInsecureSkipVerify = skipVer
+    , tlsServerName = sni
+    }
 
 sampleContext :: RequestContext
 sampleContext =
@@ -579,7 +591,7 @@ liveIntegrationTests dict =
                                   0
                                   TransportRadSec
                                   RoleRadSec
-                                  (Just (TlsConfig (Just certFile) (Just keyFile) Nothing False False Nothing))
+                                  (Just (mkTls (Just certFile) (Just keyFile) Nothing False False Nothing))
                                   Nothing
                                   Nothing
                               ]
@@ -599,7 +611,7 @@ liveIntegrationTests dict =
                                   0
                                   1
                                   4
-                                  (Just (TlsConfig Nothing Nothing Nothing False True (Just "127.0.0.1")))
+                                  (Just (mkTls Nothing Nothing Nothing False True (Just "127.0.0.1")))
                                   defaultHealthCheckConfig
                                   Nothing
                                   Nothing
@@ -1879,7 +1891,7 @@ liveIntegrationTests dict =
           seenClientCerts <- newTVarIO ([] :: [[ByteString]])
           let radsecSec = SharedSecret "radsec"
               openInspectingRadSecClient port = do
-                Right baseParams <- buildClientTlsParams "127.0.0.1" port (Just (TlsConfig Nothing Nothing Nothing False True (Just "127.0.0.1")))
+                Right baseParams <- buildClientTlsParams "127.0.0.1" port (Just (mkTls Nothing Nothing Nothing False True (Just "127.0.0.1")))
                 certVar <- newTVarIO ([] :: [ByteString])
                 let hooks' =
                       (TLS.clientHooks baseParams)
@@ -1897,7 +1909,7 @@ liveIntegrationTests dict =
                 pure (bs, presented)
 
           -- Start mock RadSec upstream requiring mTLS client cert and capturing presented client certs
-          Right upTlsBase <- buildServerTlsParams (TlsConfig (Just upCert) (Just upKey) (Just upCert) True False Nothing)
+          Right upTlsBase <- buildServerTlsParams (mkTls (Just upCert) (Just upKey) (Just upCert) True False Nothing)
           let upTls =
                 upTlsBase
                   { TLS.serverHooks =
@@ -1940,7 +1952,7 @@ liveIntegrationTests dict =
                             0
                             TransportRadSec
                             RoleRadSec
-                            (Just (TlsConfig (Just sCert) (Just sKey) Nothing False False Nothing))
+                            (Just (mkTls (Just sCert) (Just sKey) Nothing False False Nothing))
                                   Nothing
                             Nothing
                         ]
@@ -1956,7 +1968,7 @@ liveIntegrationTests dict =
                             0
                             1
                             4
-                            (Just (TlsConfig (Just cCert) (Just cKey) Nothing False True (Just "127.0.0.1")))
+                            (Just (mkTls (Just cCert) (Just cKey) Nothing False True (Just "127.0.0.1")))
                             defaultHealthCheckConfig
                             Nothing
                             Nothing
@@ -2169,7 +2181,7 @@ liveIntegrationTests dict =
                           0
                           TransportRadSec
                           RoleRadSec
-                          (Just (TlsConfig (Just srvCert) (Just srvKey) (Just activeCa) True False Nothing))
+                          (Just (mkTls (Just srvCert) (Just srvKey) (Just activeCa) True False Nothing))
                                   Nothing
                           Nothing
                       ]
@@ -2185,8 +2197,8 @@ liveIntegrationTests dict =
               tryRadSecRequest port mCliCertKey pid = do
                 let tlsCfg =
                       case mCliCertKey of
-                        Just (c, k) -> TlsConfig (Just c) (Just k) Nothing False True (Just "127.0.0.1")
-                        Nothing -> TlsConfig Nothing Nothing Nothing False True (Just "127.0.0.1")
+                        Just (c, k) -> mkTls (Just c) (Just k) Nothing False True (Just "127.0.0.1")
+                        Nothing -> mkTls Nothing Nothing Nothing False True (Just "127.0.0.1")
                 Right tlsParams <- buildClientTlsParams "127.0.0.1" port (Just tlsCfg)
                 let hints = Sock.defaultHints {addrSocketType = Stream}
                 ai <- resolveAddrOne hints "127.0.0.1" (show port)
@@ -3311,17 +3323,18 @@ liveIntegrationTests dict =
 
           eSrvTls <-
             buildServerTlsParams
-              TlsConfig
+              defaultTlsConfig
                 { tlsCertFile = Just srvCert
                 , tlsKeyFile = Just srvKey
                 , tlsCaFile = Just caCert
                 , tlsRequireClientCert = True
                 , tlsInsecureSkipVerify = False
                 , tlsServerName = Nothing
+                , tlsAlpnProtocols = []
                 }
           srvTlsParams <- either (assertFailure . T.unpack) pure eSrvTls
           let clientMtlsCfg =
-                TlsConfig
+                defaultTlsConfig
                   { tlsCertFile = Just cliCert
                   , tlsKeyFile = Just cliKey
                   , tlsCaFile = Just caCert
@@ -3330,7 +3343,7 @@ liveIntegrationTests dict =
                   , tlsServerName = Just "localhost"
                   }
               clientNoCertCfg =
-                TlsConfig
+                defaultTlsConfig
                   { tlsCertFile = Nothing
                   , tlsKeyFile = Nothing
                   , tlsCaFile = Just caCert
@@ -3600,7 +3613,7 @@ liveIntegrationTests dict =
             , "/CN=127.0.0.1"
             ]
           closedCount <- newTVarIO (0 :: Int)
-          let srvTls = TlsConfig (Just srvCert) (Just srvKey) Nothing False False Nothing
+          let srvTls = mkTls (Just srvCert) (Just srvKey) Nothing False False Nothing
               limits =
                 defaultStreamListenerLimits
                   { sllReadTimeoutMs = 150
@@ -3611,7 +3624,7 @@ liveIntegrationTests dict =
             startRadSecListenerWithLimits "127.0.0.1" 0 srvTls (pure limits) (\_ raw -> pure (Just raw))
           let cleanupSrv = cancel radWorker >> Sock.close radSock
           flip finally cleanupSrv $ do
-            Right cliParams <- buildClientTlsParams "127.0.0.1" radPort (Just (TlsConfig Nothing Nothing Nothing False True (Just "127.0.0.1")))
+            Right cliParams <- buildClientTlsParams "127.0.0.1" radPort (Just (mkTls Nothing Nothing Nothing False True (Just "127.0.0.1")))
             ai <- resolveAddrOne (Sock.defaultHints {addrSocketType = Stream}) "127.0.0.1" (show radPort)
             bracket (Sock.openSocket ai) (\s -> Sock.close s `catch` (\(_ :: SomeException) -> pure ())) $ \cliSock -> do
               Sock.connect cliSock (addrAddress ai)
@@ -3737,12 +3750,12 @@ liveIntegrationTests dict =
           callProcess "openssl" ["x509", "-req", "-in", tmpDir </> "cli-noeku.csr", "-CA", caCert, "-CAkey", caKey, "-CAcreateserial", "-out", cliNoEkuCert, "-days", "1", "-extfile", cliNoEkuExt]
 
           -- buildServerTlsParams must fail fast when require_client_cert=True and ca_file=Nothing
-          eMissingCa <- buildServerTlsParams (TlsConfig (Just srvCert) (Just srvKey) Nothing True False Nothing)
+          eMissingCa <- buildServerTlsParams (mkTls (Just srvCert) (Just srvKey) Nothing True False Nothing)
           case eMissingCa of
             Left err -> assertBool ("Expected ca_file error, got: " <> T.unpack err) ("ca_file" `T.isInfixOf` err)
             Right _ -> assertFailure "Expected buildServerTlsParams to reject missing ca_file when require_client_cert=True"
 
-          let srvTls = TlsConfig (Just srvCert) (Just srvKey) (Just caCert) True False Nothing
+          let srvTls = mkTls (Just srvCert) (Just srvKey) (Just caCert) True False Nothing
               reqFrame = encodePacket (Packet AccessRequest 12 zeroAuthenticator [])
           Right (radPort, radSock, radWorker) <-
             startRadSecListener "127.0.0.1" 0 srvTls (\_ raw -> pure (Just raw))
@@ -3752,7 +3765,7 @@ liveIntegrationTests dict =
                   buildClientTlsParams
                     "127.0.0.1"
                     radPort
-                    (Just (TlsConfig (Just certPath) (Just keyPath) (Just caCert) False False (Just "localhost")))
+                    (Just (mkTls (Just certPath) (Just keyPath) (Just caCert) False False (Just "localhost")))
                 ai <- resolveAddrOne (Sock.defaultHints {addrSocketType = Stream}) "127.0.0.1" (show radPort)
                 try @SomeException $
                   bracket (Sock.openSocket ai) (\s -> Sock.close s `catch` (\(_ :: SomeException) -> pure ())) $ \s -> do
@@ -4065,7 +4078,7 @@ liveIntegrationTests dict =
                       , ctPort = sinkPort
                       , ctSecret = SharedSecret "radsec"
                       , ctTransport = TransportRadSec
-                      , ctTls = Just (TlsConfig Nothing Nothing Nothing False True Nothing)
+                      , ctTls = Just (mkTls Nothing Nothing Nothing False True Nothing)
                       }
               t0 <- getMonotonicTimeNSec
               eTimed <- sendClientRequest dict target (singleShotPolicy 200) Nothing False AccessRequest [] (\_ _ -> pure ())
@@ -4753,7 +4766,7 @@ liveIntegrationTests dict =
               cfgStrip
                 { cfgListeners =
                     cfgListeners cfgStrip
-                      <> [ListenerConfig "radsec-in" "127.0.0.1" 2083 TransportRadSec RoleAuth (Just (TlsConfig Nothing Nothing (Just "/tmp/ca.pem") True False Nothing)) Nothing Nothing]
+                      <> [ListenerConfig "radsec-in" "127.0.0.1" 2083 TransportRadSec RoleAuth (Just (mkTls Nothing Nothing (Just "/tmp/ca.pem") True False Nothing)) Nothing Nothing]
                 , cfgClients =
                     cfgClients cfgStrip
                       <> [ClientDef (ClientId "radsec-cli") "RadSec" "127.0.0.1/32" (SharedSecret "radsec") Nothing]
@@ -4829,7 +4842,7 @@ liveIntegrationTests dict =
         TLS.clientUseServerNameIndication pV6 @?= False
         fst (TLS.clientServerIdentification pV6) @?= ""
 
-        Right pDns <- buildClientTlsParams "::1" 2083 (Just (TlsConfig Nothing Nothing Nothing False False (Just "radsec.example.com")))
+        Right pDns <- buildClientTlsParams "::1" 2083 (Just (mkTls Nothing Nothing Nothing False False (Just "radsec.example.com")))
         TLS.clientUseServerNameIndication pDns @?= True
         fst (TLS.clientServerIdentification pDns) @?= "radsec.example.com"
 
@@ -4855,7 +4868,7 @@ liveIntegrationTests dict =
 
           let radsecSec = SharedSecret "radsec"
               runOneRadSec host certPath keyPath mSni = do
-                let srvTls = TlsConfig (Just certPath) (Just keyPath) Nothing False False Nothing
+                let srvTls = mkTls (Just certPath) (Just keyPath) Nothing False False Nothing
                 eLst <- startRadSecListener host 0 srvTls $ \_ raw ->
                   case decodePacket raw of
                     Right req -> pure (Just (encodePacket (mockReplyFor dict radsecSec False "ip-san-ok" req)))
@@ -4868,7 +4881,7 @@ liveIntegrationTests dict =
                           , ctPort = port
                           , ctSecret = radsecSec
                           , ctTransport = TransportRadSec
-                          , ctTls = Just (TlsConfig Nothing Nothing (Just caCert) False False mSni)
+                          , ctTls = Just (mkTls Nothing Nothing (Just caCert) False False mSni)
                           }
                   sendClientRequest dict tgt (singleShotPolicy 2000) Nothing False AccessRequest [("User-Name", "alice")] (\_ _ -> pure ())
 
@@ -5085,7 +5098,7 @@ liveIntegrationTests dict =
                 callProcess "openssl" ["req", "-newkey", "rsa:2048", "-nodes", "-keyout", cliKey, "-out", cliCsr, "-subj", "/CN=radsec-v6-client"]
                 callProcess "openssl" ["x509", "-req", "-in", cliCsr, "-CA", caCert, "-CAkey", caKey, "-CAcreateserial", "-out", cliCert, "-days", "1", "-extfile", cliExt]
 
-                let upRadSecTls = TlsConfig (Just srvCert) (Just srvKey) (Just caCert) True False Nothing
+                let upRadSecTls = mkTls (Just srvCert) (Just srvKey) (Just caCert) True False Nothing
                 eUpRadSec <-
                   startRadSecListener "::1" 0 upRadSecTls $ \_ raw ->
                     case decodePacket raw of
@@ -5100,7 +5113,7 @@ liveIntegrationTests dict =
                           , cfgListeners =
                               [ ListenerConfig "v6-udp" "::1" 0 TransportUDP RoleAuth Nothing (Just True) Nothing
                               , ListenerConfig "v6-tcp" "::1" 0 TransportTCP RoleAuth Nothing (Just True) Nothing
-                              , ListenerConfig "v6-radsec" "::1" 0 TransportRadSec RoleRadSec (Just (TlsConfig (Just srvCert) (Just srvKey) (Just caCert) True False Nothing)) (Just True) Nothing
+                              , ListenerConfig "v6-radsec" "::1" 0 TransportRadSec RoleRadSec (Just (mkTls (Just srvCert) (Just srvKey) (Just caCert) True False Nothing)) (Just True) Nothing
                               ]
                           , cfgClients =
                               [ ClientDef (ClientId "v6-nas") "IPv6 NAS" "::1/128" udpSec Nothing
@@ -5108,7 +5121,7 @@ liveIntegrationTests dict =
                           , cfgUpstreams =
                               [ UpstreamDef (TargetId "up-v6-udp") "::1" upUdpPort TransportUDP (Just udpSec) 2000 1 1 4 Nothing defaultHealthCheckConfig Nothing Nothing
                               , UpstreamDef (TargetId "up-v6-tcp") "::1" upTcpPort TransportTCP (Just tcpSec) 2000 1 1 4 Nothing defaultHealthCheckConfig Nothing Nothing
-                              , UpstreamDef (TargetId "up-v6-radsec") "::1" upRadSecPort TransportRadSec Nothing 2000 1 1 4 (Just (TlsConfig (Just cliCert) (Just cliKey) (Just caCert) False False (Just "radsec-v6.test"))) defaultHealthCheckConfig Nothing Nothing
+                              , UpstreamDef (TargetId "up-v6-radsec") "::1" upRadSecPort TransportRadSec Nothing 2000 1 1 4 (Just (mkTls (Just cliCert) (Just cliKey) (Just caCert) False False (Just "radsec-v6.test"))) defaultHealthCheckConfig Nothing Nothing
                               ]
                           , cfgBackends = []
                           , cfgRoutes =
@@ -5165,7 +5178,7 @@ liveIntegrationTests dict =
                     eRsRes <-
                       sendClientRequest
                         dict
-                        (ClientTarget "::1" radsecPort udpSec TransportRadSec (Just (TlsConfig (Just cliCert) (Just cliKey) (Just caCert) False False (Just "radsec-v6.test"))))
+                        (ClientTarget "::1" radsecPort udpSec TransportRadSec (Just (mkTls (Just cliCert) (Just cliKey) (Just caCert) False False (Just "radsec-v6.test"))))
                         (singleShotPolicy 3000)
                         Nothing
                         True
@@ -5503,8 +5516,8 @@ liveIntegrationTests dict =
               cliSec = SharedSecret "client-142-secret"
           upHits <- newTVarIO (0 :: Int)
           bracket (startMockUdpUpstream dict upSec upHits False 250_000 "drained-ok") (\(_, s, w) -> cancel w >> Sock.close s) $ \(upPort, _, _) -> do
-            let srvTls = TlsConfig (Just srvCert) (Just srvKey) Nothing False False Nothing
-                cliTls = TlsConfig Nothing Nothing Nothing False True (Just "127.0.0.1")
+            let srvTls = mkTls (Just srvCert) (Just srvKey) Nothing False False Nothing
+                cliTls = mkTls Nothing Nothing Nothing False True (Just "127.0.0.1")
                 cfg =
                   AirdashConfig
                     { cfgDictionaries = []
@@ -6113,8 +6126,8 @@ liveIntegrationTests dict =
                       `catch` (\(_ :: SomeException) -> Sock.close cSock `catch` (\(_ :: SomeException) -> pure ()))
                   upAccept
             withAsync upAccept $ \_ -> do
-              let srvTls = TlsConfig (Just srvCert) (Just srvKey) Nothing False False Nothing
-                  cliTls = TlsConfig Nothing Nothing Nothing False True (Just "127.0.0.1")
+              let srvTls = mkTls (Just srvCert) (Just srvKey) Nothing False False Nothing
+                  cliTls = mkTls Nothing Nothing Nothing False True (Just "127.0.0.1")
                   cfg =
                     AirdashConfig
                       { cfgDictionaries = []
@@ -6393,6 +6406,373 @@ liveIntegrationTests dict =
           assertBool "Invalid san_ip fails validation" (either (const True) (const False) (parseConfigYaml (mkBadClientYaml ["  - id: c", "    cert_san_ip: not-an-ip"]) >>= validateConfig))
           assertBool "Invalid mid-wildcard san_dns fails validation" (either (const True) (const False) (parseConfigYaml (mkBadClientYaml ["  - id: c", "    cert_san_dns: a.*.example"]) >>= validateConfig))
           assertBool "Mixing cert_match and flat cert_* fails parse" (either (const True) (const False) (parseConfigYaml (mkBadClientYaml ["  - id: c", "    cert_match: { cn: foo }", "    cert_cn: bar"])))
+    , testCase "Issue #113: live RadSec mTLS cert-identity client authorization, dynamic-IP attribution, rejection, and TLS config validation" $ do
+        -- 1. Validate TlsConfig OCSP / ALPN / CRL validation rules
+        let mkTlsYaml tlsLines =
+              BS8.unlines $
+                [ "listeners:"
+                , "  - name: r-113"
+                , "    host: 127.0.0.1"
+                , "    port: 2083"
+                , "    transport: radsec"
+                , "    role: radsec"
+                , "    tls:"
+                , "      cert_file: /tmp/srv.crt"
+                , "      key_file: /tmp/srv.key"
+                , "      ca_file: /tmp/ca.crt"
+                ]
+                  <> tlsLines
+                  <> ["clients: []", "routes: []"]
+        assertBool "Valid OCSP + ALPN YAML passes" (either (const False) (const True) (parseConfigYaml (mkTlsYaml ["      alpn_protocols: ['radius/1.0']", "      require_alpn: true", "      ocsp_enabled: true", "      ocsp_responder_url: 'http://127.0.0.1:8888'", "      ocsp_fail_mode: hard", "      ocsp_timeout_ms: 1500"]) >>= validateConfig))
+        assertBool "ocsp_timeout_ms <= 0 rejected when ocsp_enabled" (either (const True) (const False) (parseConfigYaml (mkTlsYaml ["      ocsp_enabled: true", "      ocsp_timeout_ms: 0"]) >>= validateConfig))
+        assertBool "Non-HTTP ocsp_responder_url rejected" (either (const True) (const False) (parseConfigYaml (mkTlsYaml ["      ocsp_responder_url: 'ftp://ocsp.example'"]) >>= validateConfig))
+        assertBool "require_alpn: true with empty alpn_protocols rejected" (either (const True) (const False) (parseConfigYaml (mkTlsYaml ["      alpn_protocols: []", "      require_alpn: true"]) >>= validateConfig))
+        let noCaCrlYaml =
+              BS8.unlines
+                [ "listeners:"
+                , "  - name: r-113-nocrl"
+                , "    host: 127.0.0.1"
+                , "    port: 2083"
+                , "    transport: radsec"
+                , "    role: radsec"
+                , "    tls:"
+                , "      cert_file: /tmp/srv.crt"
+                , "      key_file: /tmp/srv.key"
+                , "      require_client_cert: false"
+                , "      crl_file: /tmp/crl.pem"
+                , "clients: []"
+                , "routes: []"
+                ]
+        assertBool "crl_file without ca_file on RadSec listener rejected" (either (const True) (const False) (parseConfigYaml noCaCrlYaml >>= validateConfig))
+
+        -- 2. Live RadSec server authorizing peers strictly by X.509 certificate identity (address: "*")
+        withSystemTempDirectory "airdash-113-certid" $ \tmpDir -> do
+          (caCert, srvCert, srvKey, cliACert, cliAKey, cliBCert, cliBKey, cliRogueCert, cliRogueKey) <-
+            generateTestCaAndPeers tmpDir Nothing
+          (X509.CertificateChain cliBCerts, _) <-
+            TLS.credentialLoadX509 cliBCert cliBKey >>= either assertFailure pure
+          leafB <- case cliBCerts of
+            (c : _) -> pure c
+            [] -> assertFailure "Empty cliB cert chain"
+          let fpB = certSha256Fingerprint leafB
+              srvTls =
+                defaultTlsConfig
+                  { tlsCertFile = Just srvCert
+                  , tlsKeyFile = Just srvKey
+                  , tlsCaFile = Just caCert
+                  , tlsRequireClientCert = True
+                  }
+              cfg =
+                AirdashConfig
+                  { cfgDictionaries = []
+                  , cfgListeners = [ListenerConfig "radsec-certid" "127.0.0.1" 0 TransportRadSec RoleRadSec (Just srvTls) Nothing Nothing]
+                  , cfgClients =
+                      [ ClientDef (ClientId "partner-a") "Partner A" "*" (SharedSecret "radsec") (Just (emptyCertMatchConfig {cmSanDns = ["*.partner-a.example"]}))
+                      , ClientDef (ClientId "partner-b") "Partner B" "*" (SharedSecret "radsec") (Just (emptyCertMatchConfig {cmSha256 = [fpB]}))
+                      ]
+                  , cfgUpstreams = []
+                  , cfgBackends = []
+                  , cfgRoutes = []
+                  , cfgDedup = defaultDedupConfig
+                  , cfgStatePin = defaultStatePinConfig
+                  , cfgSecurity = defaultSecurityConfig
+                  , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True}
+                  }
+              echoClientIdPolicy :: Policy
+              echoClientIdPolicy _ = do
+                ctx <- getRequestContext
+                pure (DecisionAccept [RawAvp 18 (TE.encodeUtf8 (unClientId (cdId (rcClient ctx))))])
+          bracket (runServerWithPolicy cfg echoClientIdPolicy >>= either (assertFailure . T.unpack) pure) stopServer $ \srv -> do
+            radPort <- maybe (assertFailure "Missing radsec-certid port") pure (Map.lookup "radsec-certid" (serverBoundPorts srv))
+            let mkCliTarget certF keyF =
+                  ClientTarget
+                    "127.0.0.1"
+                    radPort
+                    (SharedSecret "radsec")
+                    TransportRadSec
+                    ( Just
+                        defaultTlsConfig
+                          { tlsCertFile = Just certF
+                          , tlsKeyFile = Just keyF
+                          , tlsCaFile = Just caCert
+                          , tlsRequireClientCert = False
+                          , tlsServerName = Just "localhost"
+                          }
+                    )
+                policy1 = singleShotPolicy 1500
+            -- Client A matches *.partner-a.example -> attributed to partner-a
+            resA <- sendClientRequest dict (mkCliTarget cliACert cliAKey) policy1 (Just 1) True AccessRequest [("User-Name", "alice")] (\_ _ -> pure ())
+            case resA of
+              Right exch -> do
+                pktCode (cerResponse exch) @?= AccessAccept
+                getAttrByName dict "Reply-Message" (cerResponse exch) @?= Right (Just (ValText "partner-a"))
+              Left err -> assertFailure ("Expected partner-a RadSec request to succeed, got: " <> T.unpack err)
+            -- Client B matches SHA-256 fingerprint -> attributed to partner-b
+            resB <- sendClientRequest dict (mkCliTarget cliBCert cliBKey) policy1 (Just 2) True AccessRequest [("User-Name", "bob")] (\_ _ -> pure ())
+            case resB of
+              Right exch -> do
+                pktCode (cerResponse exch) @?= AccessAccept
+                getAttrByName dict "Reply-Message" (cerResponse exch) @?= Right (Just (ValText "partner-b"))
+              Left err -> assertFailure ("Expected partner-b RadSec request to succeed, got: " <> T.unpack err)
+            -- Rogue client (valid CA cert, non-matching identity) rejected post-handshake
+            resRogue <- sendClientRequest dict (mkCliTarget cliRogueCert cliRogueKey) (singleShotPolicy 600) (Just 3) True AccessRequest [("User-Name", "eve")] (\_ _ -> pure ())
+            assertBool ("Expected rogue CA-signed cert without matching ClientDef to fail, got: " <> show resRogue) (either (const True) (const False) resRogue)
+            flushTelemetry (serverTelemetry srv)
+            Just im <- pure (getInMemoryTelemetry (serverTelemetry srv))
+            metrics <- readTVarIO (imMetrics im)
+            assertBool
+              ("Expected unauthorized_cert rejection metric, got: " <> show metrics)
+              (any (\mp -> mpName mp == "airdash.connections.rejected" && ("reason", "unauthorized_cert") `elem` mpAttributes mp) metrics)
+    , testCase "Issue #113: live RadSec CRL revocation, hot-reload via reloadTlsCertificates, and expired CRL fail-closed" $ do
+        withSystemTempDirectory "airdash-113-crl" $ \tmpDir -> do
+          let caCnf = tmpDir </> "ca.cnf"
+              crlFile = tmpDir </> "ca.crl.pem"
+          (caCert, srvCert, srvKey, cli1Cert, cli1Key, cli2Cert, cli2Key, _, _) <-
+            generateTestCaAndPeers tmpDir Nothing
+          -- Revoke cli2 before server startup and generate initial CRL
+          callProcess "openssl" ["ca", "-batch", "-config", caCnf, "-revoke", cli2Cert]
+          callProcess "openssl" ["ca", "-batch", "-config", caCnf, "-gencrl", "-crldays", "1", "-out", crlFile]
+
+          let srvTls =
+                defaultTlsConfig
+                  { tlsCertFile = Just srvCert
+                  , tlsKeyFile = Just srvKey
+                  , tlsCaFile = Just caCert
+                  , tlsRequireClientCert = True
+                  , tlsCrlFile = Just crlFile
+                  }
+              cfg =
+                AirdashConfig
+                  { cfgDictionaries = []
+                  , cfgListeners = [ListenerConfig "radsec-crl" "127.0.0.1" 0 TransportRadSec RoleRadSec (Just srvTls) Nothing Nothing]
+                  , cfgClients = [ClientDef (ClientId "radsec-all") "All" "127.0.0.1" (SharedSecret "radsec") Nothing]
+                  , cfgUpstreams = []
+                  , cfgBackends = []
+                  , cfgRoutes = []
+                  , cfgDedup = defaultDedupConfig
+                  , cfgStatePin = defaultStatePinConfig
+                  , cfgSecurity = defaultSecurityConfig
+                  , cfgTelemetry = defaultTelemetryConfig
+                  }
+              acceptPol :: Policy
+              acceptPol _ = pure (DecisionAccept [RawAvp 18 "crl-ok"])
+          bracket (runServerWithPolicy cfg acceptPol >>= either (assertFailure . T.unpack) pure) stopServer $ \srv -> do
+            radPort <- maybe (assertFailure "Missing radsec-crl port") pure (Map.lookup "radsec-crl" (serverBoundPorts srv))
+            let mkCli certF keyF =
+                  ClientTarget
+                    "127.0.0.1"
+                    radPort
+                    (SharedSecret "radsec")
+                    TransportRadSec
+                    ( Just
+                        defaultTlsConfig
+                          { tlsCertFile = Just certF
+                          , tlsKeyFile = Just keyF
+                          , tlsCaFile = Just caCert
+                          , tlsRequireClientCert = False
+                          , tlsServerName = Just "localhost"
+                          }
+                    )
+                fastPol = singleShotPolicy 1200
+            -- 1. Unrevoked cli1 succeeds
+            r1 <- sendClientRequest dict (mkCli cli1Cert cli1Key) fastPol (Just 1) True AccessRequest [("User-Name", "good")] (\_ _ -> pure ())
+            case r1 of
+              Right exch -> pktCode (cerResponse exch) @?= AccessAccept
+              Left err -> assertFailure ("Expected unrevoked cli1 to succeed, got: " <> T.unpack err)
+            -- 2. Revoked cli2 is rejected during TLS handshake
+            r2 <- sendClientRequest dict (mkCli cli2Cert cli2Key) (singleShotPolicy 600) (Just 2) True AccessRequest [("User-Name", "revoked")] (\_ _ -> pure ())
+            assertBool ("Expected CRL-revoked cli2 to be rejected, got: " <> show r2) (either (const True) (const False) r2)
+            -- 3. Revoke cli1, regenerate CRL, and hot-reload via reloadTlsCertificates
+            callProcess "openssl" ["ca", "-batch", "-config", caCnf, "-revoke", cli1Cert]
+            callProcess "openssl" ["ca", "-batch", "-config", caCnf, "-gencrl", "-crldays", "1", "-out", crlFile]
+            eReload <- reloadTlsCertificates srv
+            eReload @?= Right 1
+            r1After <- sendClientRequest dict (mkCli cli1Cert cli1Key) (singleShotPolicy 600) (Just 3) True AccessRequest [("User-Name", "now-revoked")] (\_ _ -> pure ())
+            assertBool ("Expected newly-revoked cli1 to be rejected after reloadTlsCertificates, got: " <> show r1After) (either (const True) (const False) r1After)
+            -- 4. Expired CRL fails closed both on buildServerRadSecContext and reloadTlsCertificates
+            callProcess "openssl" ["ca", "-batch", "-config", caCnf, "-gencrl", "-crlsec", "1", "-out", crlFile]
+            threadDelay 2_100_000
+            eExpiredCtx <- buildServerRadSecContext srvTls
+            assertBool ("Expected expired CRL to fail closed on buildServerRadSecContext, got Right") (either (const True) (const False) eExpiredCtx)
+            eExpiredReload <- reloadTlsCertificates srv
+            assertBool ("Expected expired CRL to fail closed on reloadTlsCertificates, got: " <> show eExpiredReload) (either (const True) (const False) eExpiredReload)
+    , testCase "Issue #113: live RadSec ALPN negotiation (radius/1.0), mismatched ALPN rejection, and require_alpn enforcement" $ do
+        withSystemTempDirectory "airdash-113-alpn" $ \tmpDir -> do
+          (caCert, srvCert, srvKey, cliCert, cliKey, _, _, _, _) <-
+            generateTestCaAndPeers tmpDir Nothing
+          let mkSrvCfg reqAlpn protos =
+                let srvTls =
+                      defaultTlsConfig
+                        { tlsCertFile = Just srvCert
+                        , tlsKeyFile = Just srvKey
+                        , tlsCaFile = Just caCert
+                        , tlsRequireClientCert = True
+                        , tlsAlpnProtocols = protos
+                        , tlsRequireAlpn = reqAlpn
+                        }
+                 in AirdashConfig
+                      { cfgDictionaries = []
+                      , cfgListeners = [ListenerConfig "radsec-alpn" "127.0.0.1" 0 TransportRadSec RoleRadSec (Just srvTls) Nothing Nothing]
+                      , cfgClients = [ClientDef (ClientId "alpn-cli") "ALPN" "127.0.0.1" (SharedSecret "radsec") Nothing]
+                      , cfgUpstreams = []
+                      , cfgBackends = []
+                      , cfgRoutes = []
+                      , cfgDedup = defaultDedupConfig
+                      , cfgStatePin = defaultStatePinConfig
+                      , cfgSecurity = defaultSecurityConfig
+                      , cfgTelemetry = defaultTelemetryConfig
+                      }
+              acceptPol :: Policy
+              acceptPol _ = pure (DecisionAccept [RawAvp 18 "alpn-ok"])
+          bracket (runServerWithPolicy (mkSrvCfg False ["radius/1.0"]) acceptPol >>= either (assertFailure . T.unpack) pure) stopServer $ \srv -> do
+            radPort <- maybe (assertFailure "Missing radsec-alpn port") pure (Map.lookup "radsec-alpn" (serverBoundPorts srv))
+            let mkCliTls alpnProtos reqAlpn =
+                  defaultTlsConfig
+                    { tlsCertFile = Just cliCert
+                    , tlsKeyFile = Just cliKey
+                    , tlsCaFile = Just caCert
+                    , tlsRequireClientCert = False
+                    , tlsServerName = Just "localhost"
+                    , tlsAlpnProtocols = alpnProtos
+                    , tlsRequireAlpn = reqAlpn
+                    }
+                fastPol = singleShotPolicy 1200
+            -- 1. Direct TLS handshake confirms negotiated protocol is literally Just "radius/1.0"
+            Right cliParams <- buildClientTlsParams "127.0.0.1" radPort (Just (mkCliTls ["radius/1.0"] False))
+            let hints = Sock.defaultHints {addrSocketType = Stream}
+            ai <- resolveAddrOne hints "127.0.0.1" (show radPort)
+            negotiated <-
+              bracket (Sock.openSocket ai) Sock.close $ \sock -> do
+                Sock.connect sock (addrAddress ai)
+                ctx <- TLS.contextNew sock cliParams
+                TLS.handshake ctx
+                proto <- TLS.getNegotiatedProtocol ctx
+                TLS.bye ctx `catch` (\(_ :: SomeException) -> pure ())
+                TLS.contextClose ctx `catch` (\(_ :: SomeException) -> pure ())
+                pure proto
+            negotiated @?= Just "radius/1.0"
+            -- 2. Mismatched ALPN ("h2") is rejected by RadSec server
+            rH2 <- sendClientRequest dict (ClientTarget "127.0.0.1" radPort (SharedSecret "radsec") TransportRadSec (Just (mkCliTls ["h2"] False))) (singleShotPolicy 600) (Just 1) True AccessRequest [("User-Name", "h2-user")] (\_ _ -> pure ())
+            assertBool ("Expected mismatched ALPN ['h2'] to be rejected, got: " <> show rH2) (either (const True) (const False) rH2)
+            -- 3. Legacy RFC 6614 client omitting ALPN succeeds when require_alpn = False
+            rNoAlpnOk <- sendClientRequest dict (ClientTarget "127.0.0.1" radPort (SharedSecret "radsec") TransportRadSec (Just (mkCliTls [] False))) fastPol (Just 2) True AccessRequest [("User-Name", "legacy-user")] (\_ _ -> pure ())
+            case rNoAlpnOk of
+              Right exch -> pktCode (cerResponse exch) @?= AccessAccept
+              Left err -> assertFailure ("Expected legacy client without ALPN to succeed when require_alpn=False, got: " <> T.unpack err)
+            -- 4. Hot-reload server to require_alpn = True: radius/1.0 succeeds, missing ALPN is rejected
+            eGen <- reloadServer srv (mkSrvCfg True ["radius/1.0"])
+            assertBool ("Expected reloadServer to require_alpn=True to succeed, got: " <> show eGen) (either (const False) (const True) eGen)
+            rAlpnReqOk <- sendClientRequest dict (ClientTarget "127.0.0.1" radPort (SharedSecret "radsec") TransportRadSec (Just (mkCliTls ["radius/1.0"] True))) fastPol (Just 3) True AccessRequest [("User-Name", "alpn-user")] (\_ _ -> pure ())
+            case rAlpnReqOk of
+              Right exch -> pktCode (cerResponse exch) @?= AccessAccept
+              Left err -> assertFailure ("Expected client with radius/1.0 to succeed when require_alpn=True, got: " <> T.unpack err)
+            rNoAlpnRej <- sendClientRequest dict (ClientTarget "127.0.0.1" radPort (SharedSecret "radsec") TransportRadSec (Just (mkCliTls [] False))) (singleShotPolicy 600) (Just 4) True AccessRequest [("User-Name", "legacy-rejected")] (\_ _ -> pure ())
+            assertBool ("Expected client without ALPN to be rejected when server require_alpn=True, got: " <> show rNoAlpnRej) (either (const True) (const False) rNoAlpnRej)
+            -- 5. Client-side require_alpn = True rejects server that does not negotiate ALPN
+            eGen2 <- reloadServer srv (mkSrvCfg False [])
+            assertBool ("Expected reloadServer with empty server ALPN to succeed, got: " <> show eGen2) (either (const False) (const True) eGen2)
+            rCliReqAlpn <- sendClientRequest dict (ClientTarget "127.0.0.1" radPort (SharedSecret "radsec") TransportRadSec (Just (mkCliTls ["radius/1.0"] True))) (singleShotPolicy 600) (Just 5) True AccessRequest [("User-Name", "cli-req-alpn")] (\_ _ -> pure ())
+            assertBool ("Expected client with require_alpn=True to reject server omitting ALPN, got: " <> show rCliReqAlpn) (either (const True) (const False) rCliReqAlpn)
+    , testCase "Issue #113: live RadSec active HTTP RFC 6960 OCSP responder (good, revoked, delegated OCSPSigning, cache, soft-fail vs hard-fail)" $ do
+        withSystemTempDirectory "airdash-113-ocsp" $ \tmpDir -> do
+          let caCnf = tmpDir </> "ca.cnf"
+              indexFile = tmpDir </> "index.txt"
+          ocspHits <- newTVarIO (0 :: Int)
+          -- Bind an ephemeral mock HTTP OCSP server port first so we can embed its URL in AIA!
+          bracket (startMockOcspHttpServer tmpDir ocspHits) (\(_, s, a) -> cancel a >> Sock.close s) $ \(ocspPort, _, _) -> do
+            let ocspUrl = "http://127.0.0.1:" <> T.pack (show ocspPort)
+            (caCert, srvCert, srvKey, cliGoodCert, cliGoodKey, cliRevCert, cliRevKey, _, _) <-
+              generateTestCaAndPeers tmpDir (Just ocspUrl)
+            -- Verify AIA OCSP URL extraction on cliGoodCert
+            (X509.CertificateChain cliGoodChain, _) <-
+              TLS.credentialLoadX509 cliGoodCert cliGoodKey >>= either assertFailure pure
+            case cliGoodChain of
+              (leaf : _) -> extractOcspUrls (X509.getCertificate leaf) @?= [ocspUrl]
+              [] -> assertFailure "Empty cliGoodCert chain"
+            -- Revoke cliRevCert in index.txt so OpenSSL OCSP responder returns Revoked for it
+            callProcess "openssl" ["ca", "-batch", "-config", caCnf, "-revoke", cliRevCert]
+            -- Ensure index.txt exists and has entries
+            idxContent <- readFile indexFile
+            assertBool "index.txt should contain revoked entry" ('R' `elem` idxContent)
+
+            let mkSrvCfg ocspResponder failMode =
+                  let srvTls =
+                        defaultTlsConfig
+                          { tlsCertFile = Just srvCert
+                          , tlsKeyFile = Just srvKey
+                          , tlsCaFile = Just caCert
+                          , tlsRequireClientCert = True
+                          , tlsOcspEnabled = True
+                          , tlsOcspResponderUrl = ocspResponder
+                          , tlsOcspFailMode = failMode
+                          , tlsOcspTimeoutMs = 2000
+                          }
+                   in AirdashConfig
+                        { cfgDictionaries = []
+                        , cfgListeners = [ListenerConfig "radsec-ocsp" "127.0.0.1" 0 TransportRadSec RoleRadSec (Just srvTls) Nothing Nothing]
+                        , cfgClients = [ClientDef (ClientId "ocsp-cli") "OCSP" "127.0.0.1" (SharedSecret "radsec") Nothing]
+                        , cfgUpstreams = []
+                        , cfgBackends = []
+                        , cfgRoutes = []
+                        , cfgDedup = defaultDedupConfig
+                        , cfgStatePin = defaultStatePinConfig
+                        , cfgSecurity = defaultSecurityConfig
+                        , cfgTelemetry = defaultTelemetryConfig
+                        }
+                acceptPol :: Policy
+                acceptPol _ = pure (DecisionAccept [RawAvp 18 "ocsp-ok"])
+                mkCli radPort certF keyF =
+                  ClientTarget
+                    "127.0.0.1"
+                    radPort
+                    (SharedSecret "radsec")
+                    TransportRadSec
+                    ( Just
+                        defaultTlsConfig
+                          { tlsCertFile = Just certF
+                          , tlsKeyFile = Just keyF
+                          , tlsCaFile = Just caCert
+                          , tlsRequireClientCert = False
+                          , tlsServerName = Just "localhost"
+                          }
+                    )
+                fastPol = singleShotPolicy 2500
+            -- 1. Active OCSP via cert AIA URL + OcspHardFail (delegated OCSPSigning responder)
+            bracket (runServerWithPolicy (mkSrvCfg Nothing OcspHardFail) acceptPol >>= either (assertFailure . T.unpack) pure) stopServer $ \srv -> do
+              radPort <- maybe (assertFailure "Missing radsec-ocsp port") pure (Map.lookup "radsec-ocsp" (serverBoundPorts srv))
+              -- Good cert succeeds and hits OCSP responder once
+              rGood1 <- sendClientRequest dict (mkCli radPort cliGoodCert cliGoodKey) fastPol (Just 1) True AccessRequest [("User-Name", "good-1")] (\_ _ -> pure ())
+              case rGood1 of
+                Right exch -> pktCode (cerResponse exch) @?= AccessAccept
+                Left err -> assertFailure ("Expected OCSP good cert to succeed, got: " <> T.unpack err)
+              hits1 <- readTVarIO ocspHits
+              hits1 @?= 1
+              -- Second connection with same good cert hits OcspCache (responder count stays 1!)
+              rGood2 <- sendClientRequest dict (mkCli radPort cliGoodCert cliGoodKey) fastPol (Just 2) True AccessRequest [("User-Name", "good-2")] (\_ _ -> pure ())
+              case rGood2 of
+                Right exch -> pktCode (cerResponse exch) @?= AccessAccept
+                Left err -> assertFailure ("Expected cached OCSP good cert to succeed, got: " <> T.unpack err)
+              hits2 <- readTVarIO ocspHits
+              hits2 @?= 1
+              -- Revoked cert is REJECTED by OCSP responder
+              rRev <- sendClientRequest dict (mkCli radPort cliRevCert cliRevKey) (singleShotPolicy 1200) (Just 3) True AccessRequest [("User-Name", "revoked")] (\_ _ -> pure ())
+              assertBool ("Expected OCSP revoked cert to be rejected under OcspHardFail, got: " <> show rRev) (either (const True) (const False) rRev)
+              -- 2. Explicit 'revoked' STILL rejects even under OcspSoftFail!
+              eSoftRev <- reloadServer srv (mkSrvCfg (Just ocspUrl) OcspSoftFail)
+              assertBool ("Expected reload to OcspSoftFail to succeed, got: " <> show eSoftRev) (either (const False) (const True) eSoftRev)
+              rRevSoft <- sendClientRequest dict (mkCli radPort cliRevCert cliRevKey) (singleShotPolicy 1200) (Just 4) True AccessRequest [("User-Name", "revoked-soft")] (\_ _ -> pure ())
+              assertBool ("Expected explicit OCSP revoked cert to STILL be rejected under OcspSoftFail, got: " <> show rRevSoft) (either (const True) (const False) rRevSoft)
+              -- 3. Unreachable OCSP responder: OcspSoftFail allows, OcspHardFail rejects!
+              eSoftDown <- reloadServer srv (mkSrvCfg (Just "http://127.0.0.1:1") OcspSoftFail)
+              assertBool ("Expected reload to unreachable OCSP soft-fail to succeed, got: " <> show eSoftDown) (either (const False) (const True) eSoftDown)
+              rSoftDown <- sendClientRequest dict (mkCli radPort cliGoodCert cliGoodKey) fastPol (Just 5) True AccessRequest [("User-Name", "soft-down")] (\_ _ -> pure ())
+              case rSoftDown of
+                Right exch -> pktCode (cerResponse exch) @?= AccessAccept
+                Left err -> assertFailure ("Expected OcspSoftFail to allow handshake on unreachable responder, got: " <> T.unpack err)
+              eHardDown <- reloadServer srv (mkSrvCfg (Just "http://127.0.0.1:1") OcspHardFail)
+              assertBool ("Expected reload to unreachable OCSP hard-fail to succeed, got: " <> show eHardDown) (either (const False) (const True) eHardDown)
+              rHardDown <- sendClientRequest dict (mkCli radPort cliGoodCert cliGoodKey) (singleShotPolicy 1200) (Just 6) True AccessRequest [("User-Name", "hard-down")] (\_ _ -> pure ())
+              assertBool ("Expected OcspHardFail to reject handshake on unreachable responder, got: " <> show rHardDown) (either (const True) (const False) rHardDown)
     ]
   where
     sendUdpOnceMaybe _ port wire =
@@ -6400,6 +6780,176 @@ liveIntegrationTests dict =
         Sock.connect sock (Sock.SockAddrInet (fromIntegral port) (Sock.tupleToHostAddress (127, 0, 0, 1)))
         SB.sendAll sock wire
         timeout 250_000 (SB.recv sock 4096)
+
+-- | Create a temporary OpenSSL CA database (supporting CRL and delegated OCSP signing)
+-- along with server cert, delegated OCSPSigning cert, and three client certs (cliA, cliB, cliRogue).
+generateTestCaAndPeers ::
+  FilePath ->
+  Maybe Text ->
+  IO (FilePath, FilePath, FilePath, FilePath, FilePath, FilePath, FilePath, FilePath, FilePath)
+generateTestCaAndPeers tmpDir mOcspUrl = do
+  let caCnf = tmpDir </> "ca.cnf"
+      caKey = tmpDir </> "ca.key"
+      caCert = tmpDir </> "ca.crt"
+      ocspKey = tmpDir </> "ocsp.key"
+      ocspCsr = tmpDir </> "ocsp.csr"
+      ocspCert = tmpDir </> "ocsp.crt"
+      ocspExt = tmpDir </> "ocsp.ext"
+      srvKey = tmpDir </> "srv.key"
+      srvCsr = tmpDir </> "srv.csr"
+      srvCert = tmpDir </> "srv.crt"
+      srvExt = tmpDir </> "srv.ext"
+      cliAKey = tmpDir </> "cliA.key"
+      cliACsr = tmpDir </> "cliA.csr"
+      cliACert = tmpDir </> "cliA.crt"
+      cliAExt = tmpDir </> "cliA.ext"
+      cliBKey = tmpDir </> "cliB.key"
+      cliBCsr = tmpDir </> "cliB.csr"
+      cliBCert = tmpDir </> "cliB.crt"
+      cliBExt = tmpDir </> "cliB.ext"
+      cliRKey = tmpDir </> "cliR.key"
+      cliRCsr = tmpDir </> "cliR.csr"
+      cliRCert = tmpDir </> "cliR.crt"
+      cliRExt = tmpDir </> "cliR.ext"
+      aiaLine = maybe "" (\u -> "authorityInfoAccess = OCSP;URI:" <> T.unpack u) mOcspUrl
+  callProcess "mkdir" ["-p", tmpDir </> "newcerts"]
+  writeFile (tmpDir </> "index.txt") ""
+  writeFile (tmpDir </> "serial") "1000\n"
+  writeFile (tmpDir </> "crlnumber") "1000\n"
+  writeFile caCnf $
+    unlines
+      [ "[ca]"
+      , "default_ca = CA_default"
+      , "[CA_default]"
+      , "dir = " <> tmpDir
+      , "database = " <> (tmpDir </> "index.txt")
+      , "new_certs_dir = " <> (tmpDir </> "newcerts")
+      , "certificate = " <> caCert
+      , "private_key = " <> caKey
+      , "serial = " <> (tmpDir </> "serial")
+      , "crlnumber = " <> (tmpDir </> "crlnumber")
+      , "default_md = sha256"
+      , "policy = policy_anything"
+      , "default_days = 1"
+      , "default_crl_days = 1"
+      , "unique_subject = no"
+      , "[policy_anything]"
+      , "commonName = supplied"
+      ]
+  -- Root CA
+  callProcess "openssl" ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", caKey, "-out", caCert, "-days", "2", "-subj", "/CN=Airdash-Test-CA"]
+  -- Delegated OCSP responder cert (extendedKeyUsage = OCSPSigning)
+  writeFile ocspExt $ unlines ["basicConstraints = CA:FALSE", "keyUsage = digitalSignature", "extendedKeyUsage = OCSPSigning"]
+  callProcess "openssl" ["req", "-newkey", "rsa:2048", "-nodes", "-keyout", ocspKey, "-out", ocspCsr, "-subj", "/CN=ocsp-responder.test"]
+  callProcess "openssl" ["ca", "-batch", "-config", caCnf, "-in", ocspCsr, "-out", ocspCert, "-extfile", ocspExt]
+  -- Server cert
+  writeFile srvExt $ unlines ["basicConstraints = CA:FALSE", "extendedKeyUsage = serverAuth", "subjectAltName = DNS:localhost,IP:127.0.0.1"]
+  callProcess "openssl" ["req", "-newkey", "rsa:2048", "-nodes", "-keyout", srvKey, "-out", srvCsr, "-subj", "/CN=localhost"]
+  callProcess "openssl" ["ca", "-batch", "-config", caCnf, "-in", srvCsr, "-out", srvCert, "-extfile", srvExt]
+  -- Client A (partner-a)
+  writeFile cliAExt $ unlines (["basicConstraints = CA:FALSE", "extendedKeyUsage = clientAuth", "subjectAltName = DNS:rad1.partner-a.example,URI:urn:radius:partner-a"] <> [aiaLine | not (null aiaLine)])
+  callProcess "openssl" ["req", "-newkey", "rsa:2048", "-nodes", "-keyout", cliAKey, "-out", cliACsr, "-subj", "/CN=partner-a.example"]
+  callProcess "openssl" ["ca", "-batch", "-config", caCnf, "-in", cliACsr, "-out", cliACert, "-extfile", cliAExt]
+  -- Client B (partner-b)
+  writeFile cliBExt $ unlines (["basicConstraints = CA:FALSE", "extendedKeyUsage = clientAuth", "subjectAltName = DNS:rad1.partner-b.example"] <> [aiaLine | not (null aiaLine)])
+  callProcess "openssl" ["req", "-newkey", "rsa:2048", "-nodes", "-keyout", cliBKey, "-out", cliBCsr, "-subj", "/CN=partner-b.example"]
+  callProcess "openssl" ["ca", "-batch", "-config", caCnf, "-in", cliBCsr, "-out", cliBCert, "-extfile", cliBExt]
+  -- Rogue client (valid CA cert, non-matching identity)
+  writeFile cliRExt $ unlines ["basicConstraints = CA:FALSE", "extendedKeyUsage = clientAuth", "subjectAltName = DNS:rogue.example"]
+  callProcess "openssl" ["req", "-newkey", "rsa:2048", "-nodes", "-keyout", cliRKey, "-out", cliRCsr, "-subj", "/CN=rogue.example"]
+  callProcess "openssl" ["ca", "-batch", "-config", caCnf, "-in", cliRCsr, "-out", cliRCert, "-extfile", cliRExt]
+  pure (caCert, srvCert, srvKey, cliACert, cliAKey, cliBCert, cliBKey, cliRCert, cliRKey)
+
+-- | Minimal loopback HTTP/1.1 OCSP responder backed by @openssl ocsp@ signing with
+-- the delegated @ocsp.crt@ / @ocsp.key@ inside @tmpDir@.
+startMockOcspHttpServer :: FilePath -> TVar Int -> IO (Int, Socket, Async ())
+startMockOcspHttpServer tmpDir hitsVar = do
+  let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Stream}
+  ai <- resolveAddrOne hints "127.0.0.1" "0"
+  sock <- Sock.openSocket ai
+  Sock.setSocketOption sock Sock.ReuseAddr 1
+  Sock.bind sock (addrAddress ai)
+  Sock.listen sock 64
+  port <- fromIntegral <$> Sock.socketPort sock
+  reqSeq <- newTVarIO (0 :: Int)
+  worker <- async (acceptLoop sock reqSeq)
+  pure (port, sock, worker)
+  where
+    acceptLoop sock reqSeq = do
+      (cSock, _) <- Sock.accept sock
+      _ <- async ((handleConn cSock reqSeq `catch` (\(_ :: SomeException) -> pure ())) `finally` (Sock.close cSock `catch` (\(_ :: SomeException) -> pure ())))
+      acceptLoop sock reqSeq
+
+    handleConn cSock reqSeq = do
+      (hdrs, remBody) <- readHttpHeaders cSock BS.empty
+      let contentLen = parseContentLength hdrs
+      body <- readExactBody cSock remBody contentLen
+      seqId <- atomically $ do
+        modifyTVar' hitsVar (+ 1)
+        n <- readTVar reqSeq
+        writeTVar reqSeq (n + 1)
+        pure n
+      let reqPath = tmpDir </> ("ocsp-" <> show seqId <> ".req")
+          respPath = tmpDir </> ("ocsp-" <> show seqId <> ".resp")
+      BS.writeFile reqPath body
+      callProcess
+        "openssl"
+        [ "ocsp"
+        , "-index"
+        , tmpDir </> "index.txt"
+        , "-CA"
+        , tmpDir </> "ca.crt"
+        , "-rsigner"
+        , tmpDir </> "ocsp.crt"
+        , "-rkey"
+        , tmpDir </> "ocsp.key"
+        , "-reqin"
+        , reqPath
+        , "-respout"
+        , respPath
+        , "-nmin"
+        , "5"
+        ]
+      respDer <- BS.readFile respPath
+      SB.sendAll
+        cSock
+        ( "HTTP/1.1 200 OK\r\nContent-Type: application/ocsp-response\r\nContent-Length: "
+            <> BS8.pack (show (BS.length respDer))
+            <> "\r\nConnection: close\r\n\r\n"
+            <> respDer
+        )
+
+    readHttpHeaders cSock acc =
+      case BS.breakSubstring "\r\n\r\n" acc of
+        (hdr, rest)
+          | not (BS.null rest) -> pure (hdr, BS.drop 4 rest)
+          | otherwise -> do
+              chunk <- SB.recv cSock 4096
+              if BS.null chunk
+                then pure (acc, BS.empty)
+                else readHttpHeaders cSock (acc <> chunk)
+
+    parseContentLength hdrs =
+      let ls = BS8.lines hdrs
+          go [] = 0
+          go (l : rest) =
+            let cleaned = BS8.filter (/= '\r') l
+                (k, v) = BS8.break (== ':') cleaned
+             in if T.toLower (T.strip (TE.decodeUtf8Lenient k)) == "content-length"
+                  then
+                    case reads (BS8.unpack (BS8.dropWhile (\c -> c == ':' || c == ' ') v)) of
+                      [(n, _)] -> n
+                      _ -> 0
+                  else go rest
+       in go ls
+
+    readExactBody cSock acc targetLen
+      | BS.length acc >= targetLen = pure (BS.take targetLen acc)
+      | otherwise = do
+          chunk <- SB.recv cSock (targetLen - BS.length acc)
+          if BS.null chunk
+            then pure acc
+            else readExactBody cSock (acc <> chunk) targetLen
 
 waitUntil :: Int -> IO Bool -> IO ()
 waitUntil maxMs cond = go 0
@@ -6443,7 +6993,7 @@ sendTcpOnce port wire = do
 
 sendRadSecOnce :: Int -> ByteString -> IO Packet
 sendRadSecOnce port wire = do
-  Right tlsParams <- buildClientTlsParams "127.0.0.1" port (Just (TlsConfig Nothing Nothing Nothing False True (Just "127.0.0.1")))
+  Right tlsParams <- buildClientTlsParams "127.0.0.1" port (Just (mkTls Nothing Nothing Nothing False True (Just "127.0.0.1")))
   let hints = Sock.defaultHints {addrSocketType = Stream}
   ai <- resolveAddrOne hints "127.0.0.1" (show port)
   sock <- Sock.openSocket ai
@@ -6515,7 +7065,7 @@ startMockTcpUpstream dict secret hitsVar msg = do
 
 startMockRadSecUpstream :: Dictionary -> SharedSecret -> FilePath -> FilePath -> TVar Int -> Text -> IO (Int, Socket, Async ())
 startMockRadSecUpstream dict secret certFile keyFile hitsVar msg = do
-  Right tlsParams <- buildServerTlsParams (TlsConfig (Just certFile) (Just keyFile) Nothing False False Nothing)
+  Right tlsParams <- buildServerTlsParams (mkTls (Just certFile) (Just keyFile) Nothing False False Nothing)
   let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Stream}
   ai <- resolveAddrOne hints "127.0.0.1" "0"
   sock <- Sock.openSocket ai

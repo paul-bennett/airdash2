@@ -57,7 +57,7 @@ import Text.Printf (printf)
 import Text.Read (readMaybe)
 import Airdash.Retransmit
 import Airdash.Transport.Dial (dialTcpHappyEyeballs, dialUdpHappyEyeballs)
-import Airdash.Transport.RadSec (buildClientTlsParams, connectRadSecWithTimeout)
+import Airdash.Transport.RadSec (buildClientRadSecContext, connectRadSecWithContext)
 import Airdash.Transport.Stream (ByteStream (..), recvFramedRadiusWithMaxLen, sendFramedRadius, socketToByteStream)
 import Airdash.Types (TlsConfig (..), TransportKind (..))
 
@@ -566,17 +566,17 @@ openRadSecStream = openRadSecStreamWithTimeout 10000
 
 openRadSecStreamWithTimeout :: Int -> ClientTarget -> IO (Either Text ByteStream)
 openRadSecStreamWithTimeout connectTimeoutMs target = do
-  eParams <- buildClientTlsParams (ctHost target) (ctPort target) (ctTls target)
-  case eParams of
+  eCtx <- buildClientRadSecContext (ctHost target) (ctPort target) (ctTls target)
+  case eCtx of
     Left err -> pure (Left err)
-    Right tlsParams -> mask $ \restore -> do
+    Right clientCtx -> mask $ \restore -> do
       eDial <- restore (dialTcpHappyEyeballs connectTimeoutMs (ctHost target) (ctPort target))
       case eDial of
         Left err -> pure (Left err)
         Right (sock, _) -> do
           let closeQuietly s = Sock.close s `catchSync` (\_ -> pure ())
           eRes <- trySync $
-            restore (connectRadSecWithTimeout connectTimeoutMs tlsParams sock (T.pack (ctHost target)))
+            restore (connectRadSecWithContext connectTimeoutMs clientCtx sock (T.pack (ctHost target)))
               `onException` closeQuietly sock
           pure $ case eRes of
             Left ex -> Left ("RadSec connect failed: " <> T.pack (show ex))
@@ -623,11 +623,13 @@ sendStreamClient target policy reqPkt onAttempt openFn =
             case eConn of
               Left err -> pure (Left err)
               Right s -> do
-                sendFramedRadius s wire
-                eRaw <- recvFramedRadiusWithMaxLen maxStreamPacketLength s
-                case eRaw of
-                  Left err -> pure (Left err)
-                  Right raw ->
+                eIo <- trySync $ do
+                  sendFramedRadius s wire
+                  recvFramedRadiusWithMaxLen maxStreamPacketLength s
+                case eIo of
+                  Left ex -> pure (Left ("Stream I/O failed: " <> T.pack (show ex)))
+                  Right (Left err) -> pure (Left err)
+                  Right (Right raw) ->
                     case decodePacketWithMaxLen maxStreamPacketLength raw of
                       Left err -> pure (Left ("Invalid RADIUS response: " <> T.pack (show err)))
                       Right pkt -> pure (Right pkt)

@@ -17,6 +17,9 @@ module Airdash.Types
   , TransportKind (..)
   , ListenerRole (..)
   , TlsConfig (..)
+  , OcspFailMode (..)
+  , defaultTlsConfig
+  , defaultRadSecAlpn
   , HealthCheckConfig (..)
   , defaultHealthCheckConfig
   , SecurityConfig (..)
@@ -132,7 +135,33 @@ instance ToJSON ListenerRole where
   toJSON RoleCoA = toJSON ("coa" :: Text)
   toJSON RoleRadSec = toJSON ("radsec" :: Text)
 
--- | TLS / mTLS certificate and verification configuration for RadSec (RFC 6614).
+-- | Failure policy when an active HTTP OCSP responder query fails due to a
+-- network error, timeout, or non-200 HTTP response. An explicit @revoked@
+-- OCSP response always rejects the certificate regardless of fail mode.
+data OcspFailMode
+  = OcspSoftFail
+  -- ^ Allow the TLS handshake on OCSP responder network/timeout errors (default).
+  | OcspHardFail
+  -- ^ Reject the TLS handshake on OCSP responder network/timeout errors.
+  deriving stock (Eq, Ord, Show, Generic)
+
+instance FromJSON OcspFailMode where
+  parseJSON = withText "OcspFailMode" $ \t ->
+    case T.toLower (T.strip t) of
+      "soft" -> pure OcspSoftFail
+      "hard" -> pure OcspHardFail
+      other -> fail ("Unknown ocsp_fail_mode (expected 'soft' or 'hard'): " <> T.unpack other)
+
+instance ToJSON OcspFailMode where
+  toJSON OcspSoftFail = toJSON ("soft" :: Text)
+  toJSON OcspHardFail = toJSON ("hard" :: Text)
+
+-- | Default RadSec ALPN protocol list (@[\"radius/1.0\"]@).
+defaultRadSecAlpn :: [Text]
+defaultRadSecAlpn = ["radius/1.0"]
+
+-- | TLS / mTLS certificate, revocation (CRL/OCSP), ALPN, and verification
+-- configuration for RadSec (RFC 6614) and outbound HTTPS/gRPC clients.
 data TlsConfig = TlsConfig
   { tlsCertFile :: !(Maybe FilePath)
   , tlsKeyFile :: !(Maybe FilePath)
@@ -140,8 +169,42 @@ data TlsConfig = TlsConfig
   , tlsRequireClientCert :: !Bool
   , tlsInsecureSkipVerify :: !Bool
   , tlsServerName :: !(Maybe String)
+  , tlsCrlFile :: !(Maybe FilePath)
+  -- ^ Optional path to a PEM or DER X.509 CRL bundle checked against peer certificates (reloaded via @reloadTlsCertificates@).
+  , tlsAlpnProtocols :: ![Text]
+  -- ^ Offered / accepted ALPN protocol identifiers (default @[\"radius/1.0\"]@ on RadSec).
+  , tlsRequireAlpn :: !Bool
+  -- ^ Reject RadSec peers that fail to negotiate an ALPN protocol from 'tlsAlpnProtocols' (default @False@ for legacy RFC 6614 interoperability).
+  , tlsOcspEnabled :: !Bool
+  -- ^ Enable active HTTP RFC 6960 OCSP revocation checks against the peer cert's AIA responder URL or 'tlsOcspResponderUrl' (default @False@).
+  , tlsOcspResponderUrl :: !(Maybe Text)
+  -- ^ Optional explicit HTTP(S) OCSP responder URL overriding the certificate's AuthorityInfoAccess extension.
+  , tlsOcspFailMode :: !OcspFailMode
+  -- ^ Failure policy on OCSP responder network/timeout errors (default 'OcspSoftFail'; explicit @revoked@ always rejects).
+  , tlsOcspTimeoutMs :: !Int
+  -- ^ HTTP OCSP responder query timeout in milliseconds (default @3000@).
   }
   deriving stock (Eq, Show, Generic)
+
+-- | Default 't:TlsConfig' (mTLS client cert required on servers, strict verification,
+-- @[\"radius/1.0\"]@ ALPN offered without requiring ALPN, no CRL/OCSP configured).
+defaultTlsConfig :: TlsConfig
+defaultTlsConfig =
+  TlsConfig
+    { tlsCertFile = Nothing
+    , tlsKeyFile = Nothing
+    , tlsCaFile = Nothing
+    , tlsRequireClientCert = True
+    , tlsInsecureSkipVerify = False
+    , tlsServerName = Nothing
+    , tlsCrlFile = Nothing
+    , tlsAlpnProtocols = defaultRadSecAlpn
+    , tlsRequireAlpn = False
+    , tlsOcspEnabled = False
+    , tlsOcspResponderUrl = Nothing
+    , tlsOcspFailMode = OcspSoftFail
+    , tlsOcspTimeoutMs = 3000
+    }
 
 instance FromJSON TlsConfig where
   parseJSON = withObject "TlsConfig" $ \o ->
@@ -152,6 +215,13 @@ instance FromJSON TlsConfig where
       <*> o .:? "require_client_cert" .!= True
       <*> o .:? "insecure_skip_verify" .!= False
       <*> o .:? "server_name"
+      <*> o .:? "crl_file"
+      <*> o .:? "alpn_protocols" .!= defaultRadSecAlpn
+      <*> o .:? "require_alpn" .!= False
+      <*> o .:? "ocsp_enabled" .!= False
+      <*> o .:? "ocsp_responder_url"
+      <*> o .:? "ocsp_fail_mode" .!= OcspSoftFail
+      <*> o .:? "ocsp_timeout_ms" .!= 3000
 
 -- | RFC 5997 @Status-Server@ active health probe and passive circuit-breaker
 -- configuration for an upstream target.

@@ -38,6 +38,7 @@ library
         Airdash.Transport.Stream
         Airdash.Transport.TCP
         Airdash.Transport.CertMatch
+        Airdash.Transport.Revocation
         Airdash.Transport.RadSec
         Airdash.Policy
         Airdash.Pipeline
@@ -56,6 +57,9 @@ library
         case-insensitive >= 1.2 && < 1.3,
         containers >= 0.6 && < 0.9,
         crypton >= 2.0 && < 2.4,
+        crypton-asn1-encoding >= 0.9 && < 0.13,
+        crypton-asn1-types >= 0.3 && < 0.6,
+        crypton-pem >= 0.2 && < 0.5,
         crypton-x509 >= 1.7 && < 1.12,
         crypton-x509-store >= 1.6 && < 1.11,
         crypton-x509-validation >= 1.6 && < 1.12,
@@ -66,9 +70,11 @@ library
         network >= 3.1 && < 3.3,
         proto-dict >= 0.1 && < 0.2,
         radius-prime >= 0.1 && < 0.2,
+        ram >= 0.20 && < 0.24,
         stm >= 2.5 && < 2.6,
         text >= 2.0 && < 2.2,
         time >= 1.12 && < 1.16,
+        time-hourglass >= 0.2 && < 0.5,
         tls >= 2.0 && < 2.7,
         vector >= 0.13 && < 0.14,
         yaml >= 0.11 && < 0.12

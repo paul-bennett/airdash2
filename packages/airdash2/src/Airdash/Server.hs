@@ -62,6 +62,7 @@ import Data.Text.Encoding qualified as TE
 import Data.Time (UTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import Data.Word (Word64)
+import Data.X509 qualified as X509
 import GHC.Clock (getMonotonicTimeNSec)
 import Network.ProtoDict.Compile (lookupByName)
 import Network.ProtoDict.Types (AttrDef (..), AttrOid (..), Dictionary)
@@ -73,7 +74,6 @@ import Network.Radius'.Wire (decodePacketWithMaxLen, encodePacketWithMaxLen, max
 import Network.Socket (Socket)
 import Network.Socket qualified as Sock
 import Network.Socket.ByteString qualified as SB
-import Network.TLS qualified as TLS
 import System.Environment (lookupEnv)
 import System.Timeout (timeout)
 import Text.Printf (printf)
@@ -88,7 +88,7 @@ import Airdash.Telemetry
 import Airdash.Telemetry.Prometheus (packetCodeMetricLabel)
 import Airdash.Telemetry.Types (SpanContext, SpanKind (..), TelemetryConfig (..))
 import Airdash.Transport
-import Airdash.Transport.RadSec (buildServerTlsParams, startRadSecListenerDynamic)
+import Airdash.Transport.RadSec (RadSecServerContext, buildServerRadSecContext, startRadSecListenerDynamicWithPeerCert)
 import Airdash.Transport.Stream (StreamListenerLimits (..))
 import Airdash.Transport.TCP (startTcpListenerWithLimits)
 import Airdash.Transport.UDP (startUdpListenerWithCounter)
@@ -156,7 +156,7 @@ data AirdashServer = AirdashServer
   , srvListenerStopping :: !(TVar Bool)
   , srvDraining :: !(TVar Bool)
   , srvForceClose :: !(TVar Bool)
-  , srvRadSecTls :: !(Map Text (TVar TLS.ServerParams))
+  , srvRadSecTls :: !(Map Text (TVar RadSecServerContext))
   , srvBoundPorts :: !(Map Text Int)
   , srvUdpSockets :: ![Socket]
   , srvStreamSockets :: ![Socket]
@@ -556,9 +556,9 @@ reloadTlsCertificates srv = withMVar (srvReloadLock srv) $ \_ -> do
               pure (Right tlsCount)
 
 buildRadSecListenerTlsUpdates ::
-  Map Text (TVar TLS.ServerParams) ->
+  Map Text (TVar RadSecServerContext) ->
   [ListenerConfig] ->
-  IO (Either Text [(TVar TLS.ServerParams, TLS.ServerParams)])
+  IO (Either Text [(TVar RadSecServerContext, RadSecServerContext)])
 buildRadSecListenerTlsUpdates activeVars newListeners = go [] (Map.toList activeVars)
   where
     go acc [] = pure (Right (reverse acc))
@@ -569,10 +569,10 @@ buildRadSecListenerTlsUpdates activeVars newListeners = go [] (Map.toList active
           case lcTls lc of
             Nothing -> pure (Left ("RadSec listener " <> lName <> " missing tls configuration"))
             Just tlsCfg -> do
-              eParams <- buildServerTlsParams tlsCfg
-              case eParams of
+              eCtx <- buildServerRadSecContext tlsCfg
+              case eCtx of
                 Left err -> pure (Left ("RadSec listener " <> lName <> ": " <> err))
-                Right params -> go ((tlsVar, params) : acc) rest
+                Right ctx -> go ((tlsVar, ctx) : acc) rest
 
 emitRuntimeGauges :: TelemetryHandle -> Word64 -> DedupCache -> ChallengePinCache -> IO ()
 emitRuntimeGauges tel startNs dedup pinCache = do
@@ -606,7 +606,7 @@ startAllListeners ::
   TrafficControl ->
   PolicyRunner ->
   [ListenerConfig] ->
-  IO (Either Text (Map Text Int, Map Text (TVar TLS.ServerParams), [Socket], [Socket], [Async ()], [Async ()]))
+  IO (Either Text (Map Text Int, Map Text (TVar RadSecServerContext), [Socket], [Socket], [Async ()], [Async ()]))
 startAllListeners store dedup muxRt reg tel inFlightVar udpInFlightVar shutdownVars@(stopVar, forceVar) trafficCtl runner lcs =
   mask $ \restore -> go restore Map.empty Map.empty [] [] [] [] lcs
   where
@@ -648,9 +648,11 @@ startOneListener ::
   TrafficControl ->
   PolicyRunner ->
   ListenerConfig ->
-  IO (Either Text (Int, Socket, Async (), Maybe (TVar TLS.ServerParams)))
+  IO (Either Text (Int, Socket, Async (), Maybe (TVar RadSecServerContext)))
 startOneListener store dedup muxRt reg tel inFlightVar udpInFlightVar shutdownVars@(drainingVar, _) trafficCtl runner lc =
-  let handler peer raw = handleRawPacket store dedup muxRt reg tel inFlightVar trafficCtl runner lc peer raw
+  let handler peer raw = handleRawPacketWithCert store dedup muxRt reg tel inFlightVar trafficCtl runner lc peer Nothing raw
+      radSecHandler peer mLeafCert raw =
+        handleRawPacketWithCert store dedup muxRt reg tel inFlightVar trafficCtl runner lc peer mLeafCert raw
       transportLabel :: Text
       transportLabel =
         case lcTransport lc of
@@ -667,6 +669,11 @@ startOneListener store dedup muxRt reg tel inFlightVar udpInFlightVar shutdownVa
               recordCounter tel "airdash.packets.unknown_client" 1 [("transport", "TransportUDP"), ("role", T.pack (show (lcRole lc)))]
               recordCounter tel "airdash.packets.dropped" 1 [("client", "unknown"), ("code", "unknown"), ("reason", "unknown_client")]
             pure ok
+      allowRadSecPeerCert peer mLeafCert = do
+        rcfg <- readConfigStore store
+        let ok = isJust (matchClientCert (cfgClients (rcfgRaw rcfg)) mLeafCert peer TransportRadSec (lcRole lc))
+        when (not ok) $ recordCounter tel "airdash.connections.unauthorized" 1 []
+        pure ok
       getLimits = do
         rcfg <- readConfigStore store
         let sec = cfgSecurity (rcfgRaw rcfg)
@@ -683,7 +690,14 @@ startOneListener store dedup muxRt reg tel inFlightVar udpInFlightVar shutdownVa
             , sllIpv6Only = lcIpv6Only lc
             , sllShutdown = Just shutdownVars
             , sllAllowPeer = \peer -> do
-                let ok = isJust (matchClient clients peer (lcTransport lc) (lcRole lc))
+                let ok =
+                      case lcTransport lc of
+                        -- On RadSec, allow any peer whose IP matches at least one ClientDef
+                        -- (including cert-matched clients with address: "*") so the TLS
+                        -- handshake can proceed; full certificate-identity authorization
+                        -- runs immediately post-handshake in allowRadSecPeerCert.
+                        TransportRadSec -> any (\c -> addressMatches (cdAddress c) (paHost peer)) clients
+                        _ -> isJust (matchClient clients peer (lcTransport lc) (lcRole lc))
                 when (not ok) $ recordCounter tel "airdash.connections.unauthorized" 1 []
                 pure ok
             , sllOnConnOpen =
@@ -708,13 +722,13 @@ startOneListener store dedup muxRt reg tel inFlightVar udpInFlightVar shutdownVa
           case lcTls lc of
             Nothing -> pure (Left ("RadSec listener " <> lcName lc <> " missing tls configuration"))
             Just tlsCfg -> do
-              eParams <- buildServerTlsParams tlsCfg
-              case eParams of
+              eCtx <- buildServerRadSecContext tlsCfg
+              case eCtx of
                 Left err -> pure (Left err)
-                Right initParams -> do
-                  tlsVar <- newTVarIO initParams
+                Right initCtx -> do
+                  tlsVar <- newTVarIO initCtx
                   eStarted <-
-                    startRadSecListenerDynamic (lcHost lc) (lcPort lc) tlsVar getLimits handler
+                    startRadSecListenerDynamicWithPeerCert (lcHost lc) (lcPort lc) tlsVar getLimits allowRadSecPeerCert radSecHandler
                       `catch` (\(ex :: IOException) -> pure (Left ("RadSec listener " <> lcName lc <> " failed to start: " <> T.pack (show ex))))
                   pure (fmap (\(p, s, w) -> (p, s, w, Just tlsVar)) eStarted)
 
@@ -840,7 +854,7 @@ applyNonBlockingRejectDelay delayedVar delayMs
                 `finally` atomically (modifyTVar' delayedVar (\n -> max 0 (n - 1)))
 
 -- | Shared hot-path packet pipeline for UDP, TCP (RFC 6613), and RadSec (RFC 6614).
-handleRawPacket ::
+handleRawPacketWithCert ::
   ConfigStore ->
   DedupCache ->
   MuxRuntime ->
@@ -851,9 +865,10 @@ handleRawPacket ::
   PolicyRunner ->
   ListenerConfig ->
   PeerAddr ->
+  Maybe X509.SignedCertificate ->
   ByteString ->
   IO (Maybe ByteString)
-handleRawPacket store dedup muxRt reg tel inFlightVar trafficCtl runner lc peer raw = do
+handleRawPacketWithCert store dedup muxRt reg tel inFlightVar trafficCtl runner lc peer mLeafCert raw = do
   rcfg <- readConfigStore store
   let secCfg = cfgSecurity (rcfgRaw rcfg)
       maxInFlight = secMaxInFlightRequests secCfg
@@ -874,7 +889,7 @@ handleRawPacket store dedup muxRt reg tel inFlightVar trafficCtl runner lc peer 
       else
         ( do
             recordUpDownCounter tel "airdash.server.inflight_requests" 1 []
-            restore (handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner lc peer raw)
+            restore (handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner lc peer mLeafCert raw)
               `finally` recordUpDownCounter tel "airdash.server.inflight_requests" (-1) []
         )
           `finally` atomically (modifyTVar' inFlightVar (\n -> max 0 (n - 1)))
@@ -895,9 +910,10 @@ handleRawPacketBody ::
   PolicyRunner ->
   ListenerConfig ->
   PeerAddr ->
+  Maybe X509.SignedCertificate ->
   ByteString ->
   IO (Maybe (ByteString, Bool))
-handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner lc peer raw = do
+handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner lc peer mLeafCert raw = do
   tStart <- getMonotonicTimeNSec
   let dict = rcfgDictionary rcfg
       clients = cfgClients (rcfgRaw rcfg)
@@ -907,7 +923,7 @@ handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner lc peer raw = do
       activeLc = maybe lc id (find (\l -> lcName l == lcName lc) (cfgListeners (rcfgRaw rcfg)))
       maxPktLen = effectiveListenerMaxPacketLen secCfg activeLc
       allowProtocolError = transport /= TransportUDP && secEnableProtocolError secCfg
-  case matchClient clients peer transport role of
+  case matchClientCert clients mLeafCert peer transport role of
     Nothing -> do
       recordCounter tel "airdash.packets.unknown_client" 1 [("transport", T.pack (show transport)), ("role", T.pack (show role))]
       recordCounter tel "airdash.packets.dropped" 1 [("client", "unknown"), ("code", "unknown"), ("reason", "unknown_client")]

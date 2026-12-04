@@ -64,7 +64,7 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -657,7 +657,9 @@ validateConfig cfg = do
   mapM_ validateListener (cfgListeners cfg)
   mapM_ validateClient (cfgClients cfg)
   mapM_ validateUpstream (cfgUpstreams cfg)
+  mapM_ validateBackend (cfgBackends cfg)
   mapM_ (validateRoute knownTargets knownBackends) (cfgRoutes cfg)
+  validateTelemetryTls (cfgTelemetry cfg)
   validateSecurityConfig sec
   whenStrictUdpDisabled sec
   whenShortPlaintextSecrets sec hasPlaintextListener hasRadSecListener
@@ -673,6 +675,18 @@ validateConfig cfg = do
           | Set.member x seen = Left ("Duplicate " <> kind <> ": '" <> x <> "'")
           | otherwise = go (Set.insert x seen) xs
 
+    validateTlsConfig :: Text -> TlsConfig -> Either Text ()
+    validateTlsConfig owner t
+      | tlsOcspEnabled t && tlsOcspTimeoutMs t <= 0 =
+          Left (owner <> ": tls.ocsp_timeout_ms must be > 0 when ocsp_enabled is true")
+      | Just url <- tlsOcspResponderUrl t
+      , let u = T.toLower (T.strip url)
+      , not (T.null u) && not ("http://" `T.isPrefixOf` u || "https://" `T.isPrefixOf` u) =
+          Left (owner <> ": tls.ocsp_responder_url must start with http:// or https://")
+      | tlsRequireAlpn t && null (filter (not . T.null . T.strip) (tlsAlpnProtocols t)) =
+          Left (owner <> ": tls.require_alpn: true requires at least one non-empty entry in tls.alpn_protocols")
+      | otherwise = Right ()
+
     validateListener l
       | lcPort l < 0 || lcPort l > 65535 =
           Left ("Listener '" <> lcName l <> "' has out-of-range port: " <> T.pack (show (lcPort l)))
@@ -680,6 +694,11 @@ validateConfig cfg = do
           Left ("UDP listener '" <> lcName l <> "' max_packet_length must be 4096 (RFC 2865); RFC 7930 >4096B packets require TCP or RadSec")
       | Just n <- lcMaxPacketLength l, n < maxPacketLength || n > maxStreamPacketLength =
           Left ("Listener '" <> lcName l <> "' max_packet_length must be between 4096 and 65535")
+      | Just t <- lcTls l = do
+          validateTlsConfig ("Listener '" <> lcName l <> "'") t
+          if lcTransport l == TransportRadSec && isJust (tlsCrlFile t) && maybe True (T.null . T.strip . T.pack) (tlsCaFile t)
+            then Left ("RadSec listener '" <> lcName l <> "' has tls.crl_file configured without tls.ca_file")
+            else Right ()
       | otherwise = Right ()
 
     validateClient c
@@ -713,6 +732,16 @@ validateConfig cfg = do
           Left ("UDP upstream '" <> unTargetId (udId u) <> "' max_packet_length must be 4096 (RFC 2865); RFC 7930 >4096B packets require TCP or RadSec")
       | Just n <- udMaxPacketLength u, n < maxPacketLength || n > maxStreamPacketLength =
           Left ("Upstream '" <> unTargetId (udId u) <> "' max_packet_length must be between 4096 and 65535")
+      | Just t <- udTls u =
+          validateTlsConfig ("Upstream '" <> unTargetId (udId u) <> "'") t
+      | otherwise = Right ()
+
+    validateBackend (BackendRest bid rcfg)
+      | Just t <- rbcTls rcfg = validateTlsConfig ("REST backend '" <> unBackendId bid <> "'") t
+    validateBackend _ = Right ()
+
+    validateTelemetryTls tel
+      | Just t <- telOtlpTls tel = validateTlsConfig "Telemetry OTLP" t
       | otherwise = Right ()
 
     validateDedup dc

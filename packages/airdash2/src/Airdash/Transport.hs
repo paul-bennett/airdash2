@@ -34,9 +34,8 @@ import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Network.Radius'.Crypto (verifyResponseAuth)
 import Network.Radius'.Types (Packet (..), PacketId)
-import Network.TLS qualified as TLS
 import Airdash.Retransmit (RetransmitPolicy)
-import Airdash.Transport.RadSec (buildClientTlsParams, newRadSecClientPoolDynamicWithMaxLen)
+import Airdash.Transport.RadSec (RadSecClientContext, buildClientRadSecContext, newRadSecClientPoolDynamicWithContext)
 import Airdash.Transport.Stream
 import Airdash.Transport.TCP (newTcpClientPoolWithMaxLen)
 import Airdash.Transport.UDP
@@ -46,7 +45,7 @@ import Airdash.Types
 data UpstreamPool
   = PoolUDP !UpstreamDef !UdpClientPool
   | PoolTCP !UpstreamDef !StreamClientPool
-  | PoolRadSec !UpstreamDef !(TVar (Either Text TLS.ClientParams)) !StreamClientPool
+  | PoolRadSec !UpstreamDef !(TVar (Either Text RadSecClientContext)) !StreamClientPool
 
 poolDef :: UpstreamPool -> UpstreamDef
 poolDef (PoolUDP d _) = d
@@ -89,22 +88,22 @@ newUpstreamPoolManagerWithConfig secCfg onDrop defs = mask_ $ do
       p <- openPoolWithTls secCfg onDrop Map.empty d `onException` mapM_ (closePool . snd) acc
       openAll ((udId d, p) : acc) rest
 
--- | Eagerly build and validate 'TLS.ClientParams' for all RadSec upstreams.
--- Returns @Left err@ on the first invalid/missing certificate, key, or CA store
+-- | Eagerly build and validate 't:RadSecClientContext' for all RadSec upstreams.
+-- Returns @Left err@ on the first invalid/missing certificate, key, CA store, or CRL
 -- so hot-reloads fail atomically before mutating live pools.
-buildUpstreamTlsMap :: [UpstreamDef] -> IO (Either Text (Map TargetId TLS.ClientParams))
+buildUpstreamTlsMap :: [UpstreamDef] -> IO (Either Text (Map TargetId RadSecClientContext))
 buildUpstreamTlsMap = go Map.empty
   where
     go acc [] = pure (Right acc)
     go acc (ud : rest)
       | udTransport ud /= TransportRadSec = go acc rest
       | otherwise = do
-          eParams <- buildClientTlsParams (udHost ud) (udPort ud) (udTls ud)
-          case eParams of
+          eCtx <- buildClientRadSecContext (udHost ud) (udPort ud) (udTls ud)
+          case eCtx of
             Left err -> pure (Left ("RadSec upstream " <> unTargetId (udId ud) <> ": " <> err))
-            Right params -> go (Map.insert (udId ud) params acc) rest
+            Right ctx -> go (Map.insert (udId ud) ctx acc) rest
 
-openPoolWithTls :: SecurityConfig -> (TargetId -> Text -> IO ()) -> Map TargetId TLS.ClientParams -> UpstreamDef -> IO UpstreamPool
+openPoolWithTls :: SecurityConfig -> (TargetId -> Text -> IO ()) -> Map TargetId RadSecClientContext -> UpstreamDef -> IO UpstreamPool
 openPoolWithTls secCfg onDrop tlsMap ud =
   let dropFor = onDrop (udId ud)
       maxLen = effectiveUpstreamMaxPacketLen secCfg ud
@@ -112,12 +111,12 @@ openPoolWithTls secCfg onDrop tlsMap ud =
         TransportUDP -> PoolUDP ud <$> newUdpClientPoolWithDropHook (udHost ud) (udPort ud) (udMaxPoolSize ud) dropFor
         TransportTCP -> PoolTCP ud <$> newTcpClientPoolWithMaxLen (udHost ud) (udPort ud) (udMaxPoolSize ud) maxLen dropFor
         TransportRadSec -> do
-          eParams <-
+          eCtx <-
             case Map.lookup (udId ud) tlsMap of
-              Just p -> pure (Right p)
-              Nothing -> buildClientTlsParams (udHost ud) (udPort ud) (udTls ud)
-          tlsVar <- newTVarIO eParams
-          pool <- newRadSecClientPoolDynamicWithMaxLen (udHost ud) (udPort ud) (udMaxPoolSize ud) maxLen tlsVar dropFor
+              Just c -> pure (Right c)
+              Nothing -> buildClientRadSecContext (udHost ud) (udPort ud) (udTls ud)
+          tlsVar <- newTVarIO eCtx
+          pool <- newRadSecClientPoolDynamicWithContext (udHost ud) (udPort ud) (udMaxPoolSize ud) maxLen tlsVar dropFor
           pure (PoolRadSec ud tlsVar pool)
 
 closePool :: UpstreamPool -> IO ()
@@ -141,14 +140,14 @@ syncUpstreamPools :: UpstreamPoolManager -> [UpstreamDef] -> IO ()
 syncUpstreamPools mgr newDefs = syncUpstreamPoolsWithTls mgr newDefs Map.empty
 
 -- | Synchronize upstream pools with a reloaded configuration and freshly built
--- RadSec 'TLS.ClientParams'. For existing RadSec upstreams at the same endpoint,
--- swaps their 'TVar TLS.ClientParams' in place and gracefully retires existing
--- slots so new connections immediately present rotated client certificates and
--- updated CA stores while in-flight requests drain with zero downtime.
+-- RadSec 't:RadSecClientContext' values. For existing RadSec upstreams at the same endpoint,
+-- swaps their 'TVar' in place and gracefully retires existing
+-- slots so new connections immediately present rotated client certificates,
+-- updated CA stores, CRLs, and ALPN settings while in-flight requests drain with zero downtime.
 syncUpstreamPoolsWithTls ::
   UpstreamPoolManager ->
   [UpstreamDef] ->
-  Map TargetId TLS.ClientParams ->
+  Map TargetId RadSecClientContext ->
   IO ()
 syncUpstreamPoolsWithTls mgr newDefs tlsMap = do
   secCfg <- readTVarIO (upmSecurity mgr)
@@ -160,7 +159,7 @@ syncUpstreamPoolsWithConfig ::
   UpstreamPoolManager ->
   SecurityConfig ->
   [UpstreamDef] ->
-  Map TargetId TLS.ClientParams ->
+  Map TargetId RadSecClientContext ->
   IO ()
 syncUpstreamPoolsWithConfig mgr newSecCfg newDefs tlsMap =
   withMVar (upmLock mgr) $ \_ -> mask_ $ do
@@ -185,8 +184,8 @@ syncUpstreamPoolsWithConfig mgr newSecCfg newDefs tlsMap =
                     && udMaxPoolSize oldD == udMaxPoolSize d
                     && sameMaxLen oldD d -> do
                     case Map.lookup (udId d) tlsMap of
-                      Just newParams -> do
-                        atomically (writeTVar tlsVar (Right newParams))
+                      Just newCtx -> do
+                        atomically (writeTVar tlsVar (Right newCtx))
                         retireStreamPoolSlots pool
                       Nothing -> pure ()
                     reconcile accOpened ((udId d, PoolRadSec d tlsVar pool) : accRebuilt) accReplaced rest

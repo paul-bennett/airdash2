@@ -18,7 +18,7 @@ import System.IO (hFlush, stderr)
 import Text.Printf (printf)
 import Airdash.Client
 import Airdash.Retransmit
-import Airdash.Types (TlsConfig (..), TransportKind (..), isPositiveResponse)
+import Airdash.Types (TlsConfig (..), TransportKind (..), defaultTlsConfig, isPositiveResponse)
 
 data ClientOpts = ClientOpts
   { coHost :: !String
@@ -233,7 +233,7 @@ main = do
         if coTransport opts == TransportRadSec
           then
             Just
-              TlsConfig
+              defaultTlsConfig
                 { tlsCertFile = coCertFile opts
                 , tlsKeyFile = coKeyFile opts
                 , tlsCaFile = coCaFile opts
