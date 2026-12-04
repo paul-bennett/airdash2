@@ -33,7 +33,7 @@ module Airdash.Transport.UDP
 import Control.Concurrent (myThreadId)
 import Control.Concurrent.Async (Async, async, asyncThreadId, asyncWithUnmask, cancel)
 import Control.Concurrent.STM
-import Control.Exception (SomeException, bracket, bracketOnError, catch, finally, mask, mask_, onException, try)
+import Control.Exception (SomeAsyncException, SomeException, bracket, bracketOnError, catch, finally, fromException, mask, mask_, onException, throwIO, try)
 import Control.Monad (unless)
 import Data.Bits (shiftR, (.&.))
 import Data.ByteString (ByteString)
@@ -138,7 +138,7 @@ startUdpListenerWithCounter mIpv6Only allowPeer inFlightVar host port onDatagram
     loop sock = do
       (raw, peerSa) <- SB.recvFrom sock 4096
       let peer = sockAddrToPeer peerSa
-      peerOk <- allowPeer peer `catch` (\(_ :: SomeException) -> pure False)
+      peerOk <- allowPeer peer `catchSync` (\_ -> pure False)
       if not peerOk
         then loop sock
         else do
@@ -156,11 +156,11 @@ startUdpListenerWithCounter mIpv6Only allowPeer inFlightVar host port onDatagram
                 ( do
                     _ <- asyncWithUnmask $ \restore ->
                       ( restore $ do
-                          mReply <- onDatagram peer raw `catch` (\(_ :: SomeException) -> pure Nothing)
+                          mReply <- onDatagram peer raw `catchSync` (\_ -> pure Nothing)
                           case mReply of
                             Nothing -> pure ()
                             Just replyBytes ->
-                              SB.sendAllTo sock replyBytes peerSa `catch` (\(_ :: SomeException) -> pure ())
+                              SB.sendAllTo sock replyBytes peerSa `catchSync` (\_ -> pure ())
                       )
                         `finally` atomically (modifyTVar' inFlightVar (\c -> max 0 (c - 1)))
                     pure ()
@@ -609,7 +609,7 @@ udpReaderLoop ::
   (Text -> IO ()) ->
   IO ()
 udpReaderLoop sock pendVar aliveVar closeOnce onDrop =
-  (go `catch` (\(_ :: SomeException) -> pure ()))
+  (go `catchSync` (\_ -> pure ()))
     `finally` do
       atomically $ writeTVar aliveVar False
       ws <- atomically $ do
@@ -633,11 +633,18 @@ udpReaderLoop sock pendVar aliveVar closeOnce onDrop =
                       atomically (voidTryPut (upwRespVar w) (Right pkt))
                   | otherwise -> do
                       atomically (writeTVar (upwSawInvalid w) True)
-                      onDrop "invalid_authenticator" `catch` (\(_ :: SomeException) -> pure ())
-                Nothing -> onDrop "unmatched_id" `catch` (\(_ :: SomeException) -> pure ())
+                      onDrop "invalid_authenticator" `catchSync` (\_ -> pure ())
+                Nothing -> onDrop "unmatched_id" `catchSync` (\_ -> pure ())
             Left _ ->
-              onDrop "malformed" `catch` (\(_ :: SomeException) -> pure ())
+              onDrop "malformed" `catchSync` (\_ -> pure ())
           go
+
+catchSync :: IO a -> (SomeException -> IO a) -> IO a
+catchSync act handler =
+  act `catch` \ex ->
+    case fromException @SomeAsyncException ex of
+      Just _ -> throwIO ex
+      Nothing -> handler ex
 
 partitionMAlive :: [UdpSlot] -> STM ([UdpSlot], [UdpSlot])
 partitionMAlive [] = pure ([], [])

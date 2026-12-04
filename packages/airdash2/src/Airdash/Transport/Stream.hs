@@ -56,7 +56,7 @@ module Airdash.Transport.Stream
 import Control.Concurrent (myThreadId)
 import Control.Concurrent.Async (Async, async, asyncThreadId, asyncWithUnmask, cancel, race, withAsync)
 import Control.Concurrent.STM
-import Control.Exception (SomeException, bracket, catch, finally, mask, mask_, onException, try)
+import Control.Exception (SomeAsyncException, SomeException, bracket, catch, finally, fromException, mask, mask_, onException, throwIO, try)
 import Control.Monad (unless, when)
 import Data.Bits (clearBit, countTrailingZeros, setBit, shiftL, (.&.))
 import Data.ByteString (ByteString)
@@ -367,7 +367,7 @@ runStreamServerLoopWithDrain readTimeoutMs writeTimeoutMs mShutdown stream handl
         b <- readTBQueue writeQ
         writeTVar writerIdleVar False
         pure b
-      eWrite <- try @SomeException (writeOneFrame bytes)
+      eWrite <- trySync (writeOneFrame bytes)
       atomically (writeTVar writerIdleVar True)
       case eWrite of
         Right (Right ()) -> do
@@ -375,10 +375,10 @@ runStreamServerLoopWithDrain readTimeoutMs writeTimeoutMs mShutdown stream handl
           if stalled then pure () else writerLoop writeQ stalledVar writerIdleVar
         _ -> do
           atomically (writeTVar stalledVar True)
-          bsClose stream `catch` (\(_ :: SomeException) -> pure ())
+          bsClose stream `catchSync` (\_ -> pure ())
 
     readOneFrame =
-      let act = recvFramedRadius stream `catch` (\(ex :: SomeException) -> pure (Left (T.pack (show ex))))
+      let act = recvFramedRadius stream `catchSync` (\ex -> pure (Left (T.pack (show ex))))
           timed =
             if readTimeoutMs <= 0
               then act
@@ -460,7 +460,7 @@ runStreamServerLoopWithDrain readTimeoutMs writeTimeoutMs mShutdown stream handl
                         a <-
                           asyncWithUnmask $ \restoreChild ->
                             ( restoreChild $ do
-                                mReply <- handlePacket raw `catch` (\(_ :: SomeException) -> pure Nothing)
+                                mReply <- handlePacket raw `catchSync` (\_ -> pure Nothing)
                                 case mReply of
                                   Nothing -> pure ()
                                   Just replyBytes -> do
@@ -479,7 +479,7 @@ runStreamServerLoopWithDrain readTimeoutMs writeTimeoutMs mShutdown stream handl
                                               pure True
                                     if enqueued
                                       then pure ()
-                                      else bsClose stream `catch` (\(_ :: SomeException) -> pure ())
+                                      else bsClose stream `catchSync` (\_ -> pure ())
                             )
                               `finally` atomically
                                 ( do
@@ -902,7 +902,7 @@ acquireSlotAndIdWithTimeout pool dialTimeoutMs retriesLeft = mask $ \restore -> 
       eDialOutcome <-
         ( do
             eStreamRes <-
-              try @SomeException $
+              trySync $
                 timeout (max 50 dialTimeoutMs * 1000) (restore (scpOpenStream pool))
             case eStreamRes of
               Left ex -> pure (Left ("Stream dial failed: " <> T.pack (show ex)))
@@ -956,7 +956,7 @@ buildStreamSlot bs onDrop = do
   closedRef <- newIORef False
   let closeOnce = do
         already <- atomicModifyIORef' closedRef (\c -> (True, c))
-        unless already (bsClose bs `catch` (\(_ :: SomeException) -> pure ()))
+        unless already (bsClose bs `catchSync` (\_ -> pure ()))
   writer <- async (writerLoop bs writeQ pendVar aliveVar closeOnce)
   reader <- async (readerLoop bs pendVar aliveVar closeOnce)
   pure
@@ -978,7 +978,7 @@ buildStreamSlot bs onDrop = do
       mapM_ (\w -> atomically (voidTryPut (spwRespVar w) (Left reason))) ws
 
     writerLoop s q pend alive closeOnce =
-      (go `catch` (\(_ :: SomeException) -> pure ()))
+      (go `catchSync` (\_ -> pure ()))
         `finally` do
           atomically (writeTVar alive False)
           failPendingWith pend "Stream writer closed"
@@ -1006,7 +1006,7 @@ buildStreamSlot bs onDrop = do
           closeOnce
       where
         go = do
-          eRaw <- recvFramedRadius s `catch` (\(ex :: SomeException) -> pure (Left (T.pack (show ex))))
+          eRaw <- recvFramedRadius s `catchSync` (\ex -> pure (Left (T.pack (show ex))))
           case eRaw of
             Left err -> do
               atomically (writeTVar alive False)
@@ -1021,11 +1021,28 @@ buildStreamSlot bs onDrop = do
                           atomically (voidTryPut (spwRespVar w) (Right pkt))
                       | otherwise -> do
                           atomically (writeTVar (spwSawInvalid w) True)
-                          onDrop "invalid_authenticator" `catch` (\(_ :: SomeException) -> pure ())
-                    Nothing -> onDrop "unmatched_id" `catch` (\(_ :: SomeException) -> pure ())
+                          onDrop "invalid_authenticator" `catchSync` (\_ -> pure ())
+                    Nothing -> onDrop "unmatched_id" `catchSync` (\_ -> pure ())
                 Left _ ->
-                  onDrop "malformed" `catch` (\(_ :: SomeException) -> pure ())
+                  onDrop "malformed" `catchSync` (\_ -> pure ())
               go
+
+trySync :: IO a -> IO (Either SomeException a)
+trySync act = do
+  eRes <- try act
+  case eRes of
+    Left ex ->
+      case fromException @SomeAsyncException ex of
+        Just _ -> throwIO ex
+        Nothing -> pure (Left ex)
+    Right x -> pure (Right x)
+
+catchSync :: IO a -> (SomeException -> IO a) -> IO a
+catchSync act handler =
+  act `catch` \ex ->
+    case fromException @SomeAsyncException ex of
+      Just _ -> throwIO ex
+      Nothing -> handler ex
 
 partitionMAlive :: [StreamSlot] -> STM ([StreamSlot], [StreamSlot])
 partitionMAlive [] = pure ([], [])
