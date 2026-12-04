@@ -4,11 +4,11 @@ This roadmap organizes the open GitHub issues for [`paul-bennett/airdash2`](http
 
 ```mermaid
 flowchart LR
-    P1["Phase 1: Production Proxy & Ops (#2, #3, #16, #17, #22)"]
+    P1["Phase 1: Production Proxy & Ops ✓ (#2, #3, #16, #17, #22)"]
     P2["Phase 2: Modern RadSec & RADIUS/1.1 (#7, #20, #8, #18, #19)"]
-    P3["Phase 3: Carrier Accounting & CoA (#14, #13, #21, #23)"]
+    P3["Phase 3: Carrier Ops, Scale & Control Plane (#14, #13, #21, #23, #168, #169, #170)"]
     P4["Phase 4: Roaming Federations (#6, #24, #5, #25)"]
-    P5["Phase 5: Local EAP IdP - Optional (#9, #10)"]
+    P5["Phase 5: Local EAP & Identity Backends - Optional (#9, #10, #140)"]
 
     P1 --> P2
     P2 --> P3
@@ -20,15 +20,15 @@ flowchart LR
 
 ## Completed Baseline
 
-Before Phase 1, Airdash2 already implements:
-- **Core RADIUS & Security:** RFC 2865, 2866, 2867, 2868, 2869, 2548 (`encrypt=2` re-keying), 3162, 3579 (proxy/MA/`EAP-Message`), 4291, 4372, 4675, 4818, 5080 (retransmit policy & 5-tuple sharded dedup), 5176 (proxy/fan-out/`Event-Timestamp` replay), 5580, 5997 (`Status-Server` inbound & outbound health state machine), 6613 (TCP), 6614 (RadSec TLS/TCP with X.509 mTLS CA chain validation & zero-downtime dynamic cert reload), 6911, 6929 (Extended/Long-Extended/EVS/nested TLV), 7268, 7542 (NAI), 8044, and Blast-RADIUS (CVE-2024-3596).
-- **Hardening & Operations:** Bounded global/per-connection concurrency, Slowloris/TLS handshake timeouts, per-client token-bucket rate limiting, salted `O(log N)` dedup & challenge-pinning caches, `ConnRegistry` graceful shutdown, native OTLP/HTTP JSON observability, and `airdash2-client`.
+Before Phase 2, Airdash2 already implements:
+- **Core RADIUS & Security:** RFC 2865, 2866, 2867, 2868, 2869, 2548 (`encrypt=2` re-keying), 3162, 3579 (proxy/MA/`EAP-Message`), 4291, 4372, 4675, 4818, 5080 (retransmit policy & 5-tuple sharded dedup), 5176 (proxy/fan-out/`Event-Timestamp` replay), 5580, 5997 (`Status-Server` inbound & outbound health state machine), 6613 (TCP), 6614 (RadSec TLS/TCP with X.509 mTLS CA chain validation, IP SAN checks, & zero-downtime dynamic cert reload), 6911, 6929 (Extended/Long-Extended/EVS/nested TLV), 7268, 7542 (NAI), 8044, 8305 (Happy Eyeballs dual-stack IPv6/IPv4), and Blast-RADIUS (CVE-2024-3596).
+- **Hardening & Operations:** Bounded global/per-connection concurrency, per-IP connection caps, passive circuit breakers, Slowloris/TLS handshake timeouts, per-client token-bucket rate limiting, salted `O(log N)` dedup & challenge-pinning caches, `ConnRegistry` graceful shutdown draining & `sd_notify`, configurable telemetry PII redaction, native OTLP/HTTP JSON + OTLP/gRPC + Prometheus `/metrics` with RFC 4668–4673 parity, and `airdash2-client`.
 
 ---
 
-## [Phase 1 — Production Proxy & Observability](https://github.com/paul-bennett/airdash2/milestone/1)
+## [Phase 1 — Production Proxy & Observability](https://github.com/paul-bennett/airdash2/milestone/1) *(Completed)*
 
-*Highest immediate ROI; makes Airdash2 drop-in ready for production proxy and gateway deployments.*
+*Delivered; makes Airdash2 drop-in ready for production proxy and gateway deployments.*
 
 | Issue | Scope | Rationale |
 |---|---|---|
@@ -54,9 +54,9 @@ Before Phase 1, Airdash2 already implements:
 
 ---
 
-## [Phase 3 — Carrier / ISP Accounting & Dynamic Authorization](https://github.com/paul-bennett/airdash2/milestone/3)
+## [Phase 3 — Carrier / ISP Accounting, Dynamic Authorization & Scale-Out](https://github.com/paul-bennett/airdash2/milestone/3)
 
-*Adds stateful carrier/BNG operational workflows on top of the Phase 2 transport layer.*
+*Adds stateful carrier/BNG operational workflows, multi-tenant runtime control planes, active-active clustering, and 50k+ pps single-node density on top of the Phase 2 transport layer.*
 
 | Issue | Scope | Rationale |
 |---|---|---|
@@ -64,6 +64,9 @@ Before Phase 1, Airdash2 already implements:
 | [#13](https://github.com/paul-bennett/airdash2/issues/13) | RFC 5176 accounting session tracking table & `Authorize-Only` CoA/Disconnect origination | Enables session-targeted CoA/Disconnect origination (pairing directly with `#19` Reverse CoA). |
 | [#21](https://github.com/paul-bennett/airdash2/issues/21) | RFC 8559 Dynamic Authorization Proxying (`Operator-NAS-Identifier`, multi-hop CoA routing) | Standardizes multi-hop CoA routing and error NAKs across proxy chains. |
 | [#23](https://github.com/paul-bennett/airdash2/issues/23) | RFC 9445 (DHCP-configured services) & RFC 8045 (CGNAT IP port reporting) | Typed codecs & helpers for ISP/BNG deployments (builds on `#17`). |
+| [#168](https://github.com/paul-bennett/airdash2/issues/168) | Dynamic Control Plane: runtime NAS client & policy management API (`ClientStore`, dual-secret rotation overlap, admin API) | Eliminates YAML + `SIGHUP` friction for multi-tenant SaaS, Cloud RADIUS, and large carrier NAS fleets. |
+| [#169](https://github.com/paul-bennett/airdash2/issues/169) | Distributed multi-node clustering & shared state (sessions, `Access-Challenge` pinning, dedup & rate limits via Redis/Valkey) | Enables active-active HA clusters behind ECMP/Anycast L4 load balancers with local-STM fail-open fallback. |
+| [#170](https://github.com/paul-bennett/airdash2/issues/170) | Carrier-scale performance engineering & high-throughput benchmarking (50k+ pps target, `SO_REUSEPORT`, allocation profiling) | Closes the single-node throughput gap with FreeRADIUS v4 and Nokia AAA on multi-core carrier hardware. |
 
 ---
 
@@ -80,7 +83,7 @@ Before Phase 1, Airdash2 already implements:
 
 ---
 
-## [Phase 5 — Local EAP Identity Server (Optional)](https://github.com/paul-bennett/airdash2/milestone/5)
+## [Phase 5 — Local EAP Identity Server & Native Identity Backends (Optional)](https://github.com/paul-bennett/airdash2/milestone/5)
 
 *High implementation and maintenance cost — only pursue if Airdash2 is intended to replace FreeRADIUS/ISE as a standalone 802.1X EAP IdP rather than focusing on proxying, RadSec gatewaying, and PAP/CHAP/REST end-server authentication.*
 
@@ -88,6 +91,7 @@ Before Phase 1, Airdash2 already implements:
 |---|---|---|
 | [#9](https://github.com/paul-bennett/airdash2/issues/9) | Local EAP termination (RFC 9190 EAP-TLS 1.3, RFC 9930 TEAP v1, EAP-TTLS, PEAP) | Significant state-machine & TLS-tunneling complexity; prioritize EAP-TLS 1.3 & TEAP v1 if built. |
 | [#10](https://github.com/paul-bennett/airdash2/issues/10) | Local MS-CHAPv2 authentication & MPPE key derivation | Only worthwhile as an inner method for `#9` (PEAP/TTLS). **Skip MS-CHAPv1** (cryptographically broken). |
+| [#140](https://github.com/paul-bennett/airdash2/issues/140) | Native LDAP/LDAPS & SQL (`PostgreSQL`/`SQLite`) `AuthBackendDriver`s + Argon2id/scrypt/bcrypt KDFs | Eliminates custom Haskell glue for standard enterprise/ISP directory and SQL user stores while hardening offline password security. |
 
 ---
 
