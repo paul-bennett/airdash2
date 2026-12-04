@@ -32,11 +32,10 @@ module Airdash.Telemetry
   , telemetryPiiSanitizer
   ) where
 
-import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (Async, async, cancel)
+import Control.Concurrent.Async (Async, async, cancel, waitCatch)
 import Control.Concurrent.STM
-import Control.Exception (SomeException, catch, onException, try)
-import Control.Monad (unless, when)
+import Control.Exception (SomeAsyncException, SomeException, catch, fromException, mask, onException, throwIO, try)
+import Control.Monad (unless, void, when)
 import Data.Aeson qualified as Aeson
 import Data.ByteString (ByteString)
 import Data.ByteString.Lazy.Char8 qualified as BL8
@@ -88,8 +87,16 @@ data TelemetryHandle = TelemetryHandle
   , thPromServer :: !(Maybe (Int, Socket, Async ()))
   , thHttpManager :: !(Maybe Manager)
   , thFlusher :: !(Maybe (Async ()))
+  , thStopping :: !(TVar Bool)
   , thNoop :: !Bool
   }
+
+catchSync :: IO a -> (SomeException -> IO a) -> IO a
+catchSync act handler =
+  act `catch` \ex ->
+    case fromException @SomeAsyncException ex of
+      Just _ -> throwIO ex
+      Nothing -> handler ex
 
 -- | Create a zero-overhead no-op 't:TelemetryHandle' that spawns no background threads.
 newNoopTelemetry :: IO TelemetryHandle
@@ -101,6 +108,7 @@ newNoopTelemetry = do
   dMetrics <- newTVarIO 0
   dLogs <- newTVarIO 0
   errCount <- newTVarIO 0
+  stoppingVar <- newTVarIO False
   pure
     TelemetryHandle
       { thConfig = defaultTelemetryConfig {telSampleRatio = 0.0}
@@ -117,6 +125,7 @@ newNoopTelemetry = do
       , thPromServer = Nothing
       , thHttpManager = Nothing
       , thFlusher = Nothing
+      , thStopping = stoppingVar
       , thNoop = True
       }
 
@@ -140,6 +149,10 @@ startTelemetry cfg = do
           || maybe False (const True) (telOtlpEndpoint cfg)
           || maybe False (const True) (telOtlpGrpcEndpoint cfg)
       hasAnySink = hasBatchSink || hasProm
+      stopPromSrv Nothing = pure ()
+      stopPromSrv (Just (_, sock, worker)) = do
+        Sock.close sock `catchSync` (\_ -> pure ())
+        cancel worker
   spanQ <- newTBQueueIO cap
   metricQ <- newTBQueueIO cap
   logQ <- newTBQueueIO cap
@@ -147,70 +160,91 @@ startTelemetry cfg = do
   dMetrics <- newTVarIO 0
   dLogs <- newTVarIO 0
   errCount <- newTVarIO 0
+  stoppingVar <- newTVarIO False
   mMem <-
     if telEnableInMemory cfg
       then Just <$> (InMemoryTelemetry <$> newTVarIO [] <*> newTVarIO [] <*> newTVarIO [])
       else pure Nothing
-  (mPromReg, mPromSrv) <-
-    case telPrometheusListen cfg of
-      Nothing -> pure (Nothing, Nothing)
-      Just listenAddr ->
-        case parseListenHostPort listenAddr of
-          Left _ -> do
-            atomically (modifyTVar' errCount (+ 1))
-            pure (Nothing, Nothing)
-          Right (host, port) -> do
-            reg <- newPrometheusRegistry
-            eSrv <- try (startPrometheusServer host port reg)
-            case eSrv of
-              Left (_ :: SomeException) -> do
-                atomically (modifyTVar' errCount (+ 1))
-                pure (Just reg, Nothing)
-              Right srv -> pure (Just reg, Just srv)
-  mMgr <-
-    case telOtlpEndpoint cfg of
-      Just _ -> Just <$> newTlsHttpManager (telOtlpTls cfg)
-      Nothing -> pure Nothing
-  mFlusher <-
-    if hasBatchSink
-      then Just <$> async (loopFlusher (max 50 (telFlushIntervalMs cfg)) (flushQueues cfg spanQ metricQ logQ mMem mMgr errCount))
-      else pure Nothing
-  pure
-    TelemetryHandle
-      { thConfig = cfg
-      , thSampler = sampler
-      , thSpanQueue = spanQ
-      , thMetricQueue = metricQ
-      , thLogQueue = logQ
-      , thDroppedSpans = dSpans
-      , thDroppedMetrics = dMetrics
-      , thDroppedLogs = dLogs
-      , thExportErrors = errCount
-      , thInMemory = mMem
-      , thPromRegistry = mPromReg
-      , thPromServer = mPromSrv
-      , thHttpManager = mMgr
-      , thFlusher = mFlusher
-      , thNoop = not hasAnySink
-      }
+  mask $ \restore -> do
+    (mPromReg, mPromSrv) <-
+      case telPrometheusListen cfg of
+        Nothing -> pure (Nothing, Nothing)
+        Just listenAddr ->
+          case parseListenHostPort listenAddr of
+            Left _ -> do
+              atomically (modifyTVar' errCount (+ 1))
+              pure (Nothing, Nothing)
+            Right (host, port) -> do
+              reg <- newPrometheusRegistry
+              eSrv <- try (restore (startPrometheusServer host port reg))
+              case eSrv of
+                Left (ex :: SomeException) ->
+                  case fromException @SomeAsyncException ex of
+                    Just _ -> throwIO ex
+                    Nothing -> do
+                      atomically (modifyTVar' errCount (+ 1))
+                      pure (Just reg, Nothing)
+                Right srv -> pure (Just reg, Just srv)
+    ( do
+        mMgr <-
+          case telOtlpEndpoint cfg of
+            Just _ -> Just <$> restore (newTlsHttpManager (telOtlpTls cfg))
+            Nothing -> pure Nothing
+        mFlusher <-
+          if hasBatchSink
+            then
+              Just
+                <$> async
+                  (loopFlusher stoppingVar (max 50 (telFlushIntervalMs cfg)) (flushQueues cfg spanQ metricQ logQ mMem mMgr errCount))
+            else pure Nothing
+        pure
+          TelemetryHandle
+            { thConfig = cfg
+            , thSampler = sampler
+            , thSpanQueue = spanQ
+            , thMetricQueue = metricQ
+            , thLogQueue = logQ
+            , thDroppedSpans = dSpans
+            , thDroppedMetrics = dMetrics
+            , thDroppedLogs = dLogs
+            , thExportErrors = errCount
+            , thInMemory = mMem
+            , thPromRegistry = mPromReg
+            , thPromServer = mPromSrv
+            , thHttpManager = mMgr
+            , thFlusher = mFlusher
+            , thStopping = stoppingVar
+            , thNoop = not hasAnySink
+            }
+      )
+      `onException` stopPromSrv mPromSrv
 
-loopFlusher :: Int -> IO () -> IO ()
-loopFlusher intervalMs action = go
+loopFlusher :: TVar Bool -> Int -> IO () -> IO ()
+loopFlusher stopVar intervalMs action = go
   where
     go = do
-      threadDelay (intervalMs * 1000)
-      action `catch` (\(_ :: SomeException) -> pure ())
-      go
+      delayDone <- registerDelay (intervalMs * 1000)
+      stopping <- atomically $ do
+        stop <- readTVar stopVar
+        if stop
+          then pure True
+          else do
+            done <- readTVar delayDone
+            if done then pure False else retry
+      unless stopping $ do
+        action `catchSync` (\_ -> pure ())
+        go
 
--- | Cancel the background flusher, stop the Prometheus HTTP listener if running,
--- and perform one final synchronous flush.
+-- | Stop the background flusher cleanly (waiting for any in-flight batch to finish),
+-- stop the Prometheus HTTP listener if running, and perform one final synchronous flush.
 shutdownTelemetry :: TelemetryHandle -> IO ()
 shutdownTelemetry th = do
-  maybe (pure ()) cancel (thFlusher th)
+  atomically (writeTVar (thStopping th) True)
+  maybe (pure ()) (\a -> void (waitCatch a)) (thFlusher th)
   case thPromServer th of
     Nothing -> pure ()
     Just (_, sock, worker) -> do
-      Sock.close sock `catch` (\(_ :: SomeException) -> pure ())
+      Sock.close sock `catchSync` (\_ -> pure ())
       cancel worker
   flushTelemetry th
 
@@ -252,9 +286,9 @@ flushQueues cfg spanQ metricQ logQ mMem mMgr errVar = do
 
   when (telEnableConsole cfg) $ do
     let svc = telServiceName cfg
-    unless (null spans) $ BL8.hPutStrLn stderr (Aeson.encode (encodeOtlpTraces svc spans))
-    unless (null metrics) $ BL8.hPutStrLn stderr (Aeson.encode (encodeOtlpMetrics svc metrics))
-    unless (null logs) $ BL8.hPutStrLn stderr (Aeson.encode (encodeOtlpLogs svc logs))
+    unless (null spans) $ BL8.hPut stderr (Aeson.encode (encodeOtlpTraces svc spans) <> "\n")
+    unless (null metrics) $ BL8.hPut stderr (Aeson.encode (encodeOtlpMetrics svc metrics) <> "\n")
+    unless (null logs) $ BL8.hPut stderr (Aeson.encode (encodeOtlpLogs svc logs) <> "\n")
     hFlush stderr
 
   case (telOtlpEndpoint cfg, mMgr) of

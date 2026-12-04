@@ -30,8 +30,11 @@ module Airdash.Telemetry.OTLPGrpc
   , postOtlpGrpcWithTls
   ) where
 
-import Control.Exception (SomeException, bracket, catch, onException, try)
+import Control.Exception (SomeAsyncException, SomeException, bracket, catch, finally, fromException, onException, throwIO, try)
+import Control.Exception qualified as Exc
+import Control.Monad (unless)
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
+import Data.IORef (atomicModifyIORef', newIORef)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Builder qualified as BB
@@ -657,18 +660,35 @@ hpackHuffmanTable =
     , ((8, 0xfd), 90) -- 'Z'
     ]
 
+trySync :: IO a -> IO (Either SomeException a)
+trySync act = do
+  eRes <- try act
+  case eRes of
+    Left ex ->
+      case fromException @SomeAsyncException ex of
+        Just _ -> throwIO ex
+        Nothing -> pure (Left ex)
+    Right x -> pure (Right x)
+
+catchSync :: IO a -> (SomeException -> IO a) -> IO a
+catchSync act handler =
+  act `catch` \ex ->
+    case fromException @SomeAsyncException ex of
+      Just _ -> throwIO ex
+      Nothing -> handler ex
+
 openGrpcStream :: Maybe TlsConfig -> Bool -> String -> Int -> IO (Either Text ByteStream)
-openGrpcStream mTls useTls host port = do
-  eDial <- dialTcpHappyEyeballs 3000 host port
+openGrpcStream mTls useTls host port = Exc.mask $ \restore -> do
+  eDial <- restore (dialTcpHappyEyeballs 3000 host port)
   case eDial of
     Left err -> pure (Left ("OTLP/gRPC " <> err))
     Right (sock, _) -> do
-      let closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
-      eBs <- try $
+      let closeQuietly s = Sock.close s `catchSync` (\_ -> pure ())
+      eBs <- trySync $
         ( if not useTls
             then socketToByteStream sock (T.pack host <> ":" <> T.pack (show port))
             else do
-              eParams <- buildClientTlsParams host port mTls
+              eParams <- restore (buildClientTlsParams host port mTls)
               baseParams <- either (ioError . userError . T.unpack) pure eParams
               let hooks =
                     (TLS.clientHooks baseParams)
@@ -676,20 +696,28 @@ openGrpcStream mTls useTls host port = do
                       }
                   params = baseParams {TLS.clientHooks = hooks}
               ctx <- TLS.contextNew sock params
-              TLS.handshake ctx
+              restore (TLS.handshake ctx)
+                `onException` (TLS.contextClose ctx `catchSync` (\_ -> pure ()))
+              closedRef <- newIORef False
+              let closeStream = do
+                    alreadyClosed <- atomicModifyIORef' closedRef (\c -> (True, c))
+                    unless alreadyClosed $
+                      ( do
+                          _ <- timeout 250_000 (TLS.bye ctx `catchSync` (\_ -> pure ()))
+                          pure ()
+                      )
+                        `finally` ( (TLS.contextClose ctx `catchSync` (\_ -> pure ()))
+                                      `finally` closeQuietly sock
+                                  )
               mkBufferedByteStream
                 (TLS.recvData ctx)
                 (\bs -> TLS.sendData ctx (BL.fromStrict bs))
-                ( do
-                    _ <- timeout 250_000 (TLS.bye ctx `catch` (\(_ :: SomeException) -> pure ()))
-                    TLS.contextClose ctx `catch` (\(_ :: SomeException) -> pure ())
-                    Sock.close sock `catch` (\(_ :: SomeException) -> pure ())
-                )
+                closeStream
                 (T.pack host <> ":" <> T.pack (show port))
         )
           `onException` closeQuietly sock
       case eBs of
-        Left (ex :: SomeException) -> pure (Left ("OTLP/gRPC connect failed: " <> T.pack (show ex)))
+        Left ex -> pure (Left ("OTLP/gRPC connect failed: " <> T.pack (show ex)))
         Right bs -> pure (Right bs)
 
 readH2Frame :: ByteStream -> IO (Either Text (Word8, Word8, Word32, ByteString))
@@ -750,21 +778,23 @@ postOtlpGrpcWithTls mTls endpoint grpcPath extraHeaders protoPayload =
   case parseGrpcEndpoint endpoint of
     Left err -> pure (Left err)
     Right (useTls, host, port) -> do
-      mRes <- timeout 3_000_000 $ do
-        eStream <- openGrpcStream mTls useTls host port
-        case eStream of
-          Left err -> pure (Left err)
-          Right bs ->
-            bracket (pure bs) bsClose $ \stream -> do
-              eSend <- try $ do
-                let settingsFrame = encodeH2Frame 0x04 0x00 0 BS.empty
-                    hdrBlock = encodeGrpcRequestHeaders useTls host port grpcPath extraHeaders
-                    headersFrame = encodeH2Frame 0x01 0x04 1 hdrBlock -- END_HEADERS
-                    dataFrames = encodeH2DataFrames 1 (frameGrpcMessage protoPayload)
-                bsWriteAll stream (BS.concat ([h2ClientPreface, settingsFrame, headersFrame] <> dataFrames))
-              case eSend of
-                Left (ex :: SomeException) -> pure (Left ("OTLP/gRPC write failed: " <> T.pack (show ex)))
-                Right () -> waitStream1End stream [] [] Nothing False
+      mRes <- timeout 3_000_000 $
+        bracket
+          (openGrpcStream mTls useTls host port)
+          (either (const (pure ())) (\s -> bsClose s `catchSync` (\_ -> pure ())))
+          $ \eStream ->
+            case eStream of
+              Left err -> pure (Left err)
+              Right stream -> do
+                eSend <- trySync $ do
+                  let settingsFrame = encodeH2Frame 0x04 0x00 0 BS.empty
+                      hdrBlock = encodeGrpcRequestHeaders useTls host port grpcPath extraHeaders
+                      headersFrame = encodeH2Frame 0x01 0x04 1 hdrBlock -- END_HEADERS
+                      dataFrames = encodeH2DataFrames 1 (frameGrpcMessage protoPayload)
+                  bsWriteAll stream (BS.concat ([h2ClientPreface, settingsFrame, headersFrame] <> dataFrames))
+                case eSend of
+                  Left ex -> pure (Left ("OTLP/gRPC write failed: " <> T.pack (show ex)))
+                  Right () -> waitStream1End stream [] [] Nothing False
       case mRes of
         Nothing -> pure (Left ("OTLP/gRPC request timed out for " <> endpoint))
         Just res -> pure res
@@ -793,22 +823,22 @@ postOtlpGrpcWithTls mTls endpoint grpcPath extraHeaders protoPayload =
       Bool ->
       IO (Either Text Int)
     waitStream1End stream dynTable seenHdrs mPendingHdrBlock sawEndStream = do
-      eTryFrame <- try (readH2Frame stream)
+      eTryFrame <- trySync (readH2Frame stream)
       case eTryFrame of
-        Left (ex :: SomeException) -> pure (Left ("OTLP/gRPC read error: " <> T.pack (show ex)))
+        Left ex -> pure (Left ("OTLP/gRPC read error: " <> T.pack (show ex)))
         Right (Left err) -> pure (Left ("OTLP/gRPC read failed: " <> err))
         Right (Right (fType, fFlags, streamId, payload)) ->
           case fType of
             -- SETTINGS: acknowledge server settings when ACK flag is clear
             0x04 -> do
               if fFlags .&. 0x01 == 0
-                then bsWriteAll stream (encodeH2Frame 0x04 0x01 0 BS.empty) `catch` (\(_ :: SomeException) -> pure ())
+                then bsWriteAll stream (encodeH2Frame 0x04 0x01 0 BS.empty) `catchSync` (\_ -> pure ())
                 else pure ()
               waitStream1End stream dynTable seenHdrs mPendingHdrBlock sawEndStream
             -- PING: reply with PING ACK
             0x06 -> do
               if fFlags .&. 0x01 == 0 && BS.length payload == 8
-                then bsWriteAll stream (encodeH2Frame 0x06 0x01 0 payload) `catch` (\(_ :: SomeException) -> pure ())
+                then bsWriteAll stream (encodeH2Frame 0x06 0x01 0 payload) `catchSync` (\_ -> pure ())
                 else pure ()
               waitStream1End stream dynTable seenHdrs mPendingHdrBlock sawEndStream
             -- RST_STREAM on stream 1
