@@ -23,7 +23,10 @@ module Airdash.Transport
   , upstreamPoolSlotCount
   ) where
 
+import Control.Concurrent (MVar, newMVar, withMVar)
 import Control.Concurrent.STM
+import Control.Exception (mask_, onException)
+import Control.Monad (unless)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
@@ -52,6 +55,8 @@ poolDef (PoolRadSec d _ _) = d
 data UpstreamPoolManager = UpstreamPoolManager
   { upmPools :: !(TVar (Map TargetId UpstreamPool))
   , upmOnDrop :: !(TargetId -> Text -> IO ())
+  , upmClosed :: !(TVar Bool)
+  , upmLock :: !(MVar ())
   }
 
 -- | Initialize an 't:UpstreamPoolManager' for the given list of upstream definitions.
@@ -62,10 +67,17 @@ newUpstreamPoolManager = newUpstreamPoolManagerWithDropHook (\_ _ -> pure ())
 -- an upstream pool reader drops an unsolicited/late (@"unmatched_id"@) or
 -- undecodable (@"malformed"@) reply.
 newUpstreamPoolManagerWithDropHook :: (TargetId -> Text -> IO ()) -> [UpstreamDef] -> IO UpstreamPoolManager
-newUpstreamPoolManagerWithDropHook onDrop defs = do
-  pairs <- traverse (\d -> (udId d,) <$> openPoolWithTls onDrop Map.empty d) defs
+newUpstreamPoolManagerWithDropHook onDrop defs = mask_ $ do
+  pairs <- openAll [] defs
   var <- newTVarIO (Map.fromList pairs)
-  pure UpstreamPoolManager {upmPools = var, upmOnDrop = onDrop}
+  closedVar <- newTVarIO False
+  lock <- newMVar ()
+  pure UpstreamPoolManager {upmPools = var, upmOnDrop = onDrop, upmClosed = closedVar, upmLock = lock}
+  where
+    openAll acc [] = pure (reverse acc)
+    openAll acc (d : rest) = do
+      p <- openPoolWithTls onDrop Map.empty d `onException` mapM_ (closePool . snd) acc
+      openAll ((udId d, p) : acc) rest
 
 -- | Eagerly build and validate 'TLS.ClientParams' for all RadSec upstreams.
 -- Returns @Left err@ on the first invalid/missing certificate, key, or CA store
@@ -104,12 +116,14 @@ closePool (PoolRadSec _ _ p) = closeStreamClientPool p
 
 -- | Close all managed upstream pools and clear the manager registry.
 closeUpstreamPoolManager :: UpstreamPoolManager -> IO ()
-closeUpstreamPoolManager mgr = do
-  pools <- atomically $ do
-    m <- readTVar (upmPools mgr)
-    writeTVar (upmPools mgr) Map.empty
-    pure (Map.elems m)
-  mapM_ closePool pools
+closeUpstreamPoolManager mgr =
+  withMVar (upmLock mgr) $ \_ -> mask_ $ do
+    pools <- atomically $ do
+      writeTVar (upmClosed mgr) True
+      m <- readTVar (upmPools mgr)
+      writeTVar (upmPools mgr) Map.empty
+      pure (Map.elems m)
+    mapM_ closePool pools
 
 -- | Reconcile managed upstream pools against a new list of 't:UpstreamDef' entries.
 syncUpstreamPools :: UpstreamPoolManager -> [UpstreamDef] -> IO ()
@@ -125,40 +139,41 @@ syncUpstreamPoolsWithTls ::
   [UpstreamDef] ->
   Map TargetId TLS.ClientParams ->
   IO ()
-syncUpstreamPoolsWithTls mgr newDefs tlsMap = do
-  let var = upmPools mgr
-      onDrop = upmOnDrop mgr
-  oldMap <- readTVarIO var
-  let newDefMap = Map.fromList [(udId d, d) | d <- newDefs]
-      removed = Map.elems (Map.difference oldMap newDefMap)
-  rebuiltWithEvicted <-
-    traverse
-      ( \d ->
-          case Map.lookup (udId d) oldMap of
-            Just (PoolRadSec oldD tlsVar pool)
-              | udTransport d == TransportRadSec
-                  && udHost oldD == udHost d
-                  && udPort oldD == udPort d
-                  && udMaxPoolSize oldD == udMaxPoolSize d -> do
-                  case Map.lookup (udId d) tlsMap of
-                    Just newParams -> do
-                      atomically (writeTVar tlsVar (Right newParams))
-                      retireStreamPoolSlots pool
-                    Nothing -> pure ()
-                  pure ((udId d, PoolRadSec d tlsVar pool), Nothing)
-            Just existing | poolDef existing == d -> pure ((udId d, existing), Nothing)
-            Just existing -> do
-              newPool <- openPoolWithTls onDrop tlsMap d
-              pure ((udId d, newPool), Just existing)
-            Nothing -> do
-              newPool <- openPoolWithTls onDrop tlsMap d
-              pure ((udId d, newPool), Nothing)
-      )
-      newDefs
-  let rebuilt = map fst rebuiltWithEvicted
-      replaced = [p | (_, Just p) <- rebuiltWithEvicted]
-  atomically $ writeTVar var (Map.fromList rebuilt)
-  mapM_ closePool (removed <> replaced)
+syncUpstreamPoolsWithTls mgr newDefs tlsMap =
+  withMVar (upmLock mgr) $ \_ -> mask_ $ do
+    closed <- readTVarIO (upmClosed mgr)
+    unless closed $ do
+      let var = upmPools mgr
+          onDrop = upmOnDrop mgr
+      oldMap <- readTVarIO var
+      let newDefMap = Map.fromList [(udId d, d) | d <- newDefs]
+          removed = Map.elems (Map.difference oldMap newDefMap)
+          reconcile _ accRebuilt accReplaced [] =
+            pure (reverse accRebuilt, reverse accReplaced)
+          reconcile accOpened accRebuilt accReplaced (d : rest) =
+            case Map.lookup (udId d) oldMap of
+              Just (PoolRadSec oldD tlsVar pool)
+                | udTransport d == TransportRadSec
+                    && udHost oldD == udHost d
+                    && udPort oldD == udPort d
+                    && udMaxPoolSize oldD == udMaxPoolSize d -> do
+                    case Map.lookup (udId d) tlsMap of
+                      Just newParams -> do
+                        atomically (writeTVar tlsVar (Right newParams))
+                        retireStreamPoolSlots pool
+                      Nothing -> pure ()
+                    reconcile accOpened ((udId d, PoolRadSec d tlsVar pool) : accRebuilt) accReplaced rest
+              Just existing | poolDef existing == d ->
+                reconcile accOpened ((udId d, existing) : accRebuilt) accReplaced rest
+              Just existing -> do
+                newPool <- openPoolWithTls onDrop tlsMap d `onException` mapM_ closePool accOpened
+                reconcile (newPool : accOpened) ((udId d, newPool) : accRebuilt) (existing : accReplaced) rest
+              Nothing -> do
+                newPool <- openPoolWithTls onDrop tlsMap d `onException` mapM_ closePool accOpened
+                reconcile (newPool : accOpened) ((udId d, newPool) : accRebuilt) accReplaced rest
+      (rebuilt, replaced) <- reconcile [] [] [] newDefs
+      atomically $ writeTVar var (Map.fromList rebuilt)
+      mapM_ closePool (removed <> replaced)
 
 -- | Send a single-shot request to the named upstream target with a millisecond timeout,
 -- authenticating each candidate reply against the upstream's shared secret before resolving.

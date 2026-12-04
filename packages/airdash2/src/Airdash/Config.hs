@@ -53,7 +53,8 @@ module Airdash.Config
   ) where
 
 import Control.Concurrent.STM
-import Control.Exception (IOException, SomeException, catch, try)
+import Control.Exception (IOException, SomeAsyncException, catch, fromException, onException, throwIO, try)
+import Control.Exception qualified as Exc (mask)
 import Data.Aeson
 import Data.Bits (shiftL, (.&.))
 import Data.ByteString (ByteString)
@@ -960,23 +961,38 @@ auditConfigWarnings cfg =
 -- without mutating any live 'BackendRegistry'. If any backend fails to initialize,
 -- all previously initialized drivers in the batch are closed before returning @Left@.
 buildConfiguredBackends :: [BackendConfig] -> IO (Either Text (Map BackendId AuthBackendDriver))
-buildConfiguredBackends = go Map.empty
+buildConfiguredBackends cfgs = Exc.mask $ \restore ->
+  let go acc [] = pure (Right acc)
+      go acc (bc : rest) =
+        case bc of
+          BackendFile bid path -> do
+            eDrv <- restore (newFileAuthBackend path) `onException` closeAll acc
+            case eDrv of
+              Left err -> closeAll acc >> pure (Left err)
+              Right drv -> go (Map.insert bid drv acc) rest
+          BackendRest bid restCfg -> do
+            eDrv <- trySync (restore (newRestAuthBackend restCfg)) `onException` closeAll acc
+            case eDrv of
+              Left ex -> closeAll acc >> pure (Left ("Failed to initialize REST backend " <> unBackendId bid <> ": " <> T.pack (show ex)))
+              Right drv -> go (Map.insert bid drv acc) rest
+   in go Map.empty cfgs
   where
-    closeAll m = mapM_ (\d -> abdClose d `catch` (\(_ :: SomeException) -> pure ())) (Map.elems m)
+    catchSync act handler =
+      act `catch` \ex ->
+        case fromException @SomeAsyncException ex of
+          Just _ -> throwIO ex
+          Nothing -> handler ex
 
-    go acc [] = pure (Right acc)
-    go acc (bc : rest) =
-      case bc of
-        BackendFile bid path -> do
-          eDrv <- newFileAuthBackend path
-          case eDrv of
-            Left err -> closeAll acc >> pure (Left err)
-            Right drv -> go (Map.insert bid drv acc) rest
-        BackendRest bid restCfg -> do
-          eDrv <- try @SomeException (newRestAuthBackend restCfg)
-          case eDrv of
-            Left ex -> closeAll acc >> pure (Left ("Failed to initialize REST backend " <> unBackendId bid <> ": " <> T.pack (show ex)))
-            Right drv -> go (Map.insert bid drv acc) rest
+    trySync act = do
+      eRes <- try act
+      case eRes of
+        Left ex ->
+          case fromException @SomeAsyncException ex of
+            Just _ -> throwIO ex
+            Nothing -> pure (Left ex)
+        Right x -> pure (Right x)
+
+    closeAll m = mapM_ (\d -> abdClose d `catchSync` (\_ -> pure ())) (Map.elems m)
 
 -- | Build all YAML-configured auth/directory backends and atomically replace
 -- the contents of 'BackendRegistry', closing any removed or replaced drivers.

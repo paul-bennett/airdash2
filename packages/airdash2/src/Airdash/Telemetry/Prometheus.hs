@@ -54,7 +54,7 @@ import System.IO.Error (ioeGetErrorType, isEOFError, isIllegalOperation)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
 import Airdash.Telemetry.Types (MetricKind (..), MetricPoint (..))
-import Airdash.Transport.Stream (applyIpv6OnlyOption, closeAllTrackedConns, newConnRegistry, spawnTrackedConn)
+import Airdash.Transport.Stream (applyIpv6OnlyOption, closeAllTrackedConns, newConnRegistry, spawnTrackedConnWithUnmask)
 
 -- | Standard explicit latency histogram boundaries in milliseconds, matching
 -- the OTLP exporter bucket boundaries.
@@ -370,13 +370,14 @@ startPrometheusServerWithOptions maxConnsRaw ioTimeoutMsRaw mIpv6Only host port 
             if not admitted
               then closeQuietly cSock
               else
-                spawnTrackedConn
+                spawnTrackedConnWithUnmask
                   connReg
                   cSock
-                  ( ( handleHttpClient ioTimeoutUs cSock reg
-                        `catchSync` (\_ -> pure ())
-                    )
-                      `finally` atomically (modifyTVar' activeConns (\c -> max 0 (c - 1)))
+                  ( \restoreChild ->
+                      ( restoreChild (handleHttpClient ioTimeoutUs cSock reg)
+                          `catchSync` (\_ -> pure ())
+                      )
+                        `finally` atomically (modifyTVar' activeConns (\c -> max 0 (c - 1)))
                   )
                   `onException` do
                     atomically (modifyTVar' activeConns (\c -> max 0 (c - 1)))

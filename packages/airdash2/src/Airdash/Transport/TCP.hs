@@ -21,7 +21,7 @@ module Airdash.Transport.TCP
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, async)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, writeTVar)
-import Control.Exception (IOException, SomeException, bracketOnError, catch, finally, mask_, onException, try)
+import Control.Exception (IOException, SomeAsyncException, SomeException, bracketOnError, catch, finally, fromException, mask, onException, throwIO, try)
 import Data.ByteString (ByteString)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -29,6 +29,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Network.Socket (AddrInfo (..), Socket, SocketType (..))
 import Network.Socket qualified as Sock
+import System.IO.Error (ioeGetErrorType, isEOFError, isIllegalOperation)
 import Airdash.Transport.Dial (dialTcpHappyEyeballs)
 import Airdash.Transport.Stream
 import Airdash.Transport.UDP (sockAddrToPeer)
@@ -37,6 +38,29 @@ import Airdash.Types (PeerAddr (..))
 -- | Default TCP upstream connect timeout in milliseconds (10 seconds).
 defaultTcpConnectTimeoutMs :: Int
 defaultTcpConnectTimeoutMs = 10000
+
+trySync :: IO a -> IO (Either SomeException a)
+trySync act = do
+  eRes <- try act
+  case eRes of
+    Left ex ->
+      case fromException @SomeAsyncException ex of
+        Just _ -> throwIO ex
+        Nothing -> pure (Left ex)
+    Right x -> pure (Right x)
+
+catchSync :: IO a -> (SomeException -> IO a) -> IO a
+catchSync act handler =
+  act `catch` \ex ->
+    case fromException @SomeAsyncException ex of
+      Just _ -> throwIO ex
+      Nothing -> handler ex
+
+isFatalAcceptErr :: IOException -> Bool
+isFatalAcceptErr ex =
+  isIllegalOperation ex
+    || isEOFError ex
+    || show (ioeGetErrorType ex) `elem` ["invalid argument", "hardware fault", "does not exist"]
 
 -- | Start an RFC 6613 RADIUS-over-TCP listener using 'defaultStreamListenerLimits'.
 startTcpListener ::
@@ -79,7 +103,7 @@ startTcpListenerWithLimits host port getLimits onPacket = do
         worker <- async ((acceptLoop sock activeConns activePerIp connReg >> drainThenClose) `finally` closeAllTrackedConns connReg)
         pure (boundPort, sock, worker)
   where
-    closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
+    closeQuietly s = Sock.close s `catchSync` (\_ -> pure ())
 
     decPeerIp activePerIp peerIp =
       modifyTVar' activePerIp $ \m ->
@@ -91,71 +115,78 @@ startTcpListenerWithLimits host port getLimits onPacket = do
 
     acceptLoop :: Socket -> TVar Int -> TVar (Map Text Int) -> ConnRegistry -> IO ()
     acceptLoop sock activeConns activePerIp connReg = do
-      eConn <- try (Sock.accept sock)
-      case eConn of
-        Left (_ :: IOException) -> do
-          limits <- getLimits
-          draining <- maybe (pure False) (\(dv, _) -> readTVarIO dv) (sllShutdown limits)
-          if draining
-            then pure ()
-            else do
-              threadDelay 50_000
-              acceptLoop sock activeConns activePerIp connReg
-        Right (connSock, peerSa) -> do
-          limits <- getLimits
-          draining <- maybe (pure False) (\(dv, _) -> readTVarIO dv) (sllShutdown limits)
-          if draining
-            then closeQuietly connSock
-            else do
-              let peer = sockAddrToPeer peerSa
-                  peerIp = paHost peer
-              allowed <- sllAllowPeer limits peer `catch` (\(_ :: SomeException) -> pure False)
-              if not allowed
-                then do
-                  sllOnConnRejected limits "unauthorized" `catch` (\(_ :: SomeException) -> pure ())
-                  closeQuietly connSock
-                else mask_ $ do
-                  let maxConns = sllMaxConnections limits
-                      maxPerIp = sllMaxConnectionsPerIp limits
-                  admitRes <- atomically $ do
-                    cur <- readTVar activeConns
-                    ipMap <- readTVar activePerIp
-                    let curIp = Map.findWithDefault 0 peerIp ipMap
-                    if maxConns > 0 && cur >= maxConns
-                      then pure (Left "max_connections")
-                      else
-                        if maxPerIp > 0 && curIp >= maxPerIp
-                          then pure (Left "max_connections_per_ip")
-                          else do
-                            writeTVar activeConns (cur + 1)
-                            writeTVar activePerIp (Map.insert peerIp (curIp + 1) ipMap)
-                            pure (Right ())
-                  case admitRes of
-                    Left reason -> do
-                      sllOnConnRejected limits reason `catch` (\(_ :: SomeException) -> pure ())
-                      closeQuietly connSock
-                    Right () ->
-                      ( do
-                          sllOnConnOpen limits `catch` (\(_ :: SomeException) -> pure ())
-                          spawnTrackedConn connReg connSock $
+      continue <- mask $ \restore -> do
+        eConn <- try (restore (Sock.accept sock))
+        case eConn of
+          Left (ex :: IOException) -> do
+            limits <- getLimits `catchSync` (\_ -> pure defaultStreamListenerLimits)
+            draining <- maybe (pure False) (\(dv, _) -> readTVarIO dv) (sllShutdown limits)
+            if draining || isFatalAcceptErr ex
+              then pure False
+              else do
+                restore (threadDelay 50_000)
+                pure True
+          Right (connSock, peerSa) ->
+            ( do
+                limits <- restore getLimits
+                draining <- maybe (pure False) (\(dv, _) -> readTVarIO dv) (sllShutdown limits)
+                if draining
+                  then closeQuietly connSock
+                  else do
+                    let peer = sockAddrToPeer peerSa
+                        peerIp = paHost peer
+                    allowed <- restore (sllAllowPeer limits peer) `catchSync` (\_ -> pure False)
+                    if not allowed
+                      then do
+                        sllOnConnRejected limits "unauthorized" `catchSync` (\_ -> pure ())
+                        closeQuietly connSock
+                      else do
+                        let maxConns = sllMaxConnections limits
+                            maxPerIp = sllMaxConnectionsPerIp limits
+                        admitRes <- atomically $ do
+                          cur <- readTVar activeConns
+                          ipMap <- readTVar activePerIp
+                          let curIp = Map.findWithDefault 0 peerIp ipMap
+                          if maxConns > 0 && cur >= maxConns
+                            then pure (Left "max_connections")
+                            else
+                              if maxPerIp > 0 && curIp >= maxPerIp
+                                then pure (Left "max_connections_per_ip")
+                                else do
+                                  writeTVar activeConns (cur + 1)
+                                  writeTVar activePerIp (Map.insert peerIp (curIp + 1) ipMap)
+                                  pure (Right ())
+                        case admitRes of
+                          Left reason -> do
+                            sllOnConnRejected limits reason `catchSync` (\_ -> pure ())
+                            closeQuietly connSock
+                          Right () ->
                             ( do
-                                Sock.setSocketOption connSock Sock.NoDelay 1
-                                bs <- socketToByteStream connSock (paHost peer <> ":" <> T.pack (show (paPort peer)))
-                                runStreamServerLoopWithDrain (sllReadTimeoutMs limits) (sllWriteTimeoutMs limits) (sllShutdown limits) bs (onPacket peer)
+                                sllOnConnOpen limits `catchSync` (\_ -> pure ())
+                                spawnTrackedConnWithUnmask connReg connSock $ \restoreChild ->
+                                  ( restoreChild $ do
+                                      Sock.setSocketOption connSock Sock.NoDelay 1
+                                      bs <- socketToByteStream connSock (paHost peer <> ":" <> T.pack (show (paPort peer)))
+                                      runStreamServerLoopWithDrain (sllReadTimeoutMs limits) (sllWriteTimeoutMs limits) (sllShutdown limits) bs (onPacket peer)
+                                  )
+                                    `catchSync` (\_ -> closeQuietly connSock)
+                                    `finally` do
+                                      sllOnConnClose limits `catchSync` (\_ -> pure ())
+                                      atomically $ do
+                                        modifyTVar' activeConns (\c -> max 0 (c - 1))
+                                        decPeerIp activePerIp peerIp
                             )
-                              `catch` (\(_ :: SomeException) -> closeQuietly connSock)
-                              `finally` do
-                                sllOnConnClose limits `catch` (\(_ :: SomeException) -> pure ())
+                              `onException` do
                                 atomically $ do
                                   modifyTVar' activeConns (\c -> max 0 (c - 1))
                                   decPeerIp activePerIp peerIp
-                      )
-                        `onException` do
-                          atomically $ do
-                            modifyTVar' activeConns (\c -> max 0 (c - 1))
-                            decPeerIp activePerIp peerIp
-                          closeQuietly connSock
-              acceptLoop sock activeConns activePerIp connReg
+                                closeQuietly connSock
+                pure True
+            )
+              `onException` closeQuietly connSock
+      if continue
+        then acceptLoop sock activeConns activePerIp connReg
+        else pure ()
 
 -- | Open a connected TCP 't:ByteStream' with @TCP_NODELAY@ and a 10-second connect timeout for RFC 6613 upstreams.
 openTcpByteStream :: String -> Int -> IO (Either Text ByteStream)
@@ -164,16 +195,15 @@ openTcpByteStream = openTcpByteStreamWithTimeout defaultTcpConnectTimeoutMs
 -- | Open a connected TCP 't:ByteStream' with @TCP_NODELAY@ and an explicit connect
 -- timeout in milliseconds (@0@ = disabled) using RFC 8305 Happy Eyeballs dialing.
 openTcpByteStreamWithTimeout :: Int -> String -> Int -> IO (Either Text ByteStream)
-openTcpByteStreamWithTimeout connectTimeoutMs host port = do
-  eSock <- dialTcpHappyEyeballs connectTimeoutMs host port
+openTcpByteStreamWithTimeout connectTimeoutMs host port = mask $ \restore -> do
+  eSock <- restore (dialTcpHappyEyeballs connectTimeoutMs host port)
   case eSock of
     Left err -> pure (Left err)
     Right (sock, _) -> do
-      eBs <- try (socketToByteStream sock (T.pack host <> ":" <> T.pack (show port)))
+      let closeQuietly s = Sock.close s `catchSync` (\_ -> pure ())
+      eBs <- trySync (socketToByteStream sock (T.pack host <> ":" <> T.pack (show port)) `onException` closeQuietly sock)
       case eBs of
-        Left (ex :: SomeException) -> do
-          Sock.close sock `catch` (\(_ :: SomeException) -> pure ())
-          pure (Left ("TCP stream setup failed: " <> T.pack (show ex)))
+        Left ex -> pure (Left ("TCP stream setup failed: " <> T.pack (show ex)))
         Right bs -> pure (Right bs)
 
 -- | Create an auto-scaling RFC 6613 TCP upstream pool.

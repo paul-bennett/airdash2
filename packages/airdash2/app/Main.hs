@@ -3,7 +3,8 @@
 module Main (main) where
 
 import Control.Concurrent.MVar (newEmptyMVar, takeMVar, tryPutMVar)
-import Control.Monad (void)
+import Control.Monad (unless, void, when)
+import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.List (sortOn)
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as T
@@ -15,6 +16,12 @@ import System.IO (stderr)
 import System.Posix.Signals qualified as Sig
 import Airdash.Config
 import Airdash.Server
+
+data SignalState = SignalState
+  { ssShutdown :: !Bool
+  , ssReload :: !Bool
+  , ssTlsReload :: !Bool
+  }
 
 data CliOpts
   = OptServe !FilePath
@@ -94,35 +101,41 @@ main = do
       srv <- case eSrv of
         Left err -> TIO.hPutStrLn stderr ("Failed to start Airdash2: " <> err) >> exitFailure
         Right s -> pure s
+      sigRef <- newIORef (SignalState False False False)
+      wakeVar <- newEmptyMVar
+      let postSignal f = do
+            atomicModifyIORef' sigRef (\s -> (f s, ()))
+            void (tryPutMVar wakeVar ())
+      -- Install signal handlers BEFORE advertising READY=1 so early SIGHUP/SIGUSR1/SIGTERM
+      -- cannot hit default POSIX dispositions or race with shutdown.
+      _ <- Sig.installHandler Sig.sigINT (Sig.Catch (postSignal (\s -> s {ssShutdown = True}))) Nothing
+      _ <- Sig.installHandler Sig.sigTERM (Sig.Catch (postSignal (\s -> s {ssShutdown = True}))) Nothing
+      _ <- Sig.installHandler Sig.sigHUP (Sig.Catch (postSignal (\s -> s {ssReload = True}))) Nothing
+      _ <- Sig.installHandler Sig.sigUSR1 (Sig.Catch (postSignal (\s -> s {ssTlsReload = True}))) Nothing
       putStrLn ("Airdash2 started. Bound listeners: " <> show (Map.toList (serverBoundPorts srv)))
       sdNotify "READY=1"
-      shutdownVar <- newEmptyMVar
-      _ <- Sig.installHandler Sig.sigINT (Sig.CatchOnce (void (tryPutMVar shutdownVar ()))) Nothing
-      _ <- Sig.installHandler Sig.sigTERM (Sig.CatchOnce (void (tryPutMVar shutdownVar ()))) Nothing
-      _ <-
-        Sig.installHandler
-          Sig.sigHUP
-          ( Sig.Catch $ do
-              sdNotify "RELOADING=1"
-              res <- reloadServerFromFile srv cfgPath
-              case res of
-                Left err -> TIO.hPutStrLn stderr ("Hot-reload failed: " <> err)
-                Right gen -> putStrLn ("Hot-reloaded configuration & TLS certificates (generation " <> show gen <> ")")
-              sdNotify "READY=1"
-          )
-          Nothing
-      _ <-
-        Sig.installHandler
-          Sig.sigUSR1
-          ( Sig.Catch $ do
-              res <- reloadTlsCertificates srv
-              case res of
-                Left err -> TIO.hPutStrLn stderr ("TLS certificate reload failed: " <> err)
-                Right cnt -> putStrLn ("Reloaded " <> show cnt <> " RadSec TLS context(s)")
-          )
-          Nothing
-      takeMVar shutdownVar
-      putStrLn "Shutting down Airdash2 gracefully..."
-      sdNotify "STOPPING=1"
-      stopServer srv
-      exitSuccess
+      let eventLoop = do
+            takeMVar wakeVar
+            st <- atomicModifyIORef' sigRef (\s -> (SignalState (ssShutdown s) False False, s))
+            if ssShutdown st
+              then do
+                putStrLn "Shutting down Airdash2 gracefully..."
+                sdNotify "STOPPING=1"
+                stopServer srv
+                exitSuccess
+              else do
+                when (ssReload st) $ do
+                  sdNotify "RELOADING=1"
+                  res <- reloadServerFromFile srv cfgPath
+                  case res of
+                    Left err -> TIO.hPutStrLn stderr ("Hot-reload failed: " <> err)
+                    Right gen -> putStrLn ("Hot-reloaded configuration & TLS certificates (generation " <> show gen <> ")")
+                  shuttingDown <- ssShutdown <$> readIORef sigRef
+                  unless shuttingDown (sdNotify "READY=1")
+                when (ssTlsReload st && not (ssReload st)) $ do
+                  res <- reloadTlsCertificates srv
+                  case res of
+                    Left err -> TIO.hPutStrLn stderr ("TLS certificate reload failed: " <> err)
+                    Right cnt -> putStrLn ("Reloaded " <> show cnt <> " RadSec TLS context(s)")
+                eventLoop
+      eventLoop
