@@ -54,7 +54,7 @@ import Network.Radius'.NAI (formatNai, parseNai, stripDecoration)
 import Network.Radius'.Types
 import Network.Radius'.Wire (encodePacketStrict)
 import Text.Printf (printf)
-import Airdash.Auth.Backend (AuthBackendDriver (..), BackendRegistry, lookupBackend)
+import Airdash.Auth.Backend (AuthBackendDriver (..), BackendRegistry, withBackend)
 import Airdash.Mux.ChallengePin (ChallengePinCache, insertChallengePinForClient, lookupChallengePinForClient)
 import Airdash.Policy
 import Airdash.Retransmit (RetransmitPolicy (..), applyAcctDelayTime)
@@ -295,14 +295,13 @@ runPolicyIOWith runExt dict upMap mr backendReg ctx spanCtx attrsVar = go
         SpanKindClient
         [("airdash.backend", unBackendId bid), ("airdash.backend.op", opName)]
         $ \_ _ -> do
-          mDrv <- lookupBackend backendReg bid
-          case mDrv of
+          t0 <- getMonotonicTimeNSec
+          mRes <- withBackend backendReg bid call
+          case mRes of
             Nothing -> do
               recordCounter (mrTelemetry mr) "airdash.backend.errors" 1 [("backend", unBackendId bid), ("reason", "not_found")]
               pure (Left ("Auth backend not registered: " <> unBackendId bid))
-            Just drv -> do
-              t0 <- getMonotonicTimeNSec
-              res <- call drv
+            Just res -> do
               t1 <- getMonotonicTimeNSec
               let latMs = if t1 >= t0 then fromIntegral (t1 - t0) / 1_000_000.0 else 0.0
               recordHistogram (mrTelemetry mr) "airdash.backend.latency_ms" latMs [("backend", unBackendId bid), ("op", opName)]

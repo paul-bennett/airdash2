@@ -35,7 +35,7 @@ module Airdash.Telemetry.Prometheus
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, async)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, writeTVar)
-import Control.Exception (IOException, SomeException, bracketOnError, catch, finally, try)
+import Control.Exception (IOException, SomeAsyncException, bracketOnError, catch, finally, fromException, mask, onException, throwIO, try)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
@@ -320,21 +320,25 @@ startPrometheusServerWithOptions maxConnsRaw ioTimeoutMsRaw mIpv6Only host port 
   addrs <- Sock.getAddrInfo (Just hints) (Just host) (Just (show port))
   case addrs of
     [] -> ioError (userError ("Cannot resolve Prometheus listen address: " <> host))
-    (ai : _) -> do
-      sock <-
-        bracketOnError (Sock.openSocket ai) closeQuietly $ \s -> do
-          Sock.setSocketOption s Sock.ReuseAddr 1
-          applyIpv6OnlyOption s ai mIpv6Only
-          Sock.bind s (addrAddress ai)
-          Sock.listen s 64
-          pure s
-      boundPort <- fromIntegral <$> Sock.socketPort sock
-      activeConns <- newTVarIO (0 :: Int)
-      connReg <- newConnRegistry
-      worker <- async (acceptLoop maxConns ioTimeoutUs sock activeConns connReg `finally` closeAllTrackedConns connReg)
-      pure (boundPort, sock, worker)
+    (ai : _) ->
+      bracketOnError (Sock.openSocket ai) closeQuietly $ \sock -> do
+        Sock.setSocketOption sock Sock.ReuseAddr 1
+        applyIpv6OnlyOption sock ai mIpv6Only
+        Sock.bind sock (addrAddress ai)
+        Sock.listen sock 64
+        boundPort <- fromIntegral <$> Sock.socketPort sock
+        activeConns <- newTVarIO (0 :: Int)
+        connReg <- newConnRegistry
+        worker <- async (acceptLoop maxConns ioTimeoutUs sock activeConns connReg `finally` closeAllTrackedConns connReg)
+        pure (boundPort, sock, worker)
   where
-    closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
+    catchSync act handler =
+      act `catch` \ex ->
+        case fromException @SomeAsyncException ex of
+          Just _ -> throwIO ex
+          Nothing -> handler ex
+
+    closeQuietly s = Sock.close s `catchSync` (\_ -> pure ())
 
     isFatalAcceptErr :: IOException -> Bool
     isFatalAcceptErr ex =
@@ -343,31 +347,44 @@ startPrometheusServerWithOptions maxConnsRaw ioTimeoutMsRaw mIpv6Only host port 
         || show (ioeGetErrorType ex) `elem` ["invalid argument", "hardware fault", "does not exist"]
 
     acceptLoop maxConns ioTimeoutUs sock activeConns connReg = do
-      eConn <- try (Sock.accept sock)
-      case eConn of
-        Left (ex :: IOException) ->
-          if isFatalAcceptErr ex
-            then pure ()
-            else do
-              threadDelay 50_000
-              acceptLoop maxConns ioTimeoutUs sock activeConns connReg
-        Right (cSock, _) -> do
-          admitted <- atomically $ do
-            cur <- readTVar activeConns
-            if cur >= maxConns
+      continue <- mask $ \restore -> do
+        eConn <- try (restore (Sock.accept sock))
+        case eConn of
+          Left (ex :: IOException) ->
+            if isFatalAcceptErr ex
               then pure False
               else do
-                writeTVar activeConns (cur + 1)
+                restore (threadDelay 50_000)
                 pure True
-          if not admitted
-            then closeQuietly cSock
-            else
-              spawnTrackedConn connReg cSock $
-                ( handleHttpClient ioTimeoutUs cSock reg
-                    `catch` (\(_ :: SomeException) -> pure ())
+          Right (cSock, _) -> do
+            admitted <-
+              ( atomically $ do
+                  cur <- readTVar activeConns
+                  if cur >= maxConns
+                    then pure False
+                    else do
+                      writeTVar activeConns (cur + 1)
+                      pure True
                 )
-                  `finally` atomically (modifyTVar' activeConns (\c -> max 0 (c - 1)))
-          acceptLoop maxConns ioTimeoutUs sock activeConns connReg
+                `onException` closeQuietly cSock
+            if not admitted
+              then closeQuietly cSock
+              else
+                spawnTrackedConn
+                  connReg
+                  cSock
+                  ( ( handleHttpClient ioTimeoutUs cSock reg
+                        `catchSync` (\_ -> pure ())
+                    )
+                      `finally` atomically (modifyTVar' activeConns (\c -> max 0 (c - 1)))
+                  )
+                  `onException` do
+                    atomically (modifyTVar' activeConns (\c -> max 0 (c - 1)))
+                    closeQuietly cSock
+            pure True
+      if continue
+        then acceptLoop maxConns ioTimeoutUs sock activeConns connReg
+        else pure ()
 
 maxPromHeaderBytes :: Int
 maxPromHeaderBytes = 16384

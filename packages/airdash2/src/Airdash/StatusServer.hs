@@ -26,10 +26,11 @@ module Airdash.StatusServer
   , probeTargetOnce
   ) where
 
-import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (Async, async, cancel)
+import Control.Concurrent (MVar, newMVar, threadDelay, withMVar)
+import Control.Concurrent.Async (Async, async, uninterruptibleCancel)
 import Control.Concurrent.STM
-import Control.Exception (SomeAsyncException, SomeException, catch, fromException, throwIO)
+import Control.Exception (SomeAsyncException, SomeException, catch, fromException, mask_, onException, throwIO)
+import Control.Monad (unless)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Word (Word64)
@@ -96,8 +97,35 @@ data HealthTracker = HealthTracker
   , htTelemetry :: !TelemetryHandle
   , htStates :: !(TVar (Map TargetId TargetHealthState))
   , htConfigs :: !(TVar (Map TargetId HealthCheckConfig))
-  , htWorkers :: !(TVar (Map TargetId (UpstreamDef, Async ())))
+  , htWorkers :: !(TVar (Map TargetId (UpstreamDef, Word64, Async ())))
+  , htNextToken :: !(TVar Word64)
+  , htStopped :: !(TVar Bool)
+  , htLock :: !(MVar ())
   }
+
+spawnWorkersSafely ::
+  Dictionary ->
+  UpstreamPoolManager ->
+  TelemetryHandle ->
+  TVar (Map TargetId TargetHealthState) ->
+  TVar (Map TargetId (UpstreamDef, Word64, Async ())) ->
+  TVar Word64 ->
+  [UpstreamDef] ->
+  IO [(TargetId, (UpstreamDef, Word64, Async ()))]
+spawnWorkersSafely dict poolMgr tel stVar workersVar tokVar = go []
+  where
+    cancelAcc acc = mapM_ (\(_, (_, _, a)) -> uninterruptibleCancel a) acc
+    go acc [] = pure (reverse acc)
+    go acc (u : rest) = do
+      tok <- atomically $ do
+        t <- readTVar tokVar
+        let t' = t + 1
+        writeTVar tokVar t'
+        pure t'
+      w <-
+        async (probeLoop dict poolMgr tel stVar workersVar tok u)
+          `onException` cancelAcc acc
+      go ((udId u, (u, tok, w)) : acc) rest
 
 -- | Start periodic RFC 5997 @Status-Server@ health-check workers for all upstreams with probes enabled.
 startHealthTracker ::
@@ -106,19 +134,25 @@ startHealthTracker ::
   TelemetryHandle ->
   [UpstreamDef] ->
   IO HealthTracker
-startHealthTracker dict poolMgr tel upstreams = do
+startHealthTracker dict poolMgr tel upstreams = mask_ $ do
   let initMap = Map.fromList [(udId u, initialHealthState) | u <- upstreams]
       cfgMap = Map.fromList [(udId u, udStatusServerProbe u) | u <- upstreams]
   stVar <- newTVarIO initMap
   cfgVar <- newTVarIO cfgMap
+  workersVar <- newTVarIO Map.empty
+  tokVar <- newTVarIO 0
+  stoppedVar <- newTVarIO False
+  lock <- newMVar ()
   workerPairs <-
-    traverse
-      ( \u -> do
-          w <- async (probeLoop dict poolMgr tel stVar u)
-          pure (udId u, (u, w))
-      )
+    spawnWorkersSafely
+      dict
+      poolMgr
+      tel
+      stVar
+      workersVar
+      tokVar
       [u | u <- upstreams, hcEnabled (udStatusServerProbe u)]
-  workersVar <- newTVarIO (Map.fromList workerPairs)
+  atomically (writeTVar workersVar (Map.fromList workerPairs))
   pure
     HealthTracker
       { htDict = dict
@@ -127,68 +161,78 @@ startHealthTracker dict poolMgr tel upstreams = do
       , htStates = stVar
       , htConfigs = cfgVar
       , htWorkers = workersVar
+      , htNextToken = tokVar
+      , htStopped = stoppedVar
+      , htLock = lock
       }
 
 -- | Reconcile running @Status-Server@ health-probe workers and passive circuit
 -- breaker configs against a reloaded upstream list.
 syncHealthTracker :: HealthTracker -> [UpstreamDef] -> IO ()
-syncHealthTracker ht newUpstreams = do
-  oldWorkers <- readTVarIO (htWorkers ht)
-  let newDefMap = Map.fromList [(udId u, u) | u <- newUpstreams]
-      newCfgMap = Map.fromList [(udId u, udStatusServerProbe u) | u <- newUpstreams]
-      removedOrChanged =
-        [ w
-        | (tid, (oldU, w)) <- Map.toList oldWorkers
-        , case Map.lookup tid newDefMap of
-            Nothing -> True
-            Just newU -> oldU /= newU || not (hcEnabled (udStatusServerProbe newU))
-        ]
-      keptWorkers =
-        Map.fromList
-          [ (tid, entry)
-          | (tid, entry@(oldU, _)) <- Map.toList oldWorkers
-          , Just newU <- [Map.lookup tid newDefMap]
-          , oldU == newU && hcEnabled (udStatusServerProbe newU)
-          ]
-      toSpawn =
-        [ newU
-        | newU <- newUpstreams
-        , hcEnabled (udStatusServerProbe newU)
-        , not (Map.member (udId newU) keptWorkers)
-        ]
-  spawnedPairs <-
-    traverse
-      ( \u -> do
-          w <- async (probeLoop (htDict ht) (htPoolMgr ht) (htTelemetry ht) (htStates ht) u)
-          pure (udId u, (u, w))
-      )
-      toSpawn
-  let nextWorkers = Map.union keptWorkers (Map.fromList spawnedPairs)
-      unchangedIds = Map.keysSet keptWorkers
-  atomically $ do
-    writeTVar (htWorkers ht) nextWorkers
-    writeTVar (htConfigs ht) newCfgMap
-    oldStates <- readTVar (htStates ht)
-    let nextStates =
-          Map.fromList
-            [ ( udId u
-              , if udId u `elem` unchangedIds
-                  then Map.findWithDefault initialHealthState (udId u) oldStates
-                  else initialHealthState
-              )
-            | u <- newUpstreams
+syncHealthTracker ht newUpstreams =
+  withMVar (htLock ht) $ \_ -> mask_ $ do
+    stopped <- readTVarIO (htStopped ht)
+    unless stopped $ do
+      oldWorkers <- readTVarIO (htWorkers ht)
+      let newDefMap = Map.fromList [(udId u, u) | u <- newUpstreams]
+          newCfgMap = Map.fromList [(udId u, udStatusServerProbe u) | u <- newUpstreams]
+          removedOrChanged =
+            [ w
+            | (tid, (oldU, _, w)) <- Map.toList oldWorkers
+            , case Map.lookup tid newDefMap of
+                Nothing -> True
+                Just newU -> oldU /= newU || not (hcEnabled (udStatusServerProbe newU))
             ]
-    writeTVar (htStates ht) nextStates
-  mapM_ (\w -> cancel w `catch` (\(_ :: SomeException) -> pure ())) removedOrChanged
+          keptWorkers =
+            Map.fromList
+              [ (tid, entry)
+              | (tid, entry@(oldU, _, _)) <- Map.toList oldWorkers
+              , Just newU <- [Map.lookup tid newDefMap]
+              , oldU == newU && hcEnabled (udStatusServerProbe newU)
+              ]
+          toSpawn =
+            [ newU
+            | newU <- newUpstreams
+            , hcEnabled (udStatusServerProbe newU)
+            , not (Map.member (udId newU) keptWorkers)
+            ]
+      spawnedPairs <-
+        spawnWorkersSafely
+          (htDict ht)
+          (htPoolMgr ht)
+          (htTelemetry ht)
+          (htStates ht)
+          (htWorkers ht)
+          (htNextToken ht)
+          toSpawn
+      let nextWorkers = Map.union keptWorkers (Map.fromList spawnedPairs)
+          unchangedIds = Map.keysSet keptWorkers
+      atomically $ do
+        writeTVar (htWorkers ht) nextWorkers
+        writeTVar (htConfigs ht) newCfgMap
+        oldStates <- readTVar (htStates ht)
+        let nextStates =
+              Map.fromList
+                [ ( udId u
+                  , if udId u `elem` unchangedIds
+                      then Map.findWithDefault initialHealthState (udId u) oldStates
+                      else initialHealthState
+                  )
+                | u <- newUpstreams
+                ]
+        writeTVar (htStates ht) nextStates
+      mapM_ uninterruptibleCancel removedOrChanged
 
 -- | Cancel all background health-probe workers.
 stopHealthTracker :: HealthTracker -> IO ()
-stopHealthTracker ht = do
-  ws <- atomically $ do
-    m <- readTVar (htWorkers ht)
-    writeTVar (htWorkers ht) Map.empty
-    pure (map snd (Map.elems m))
-  mapM_ (\w -> cancel w `catch` (\(_ :: SomeException) -> pure ())) ws
+stopHealthTracker ht =
+  withMVar (htLock ht) $ \_ -> mask_ $ do
+    ws <- atomically $ do
+      writeTVar (htStopped ht) True
+      m <- readTVar (htWorkers ht)
+      writeTVar (htWorkers ht) Map.empty
+      pure [w | (_, _, w) <- Map.elems m]
+    mapM_ uninterruptibleCancel ws
 
 -- | Read the current 'TargetHealth' for an upstream 't:TargetId' (defaults to 'TargetHealthy' if untracked).
 -- When a passively tripped circuit's cooldown window (@hcCircuitOpenMs@) has elapsed,
@@ -225,66 +269,67 @@ getAllTargetHealth ht = Map.map thsHealth <$> readTVarIO (htStates ht)
 -- detection / circuit breaking when 'hcPassiveFailureThreshold' @> 0@.
 recordTargetOutcome :: HealthTracker -> TargetId -> Bool -> IO ()
 recordTargetOutcome ht tid ok = do
-  cfgs <- readTVarIO (htConfigs ht)
-  case Map.lookup tid cfgs of
-    Just hc | hcPassiveFailureThreshold hc > 0 -> do
-      nowNs <- getMonotonicTimeNSec
-      let thresh = hcPassiveFailureThreshold hc
-          openNs = fromIntegral (max 100 (hcCircuitOpenMs hc)) * 1_000_000
-      mChanged <- atomically $ do
-        m <- readTVar (htStates ht)
-        let cur = Map.findWithDefault initialHealthState tid m
-        if ok
-          then
-            let next =
-                  cur
-                    { thsHealth = TargetHealthy
-                    , thsConsecTrafficFail = 0
-                    , thsCircuitOpenUntilNs = 0
-                    }
-             in do
-                  writeTVar (htStates ht) (Map.insert tid next m)
-                  pure (if thsHealth cur /= TargetHealthy then Just (TargetHealthy, False) else Nothing)
-          else
-            let nextFails = thsConsecTrafficFail cur + 1
-                tripped = nextFails >= thresh
-                next =
-                  if tripped
-                    then
+  nowNs <- getMonotonicTimeNSec
+  mChanged <- atomically $ do
+    cfgs <- readTVar (htConfigs ht)
+    m <- readTVar (htStates ht)
+    case (Map.lookup tid cfgs, Map.lookup tid m) of
+      (Just hc, Just cur) | hcPassiveFailureThreshold hc > 0 ->
+        let thresh = hcPassiveFailureThreshold hc
+            openNs = fromIntegral (max 100 (hcCircuitOpenMs hc)) * 1_000_000
+         in if ok
+              then
+                let next =
                       cur
-                        { thsHealth = TargetDead
-                        , thsConsecTrafficFail = nextFails
-                        , thsCircuitOpenUntilNs = nowNs + openNs
+                        { thsHealth = TargetHealthy
+                        , thsConsecTrafficFail = 0
+                        , thsCircuitOpenUntilNs = 0
                         }
-                    else
-                      cur
-                        { thsConsecTrafficFail = nextFails
-                        }
-             in do
-                  writeTVar (htStates ht) (Map.insert tid next m)
-                  pure (if tripped && thsHealth cur /= TargetDead then Just (TargetDead, True) else Nothing)
-      case mChanged of
-        Just (newH, tripped) -> do
-          let gaugeVal =
-                case newH of
-                  TargetHealthy -> 1.0
-                  TargetZombie _ -> 0.5
-                  TargetDead -> 0.0
-          recordGauge (htTelemetry ht) "airdash.upstream.health" gaugeVal [("target", unTargetId tid)]
-          if tripped
-            then recordCounter (htTelemetry ht) "airdash.upstream.circuit_tripped" 1 [("target", unTargetId tid)]
-            else pure ()
-        Nothing -> pure ()
-    _ -> pure ()
+                 in do
+                      writeTVar (htStates ht) (Map.insert tid next m)
+                      pure (if thsHealth cur /= TargetHealthy then Just (TargetHealthy, False) else Nothing)
+              else
+                let nextFails = thsConsecTrafficFail cur + 1
+                    tripped = nextFails >= thresh
+                    next =
+                      if tripped
+                        then
+                          cur
+                            { thsHealth = TargetDead
+                            , thsConsecTrafficFail = nextFails
+                            , thsCircuitOpenUntilNs = nowNs + openNs
+                            }
+                        else
+                          cur
+                            { thsConsecTrafficFail = nextFails
+                            }
+                 in do
+                      writeTVar (htStates ht) (Map.insert tid next m)
+                      pure (if tripped && thsHealth cur /= TargetDead then Just (TargetDead, True) else Nothing)
+      _ -> pure Nothing
+  case mChanged of
+    Just (newH, tripped) -> do
+      let gaugeVal =
+            case newH of
+              TargetHealthy -> 1.0
+              TargetZombie _ -> 0.5
+              TargetDead -> 0.0
+      recordGauge (htTelemetry ht) "airdash.upstream.health" gaugeVal [("target", unTargetId tid)]
+      if tripped
+        then recordCounter (htTelemetry ht) "airdash.upstream.circuit_tripped" 1 [("target", unTargetId tid)]
+        else pure ()
+    Nothing -> pure ()
 
 probeLoop ::
   Dictionary ->
   UpstreamPoolManager ->
   TelemetryHandle ->
   TVar (Map TargetId TargetHealthState) ->
+  TVar (Map TargetId (UpstreamDef, Word64, Async ())) ->
+  Word64 ->
   UpstreamDef ->
   IO ()
-probeLoop dict poolMgr tel stVar ud = go
+probeLoop dict poolMgr tel stVar workersVar workerTok ud = go
   where
     hc = udStatusServerProbe ud
     go = do
@@ -296,14 +341,17 @@ probeLoop dict poolMgr tel stVar ud = go
                         Just _ -> throwIO ex
                         Nothing -> pure False
                   )
-      newH <- atomically $ updateHealthState stVar (udId ud) hc ok
-      let gaugeVal =
-            case newH of
-              TargetHealthy -> 1.0
-              TargetZombie _ -> 0.5
-              TargetDead -> 0.0
-      recordGauge tel "airdash.upstream.health" gaugeVal [("target", unTargetId (udId ud))]
-      go
+      mNewH <- atomically $ updateHealthState stVar workersVar workerTok (udId ud) hc ok
+      case mNewH of
+        Nothing -> pure ()
+        Just newH -> do
+          let gaugeVal =
+                case newH of
+                  TargetHealthy -> 1.0
+                  TargetZombie _ -> 0.5
+                  TargetDead -> 0.0
+          recordGauge tel "airdash.upstream.health" gaugeVal [("target", unTargetId (udId ud))]
+          go
 
 -- | Send a single RFC 5997 @Status-Server@ probe to an upstream and verify its
 -- response code, Response Authenticator, and @Message-Authenticator@.
@@ -324,40 +372,48 @@ probeTargetOnce dict poolMgr ud = do
 
 updateHealthState ::
   TVar (Map TargetId TargetHealthState) ->
+  TVar (Map TargetId (UpstreamDef, Word64, Async ())) ->
+  Word64 ->
   TargetId ->
   HealthCheckConfig ->
   Bool ->
-  STM TargetHealth
-updateHealthState stVar tid hc ok = do
-  m <- readTVar stVar
-  let cur = Map.findWithDefault initialHealthState tid m
-      next =
-        if ok
-          then
-            let okCount = thsConsecOk cur + 1
-                newH =
-                  case thsHealth cur of
-                    TargetDead
-                      | okCount >= max 1 (hcRevivalCount hc) -> TargetHealthy
-                      | otherwise -> TargetDead
-                    _ -> TargetHealthy
-             in cur
-                  { thsHealth = newH
-                  , thsConsecFail = 0
-                  , thsConsecOk = okCount
-                  , thsConsecTrafficFail = 0
-                  , thsCircuitOpenUntilNs = if newH == TargetHealthy then 0 else thsCircuitOpenUntilNs cur
-                  }
-          else
-            let failCount = thsConsecFail cur + 1
-                newH =
-                  if failCount >= max 1 (hcUnhealthyThreshold hc)
-                    then TargetDead
-                    else TargetZombie failCount
-             in cur
-                  { thsHealth = newH
-                  , thsConsecFail = failCount
-                  , thsConsecOk = 0
-                  }
-  writeTVar stVar (Map.insert tid next m)
-  pure (thsHealth next)
+  STM (Maybe TargetHealth)
+updateHealthState stVar workersVar workerTok tid hc ok = do
+  workers <- readTVar workersVar
+  case Map.lookup tid workers of
+    Just (_, curTok, _) | curTok == workerTok -> do
+      m <- readTVar stVar
+      case Map.lookup tid m of
+        Nothing -> pure Nothing
+        Just cur -> do
+          let next =
+                if ok
+                  then
+                    let okCount = thsConsecOk cur + 1
+                        newH =
+                          case thsHealth cur of
+                            TargetDead
+                              | okCount >= max 1 (hcRevivalCount hc) -> TargetHealthy
+                              | otherwise -> TargetDead
+                            _ -> TargetHealthy
+                     in cur
+                          { thsHealth = newH
+                          , thsConsecFail = 0
+                          , thsConsecOk = okCount
+                          , thsConsecTrafficFail = 0
+                          , thsCircuitOpenUntilNs = if newH == TargetHealthy then 0 else thsCircuitOpenUntilNs cur
+                          }
+                  else
+                    let failCount = thsConsecFail cur + 1
+                        newH =
+                          if failCount >= max 1 (hcUnhealthyThreshold hc)
+                            then TargetDead
+                            else TargetZombie failCount
+                     in cur
+                          { thsHealth = newH
+                          , thsConsecFail = failCount
+                          , thsConsecOk = 0
+                          }
+          writeTVar stVar (Map.insert tid next m)
+          pure (Just (thsHealth next))
+    _ -> pure Nothing

@@ -5883,6 +5883,65 @@ liveIntegrationTests dict =
                 Left err -> assertFailure ("Stream pool leaked PacketIds after buildPkt exceptions: " <> T.unpack err)
             )
             `finally` closeUpstreamPoolManager mgr
+    , testCase "Issue #155: completeDedupWithToken does not resurrect stale reply after flushDedup" $ do
+        dc <- newDedupCache 4 30 64
+        let k = DedupKey "127.0.0.1" 18120 1 42 (BS.replicate 16 0xaa)
+        (r1, mTok) <- checkAndRegisterWithToken dc k
+        r1 @?= DedupNew
+        tok <- maybe (assertFailure "Expected DedupToken") pure mTok
+        -- Simulate hot-reload flushing the dedup cache while request is in-flight
+        flushDedup dc
+        -- Pre-reload worker finishes and attempts to cache old reply
+        completeDedupWithToken dc k tok "stale-old-secret-reply"
+        -- Subsequent retransmit must NOT receive the stale cached reply
+        (r2, _) <- checkAndRegisterWithToken dc k
+        r2 @?= DedupNew
+    , testCase "Issue #156: HealthTracker recordTargetOutcome does not resurrect removed targets and sync/stop serialize cleanly" $ do
+        tel <- newNoopTelemetry
+        let hcPassive = HealthCheckConfig False 1000 500 2 2 1 10000
+            ud1 = UpstreamDef (TargetId "up-156") "127.0.0.1" 18129 TransportUDP (Just (SharedSecret "sec")) 500 0 1 1 Nothing hcPassive Nothing
+        mgr <- newUpstreamPoolManager [ud1]
+        ht <- startHealthTracker dict mgr tel [ud1]
+        -- Remove up-156 via reload
+        syncHealthTracker ht []
+        -- Stale traffic outcome for removed target must NOT resurrect it in htStates
+        recordTargetOutcome ht (TargetId "up-156") False
+        allH <- getAllTargetHealth ht
+        Map.member (TargetId "up-156") allH @?= False
+        -- Stopping and then calling syncHealthTracker must be a no-op
+        stopHealthTracker ht
+        syncHealthTracker ht [ud1]
+        closeUpstreamPoolManager mgr
+        shutdownTelemetry tel
+    , testCase "Issue #157: BackendRegistry withBackend defers abdClose until in-flight call completes" $ do
+        reg <- newBackendRegistry
+        entered <- newEmptyMVar
+        release <- newEmptyMVar
+        closedVar <- newTVarIO False
+        let drv1 =
+              AuthBackendDriver
+                { abdLookupUser = \_ -> do
+                    putMVar entered ()
+                    takeMVar release
+                    wasClosed <- readTVarIO closedVar
+                    pure (if wasClosed then Left "use-after-close!" else Right Nothing)
+                , abdVerifyExternal = \_ -> pure (Left "unused")
+                , abdQueryAttrs = \_ _ -> pure (Right Map.empty)
+                , abdClose = atomically (writeTVar closedVar True)
+                }
+            drv2 = newInMemoryAuthBackend Map.empty
+        registerBackend reg (BackendId "b-157") drv1
+        callAsync <- async $ withBackend reg (BackendId "b-157") (\d -> abdLookupUser d "alice")
+        takeMVar entered
+        -- Replace backend while drv1 is mid-call: abdClose must be deferred!
+        replaceBackendRegistry reg (Map.singleton (BackendId "b-157") drv2)
+        readTVarIO closedVar >>= (@?= False)
+        -- Release in-flight call: it must see closedVar==False, and then drv1 must be closed!
+        putMVar release ()
+        mRes <- wait callAsync
+        mRes @?= Just (Right Nothing)
+        readTVarIO closedVar >>= (@?= True)
+        closeBackendRegistry reg
     ]
   where
     sendUdpOnceMaybe _ port wire =

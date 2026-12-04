@@ -178,8 +178,8 @@ completeDedup cache key replyBytes = do
       cap = dcMaxPerShard cache
   atomically $ modifyTVar' (shardFor cache key) (insertCompleted key replyBytes expAt cap)
 
--- | Like 'completeDedup', but only updates the entry if it still belongs to the given 't:DedupToken'
--- (or is absent/expired), preventing a stale worker from overwriting a newer retransmit's entry.
+-- | Like 'completeDedup', but only updates the entry if it still belongs to the given 't:DedupToken',
+-- preventing a stale worker (e.g. after 'flushDedup' on hot-reload or expiry) from re-inserting an obsolete reply.
 completeDedupWithToken :: DedupCache -> DedupKey -> DedupToken -> ByteString -> IO ()
 completeDedupWithToken cache key (DedupToken tok) replyBytes = do
   now <- getMonotonicTimeNSec
@@ -187,11 +187,9 @@ completeDedupWithToken cache key (DedupToken tok) replyBytes = do
       cap = dcMaxPerShard cache
   atomically $ modifyTVar' (shardFor cache key) $ \sh0 ->
     case Map.lookup key (dsByKey sh0) of
-      Just (DedupInFlight curTok e)
-        | curTok /= tok && e > now -> sh0
-      Just (DedupCompleted _ e)
-        | e > now -> sh0
-      _ -> insertCompleted key replyBytes expAt cap sh0
+      Just (DedupInFlight curTok _)
+        | curTok == tok -> insertCompleted key replyBytes expAt cap sh0
+      _ -> sh0
 
 insertCompleted :: DedupKey -> ByteString -> Word64 -> Int -> DedupShard -> DedupShard
 insertCompleted key replyBytes expAt cap sh0 =
