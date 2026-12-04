@@ -331,7 +331,7 @@ sendViaUdpPoolWithRetransmitVerified ::
   (PacketId -> Int -> IO Packet) ->
   IO (Either Text (Packet, Int))
 sendViaUdpPoolWithRetransmitVerified pool policy validateResp onAttempt buildPkt = do
-  eLease <- acquireSlotAndId pool
+  eLease <- acquireSlotAndId pool (max 50 (rpInitialTimeoutMs policy))
   case eLease of
     Left err -> pure (Left err)
     Right (slot, pid, sawBadVar, respVar) -> do
@@ -442,7 +442,7 @@ sendViaUdpPoolWithRetransmitVerified pool policy validateResp onAttempt buildPkt
                     else "UDP upstream reached MRD after " <> T.pack (show (attempt - 1)) <> " attempt(s)"
             Just waitMs -> do
               onAttempt attempt waitMs
-              eLease' <- acquireSlotAndId pool
+              eLease' <- acquireSlotAndId pool (max 50 waitMs)
               case eLease' of
                 Left err -> pure (Left err)
                 Right (slot', pid', sawBadVar', respVar') -> do
@@ -475,31 +475,51 @@ data UdpAcquireStep
   = UdpAcquired !(UdpSlot, PacketId, TVar Bool, TMVar (Either Text Packet)) ![UdpSlot]
   | UdpPoolClosed ![UdpSlot]
   | UdpPoolExhausted ![UdpSlot]
+  | UdpDialWaitTimedOut ![UdpSlot]
+  | UdpWaitPendingDial ![UdpSlot]
   | UdpShouldOpen !Word64 ![UdpSlot]
 
 acquireSlotAndId ::
   UdpClientPool ->
+  Int ->
   IO (Either Text (UdpSlot, PacketId, TVar Bool, TMVar (Either Text Packet)))
-acquireSlotAndId pool = mask $ \restore -> do
-  step <- atomically $ do
-    closed <- readTVar (ucpClosed pool)
-    ss <- readTVar (ucpSlots pool)
-    (alive, dead) <- partitionMAlive ss
-    writeTVar (ucpSlots pool) alive
-    if closed
-      then pure (UdpPoolClosed dead)
-      else do
-        mExisting <- tryAllocExisting alive
-        case mExisting of
-          Just lease -> pure (UdpAcquired lease dead)
-          Nothing -> do
-            pending <- readTVar (ucpPendingDials pool)
-            if length alive + pending >= ucpMaxSlots pool
-              then pure (UdpPoolExhausted dead)
-              else do
-                writeTVar (ucpPendingDials pool) (pending + 1)
-                gen <- readTVar (ucpGeneration pool)
-                pure (UdpShouldOpen gen dead)
+acquireSlotAndId pool waitTimeoutMs = mask $ \restore -> do
+  let tryStep mTimedOutVar = do
+        closed <- readTVar (ucpClosed pool)
+        ss <- readTVar (ucpSlots pool)
+        (alive, dead) <- partitionMAlive ss
+        writeTVar (ucpSlots pool) alive
+        if closed
+          then pure (UdpPoolClosed dead)
+          else do
+            mExisting <- tryAllocExisting alive
+            case mExisting of
+              Just lease -> pure (UdpAcquired lease dead)
+              Nothing -> do
+                pending <- readTVar (ucpPendingDials pool)
+                if length alive + pending >= ucpMaxSlots pool
+                  then
+                    if pending > 0
+                      then case mTimedOutVar of
+                        Nothing -> pure (UdpWaitPendingDial dead)
+                        Just timedOutVar -> do
+                          timedOut <- readTVar timedOutVar
+                          if timedOut
+                            then pure (UdpDialWaitTimedOut dead)
+                            else retry
+                      else pure (UdpPoolExhausted dead)
+                  else do
+                    writeTVar (ucpPendingDials pool) (pending + 1)
+                    gen <- readTVar (ucpGeneration pool)
+                    pure (UdpShouldOpen gen dead)
+  step0 <- atomically (tryStep Nothing)
+  step <-
+    case step0 of
+      UdpWaitPendingDial dead -> do
+        mapM_ closeUdpSlot dead
+        timedOutVar <- registerDelay (max 50 waitTimeoutMs * 1000)
+        atomically (tryStep (Just timedOutVar))
+      other -> pure other
   case step of
     UdpAcquired lease dead -> do
       mapM_ closeUdpSlot dead
@@ -510,6 +530,12 @@ acquireSlotAndId pool = mask $ \restore -> do
     UdpPoolExhausted dead -> do
       mapM_ closeUdpSlot dead
       pure (Left ("UDP pool exhausted (max=" <> T.pack (show (ucpMaxSlots pool)) <> ")"))
+    UdpDialWaitTimedOut dead -> do
+      mapM_ closeUdpSlot dead
+      pure (Left "UDP socket open timed out")
+    UdpWaitPendingDial dead -> do
+      mapM_ closeUdpSlot dead
+      pure (Left "UDP socket open timed out")
     UdpShouldOpen gen dead -> do
       mapM_ closeUdpSlot dead
       rotOff <- atomically $ do

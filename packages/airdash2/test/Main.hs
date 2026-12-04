@@ -3,11 +3,11 @@
 
 module Main (main) where
 
-import Control.Concurrent (newEmptyMVar, putMVar, readMVar, takeMVar, threadDelay, tryPutMVar)
+import Control.Concurrent (newEmptyMVar, putMVar, readMVar, takeMVar, threadDelay, tryPutMVar, yield)
 import Control.Concurrent.Async (Async, async, cancel, mapConcurrently, wait, withAsync)
 import Control.Concurrent.STM
 import Control.Exception (SomeException, bracket, catch, finally, onException, try)
-import Control.Monad (forever, unless, when)
+import Control.Monad (forever, replicateM_, unless, when)
 import Data.Aeson qualified as Aeson
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -5665,6 +5665,93 @@ liveIntegrationTests dict =
                   m3 @?= Just "STOPPING=1"
                 )
                 `finally` unsetEnv "NOTIFY_SOCKET"
+    , testCase "Issue #148: cold-start StreamClientPool >256 burst waits for pending dials + true UDP exhaustion fails fast" $ do
+        -- Part A: 300 concurrent TCP requests on a cold StreamClientPool (maxSlots=4)
+        let tcpSec = SharedSecret "stream-scale-sec"
+            hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Stream}
+        ai <- resolveAddrOne hints "127.0.0.1" "0"
+        bracket (Sock.openSocket ai) Sock.close $ \listenSock -> do
+          Sock.setSocketOption listenSock Sock.ReuseAddr 1
+          Sock.bind listenSock (addrAddress ai)
+          Sock.listen listenSock 64
+          tcpPort <- fromIntegral <$> Sock.socketPort listenSock
+          let acceptLoop = do
+                (cSock, _) <- Sock.accept listenSock
+                _ <- async $
+                  ( do
+                      bs <- socketToByteStream cSock "slow-tcp-148"
+                      runStreamServerLoop bs $ \raw -> do
+                        threadDelay 80_000
+                        case decodePacket raw of
+                          Left _ -> pure Nothing
+                          Right req -> pure (Just (encodePacket (mockReplyFor dict tcpSec False "tcp-ok" req)))
+                  )
+                    `catch` (\(_ :: SomeException) -> Sock.close cSock `catch` (\(_ :: SomeException) -> pure ()))
+                acceptLoop
+          withAsync acceptLoop $ \_ -> do
+            let ud = UpstreamDef (TargetId "scale-tcp") "127.0.0.1" tcpPort TransportTCP (Just tcpSec) 5000 0 1 4 Nothing defaultHealthCheckConfig Nothing
+            mgr <- newUpstreamPoolManager [ud]
+            results <-
+              ( mapConcurrently
+                  ( \i -> do
+                      let reqAuth = Authenticator (putWord32BE (fromIntegral i :: Word32) <> BS.replicate 12 0x44)
+                      sendToUpstream mgr (TargetId "scale-tcp") 5000 $ \pid ->
+                        pure (finalizeRequest dict tcpSec True (Packet AccessRequest pid reqAuth []))
+                  )
+                  ([1 .. 300] :: [Int])
+                )
+                `finally` closeUpstreamPoolManager mgr
+            let okCount = length [() | Right p <- results, pktCode p == AccessAccept]
+            okCount @?= 300
+
+        -- Part B: True UDP pool exhaustion (maxSlots=1, 257 concurrent requests -> 256 ok, 1 exhausted)
+        hits <- newTVarIO (0 :: Int)
+        bracket (startMockUdpUpstream dict (SharedSecret "exh-sec") hits False 150_000 "ok") (\(_, s, a) -> cancel a >> Sock.close s) $ \(upPort, _, _) -> do
+          let ud = UpstreamDef (TargetId "exh-up") "127.0.0.1" upPort TransportUDP (Just (SharedSecret "exh-sec")) 5000 0 1 1 Nothing defaultHealthCheckConfig Nothing
+          mgr <- newUpstreamPoolManager [ud]
+          results <-
+            ( mapConcurrently
+                ( \i -> do
+                    let reqAuth = Authenticator (putWord32BE (fromIntegral i :: Word32) <> BS.replicate 12 0x55)
+                    sendToUpstream mgr (TargetId "exh-up") 5000 $ \pid ->
+                      pure (finalizeRequest dict (SharedSecret "exh-sec") True (Packet AccessRequest pid reqAuth []))
+                )
+                ([1 .. 257] :: [Int])
+              )
+              `finally` closeUpstreamPoolManager mgr
+          let okCount = length [() | Right p <- results, pktCode p == AccessAccept]
+              exhCount = length [() | Left err <- results, "UDP pool exhausted" `T.isInfixOf` err]
+          okCount @?= 256
+          exhCount @?= 1
+    , testCase "Issue #149: isServerDraining strictly implies TCP listener socket is already closed" $ do
+        let cliSec = SharedSecret "drain-race-149-sec"
+            cfg =
+              AirdashConfig
+                { cfgDictionaries = []
+                , cfgListeners = [ListenerConfig "tcp-race" "127.0.0.1" 0 TransportTCP RoleAuth Nothing Nothing]
+                , cfgClients = [ClientDef (ClientId "c-149") "Test NAS" "127.0.0.1/32" cliSec]
+                , cfgUpstreams = []
+                , cfgBackends = []
+                , cfgRoutes = []
+                , cfgDedup = DedupConfig 4 5 64
+                , cfgStatePin = StatePinConfig 4 60 64
+                , cfgSecurity = defaultSecurityConfig {secShutdownDrainTimeoutMs = 1000, secRequireMessageAuthenticator = False}
+                , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = False}
+                }
+        replicateM_ 20 $ do
+          eSrv <- runServerFromConfig cfg
+          srv <- either (assertFailure . T.unpack) pure eSrv
+          let tcpPort = Map.findWithDefault 0 "tcp-race" (serverBoundPorts srv)
+          stopAsync <- async (stopServer srv)
+          let spinUntilDraining = do
+                d <- isServerDraining srv
+                unless d (yield >> spinUntilDraining)
+          spinUntilDraining
+          eNewTcp <- try @SomeException $ do
+            aiT <- resolveAddrOne (Sock.defaultHints {addrSocketType = Stream}) "127.0.0.1" (show tcpPort)
+            bracket (Sock.openSocket aiT) Sock.close $ \s -> Sock.connect s (addrAddress aiT)
+          assertBool "TCP connect immediately after isServerDraining==True must be refused" (either (const True) (const False) eNewTcp)
+          wait stopAsync
     ]
   where
     sendUdpOnceMaybe _ port wire =
