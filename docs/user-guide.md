@@ -448,6 +448,26 @@ Available flags:
 - `--fanout F` / `-f F` (default `2`): Simultaneous mock UDP upstreams per request (`AllAccept`).
 - `--min-pps P` (default `1000.0`): Pass/fail sustained throughput threshold in packets per second.
 
+### Measuring Peak Throughput (pps)
+
+To measure the maximum sustained packet rate on a machine, build with `-O2`, invoke the compiled binary directly (avoiding `cabal run` overhead), use a large `-n` (`50000`–`100000`) to amortize warmup, and sweep `-c` with GHC RTS tuning (`-N` and a larger nursery `-A64m`):
+
+```bash
+cabal build exe:airdash2-bench -O2
+BENCH=$(cabal list-bin exe:airdash2-bench -O2)
+
+# Single-upstream ceiling, sweeping concurrency
+for c in 64 128 256 512; do
+  echo "=== concurrency=$c ==="
+  "$BENCH" -n 50000 -c "$c" -f 1 --min-pps 0 +RTS -N -A64m -RTS
+done
+```
+
+Platform & methodology notes:
+- **Apple Silicon (macOS):** `+RTS -N` schedules across both performance and efficiency cores, which can increase GC synchronization latency. Pinning `-N` to the performance core count (`sysctl -n hw.perflevel0.physicalcpu`) often yields higher pps, e.g. `+RTS -N8 -A64m -qn4 -RTS`.
+- **Single-process loopback caveat:** `airdash2-bench` runs the client workers, the `airdash2` proxy, and the mock upstream(s) in the same Haskell process over loopback (`127.0.0.1`), so they share CPU and GC. Standalone proxy throughput is higher than what `airdash2-bench` reports; for an isolated measurement, run `airdash2` in its own process (`+RTS -N<cores> -A64m -RTS`) and drive it from an external load generator (e.g. FreeRADIUS `radperf` or a separate host).
+- **Loopback UDP buffers:** Very high concurrency (`-c 512+`) can trigger UDP receive buffer drops (appearing as timeouts) on hosts with small default socket buffers (e.g. macOS `sysctl net.inet.udp.recvspace`).
+
 ---
 
 ## 6. Metrics Reference (OpenTelemetry & RFC 4668–4673 Parity)
