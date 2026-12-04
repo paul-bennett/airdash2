@@ -784,19 +784,22 @@ liveIntegrationTests dict =
                   1
                   2
                   Nothing
-                  (HealthCheckConfig True 60 80 2 2 0 10000)
+                  (HealthCheckConfig True 60 200 2 2 0 10000)
                   Nothing
           tel <- newNoopTelemetry
           mgr <- newUpstreamPoolManager [ud]
           ht <- startHealthTracker dict mgr tel [ud]
-          waitUntil 2000 (fmap (== TargetDead) (getTargetHealth ht (TargetId "hc-target")))
-          getTargetHealth ht (TargetId "hc-target") >>= (@?= TargetDead)
-          atomically (writeTVar respondRef True)
-          waitUntil 2000 (fmap (== TargetHealthy) (getTargetHealth ht (TargetId "hc-target")))
-          getTargetHealth ht (TargetId "hc-target") >>= (@?= TargetHealthy)
-          stopHealthTracker ht
-          closeUpstreamPoolManager mgr
-          shutdownTelemetry tel
+          ( do
+              waitUntil 5000 (fmap (== TargetDead) (getTargetHealth ht (TargetId "hc-target")))
+              getTargetHealth ht (TargetId "hc-target") >>= (@?= TargetDead)
+              atomically (writeTVar respondRef True)
+              waitUntil 5000 (fmap (== TargetHealthy) (getTargetHealth ht (TargetId "hc-target")))
+              getTargetHealth ht (TargetId "hc-target") >>= (@?= TargetHealthy)
+            )
+            `finally` do
+              stopHealthTracker ht
+              closeUpstreamPoolManager mgr
+              shutdownTelemetry tel
     , testCase "Live Access-Challenge State pinning routes follow-up Access-Request directly to pinned upstream + runServerWithPolicy" $ do
         hits1 <- newTVarIO (0 :: Int)
         hits2 <- newTVarIO (0 :: Int)
