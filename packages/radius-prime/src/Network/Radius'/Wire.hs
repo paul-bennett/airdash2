@@ -13,13 +13,16 @@ module Network.Radius'.Wire
   ( -- * Wire Constants
     minPacketLength
   , maxPacketLength
+  , maxStreamPacketLength
   , maxAvpValueLength
 
     -- * Packet Framing
   , peekPacketLength
   , decodePacket
+  , decodePacketWithMaxLen
   , encodePacket
   , encodePacketStrict
+  , encodePacketWithMaxLen
 
     -- * VSA Framing (RFC 2865 §5.26)
   , extractVsaVendorId
@@ -56,9 +59,13 @@ import Network.Radius'.Types
 minPacketLength :: Int
 minPacketLength = 20
 
--- | Maximum valid RADIUS packet size in octets (RFC 2865 §3: @4096@).
+-- | Maximum valid RADIUS packet size over UDP in octets (RFC 2865 §3: @4096@).
 maxPacketLength :: Int
 maxPacketLength = 4096
+
+-- | Maximum valid RADIUS packet size over TCP/RadSec in octets (RFC 7930 §3: @65535@).
+maxStreamPacketLength :: Int
+maxStreamPacketLength = 65535
 
 -- | Maximum payload length of a single AVP value in octets (@255 - 2 = 253@).
 maxAvpValueLength :: Int
@@ -70,12 +77,19 @@ peekPacketLength bs
   | BS.length bs < 4 = Nothing
   | otherwise = Just (fromIntegral (getWord16BE bs 2))
 
--- | Zero-copy strict 'ByteString' RADIUS packet decoder.
+-- | Zero-copy strict 'ByteString' RADIUS packet decoder with the RFC 2865
+-- 4,096-octet maximum packet length.
 -- Respects RFC 2865 §3 by ignoring any trailing padding beyond the declared length.
 decodePacket :: ByteString -> Either CodecError Packet
-decodePacket bs
+decodePacket = decodePacketWithMaxLen maxPacketLength
+
+-- | Zero-copy strict 'ByteString' RADIUS packet decoder parameterized by a
+-- caller-supplied maximum packet length (clamped to 'maxStreamPacketLength' = @65535@
+-- per RFC 7930 §3).
+decodePacketWithMaxLen :: Int -> ByteString -> Either CodecError Packet
+decodePacketWithMaxLen maxLen bs
   | actualLen < minPacketLength = Left (CodecPacketTooShort actualLen)
-  | declLen < minPacketLength || declLen > maxPacketLength || declLen > actualLen =
+  | declLen < minPacketLength || declLen > effMax || declLen > actualLen =
       Left (CodecInvalidDeclaredLength declLen actualLen)
   | otherwise = do
       let code = word8ToCode (BS.index bs 0)
@@ -91,6 +105,7 @@ decodePacket bs
           , pktAvps = avps
           }
   where
+    effMax = min maxStreamPacketLength maxLen
     actualLen = BS.length bs
     declLen = fromIntegral (getWord16BE bs 2)
 
@@ -114,15 +129,21 @@ decodeAvps bs off
     total = BS.length bs
 
 -- | Encode a 't:Packet' with full validation (16-byte authenticator, AVPs <= 253 bytes,
--- and total wire length <= 'maxPacketLength').
+-- and total wire length <= 'maxPacketLength' = 4,096 bytes).
 encodePacketStrict :: Packet -> Either CodecError ByteString
-encodePacketStrict pkt
+encodePacketStrict = encodePacketWithMaxLen maxPacketLength
+
+-- | Encode a 't:Packet' with full validation (16-byte authenticator, AVPs <= 253 bytes,
+-- and total wire length <= @min 65535 maxLen@ per RFC 7930 §3).
+encodePacketWithMaxLen :: Int -> Packet -> Either CodecError ByteString
+encodePacketWithMaxLen maxLen pkt
   | BS.length (unAuthenticator (pktAuthenticator pkt)) /= 16 =
       Left (CodecInvalidAuthenticatorLength (BS.length (unAuthenticator (pktAuthenticator pkt))))
   | otherwise = do
       avpTotal <- validateAvps (pktAvps pkt)
       let totalLen = 20 + avpTotal
-      if totalLen > maxPacketLength
+          effMax = min maxStreamPacketLength maxLen
+      if totalLen > effMax
         then Left (CodecPacketTooLong totalLen)
         else Right (encodePacketValidated totalLen pkt)
   where
@@ -135,7 +156,7 @@ encodePacketStrict pkt
 -- Validates authenticator length (16 bytes), per-AVP value length (<= 253 bytes),
 -- and total wire length (<= 4096 bytes) via 'encodePacketStrict' so invalid packets
 -- are never silently truncated modulo 256 or 65536. Prefer 'encodePacketStrict'
--- whenever encoding untrusted or unbounded packets.
+-- or 'encodePacketWithMaxLen' whenever encoding untrusted or unbounded packets.
 encodePacket :: Packet -> ByteString
 encodePacket pkt =
   case encodePacketStrict pkt of

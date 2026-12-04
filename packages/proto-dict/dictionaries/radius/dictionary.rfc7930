@@ -1,0 +1,24 @@
+# RFC 7930 - Larger Packets for RADIUS over TCP
+# Cleanroom dictionary from RFC 7930 Sections 4 and 5 (IANA RADIUS registries).
+
+ATTRIBUTE	Original-Packet-Code		241.4	integer
+
+# Original-Packet-Code values (RFC 7930 Section 4.1 / IANA RADIUS Packet Type Codes)
+VALUE	Original-Packet-Code	Access-Request			1
+VALUE	Original-Packet-Code	Access-Accept			2
+VALUE	Original-Packet-Code	Access-Reject			3
+VALUE	Original-Packet-Code	Accounting-Request		4
+VALUE	Original-Packet-Code	Accounting-Response		5
+VALUE	Original-Packet-Code	Access-Challenge		11
+VALUE	Original-Packet-Code	Status-Server			12
+VALUE	Original-Packet-Code	Status-Client			13
+VALUE	Original-Packet-Code	Disconnect-Request		40
+VALUE	Original-Packet-Code	Disconnect-ACK			41
+VALUE	Original-Packet-Code	Disconnect-NAK			42
+VALUE	Original-Packet-Code	CoA-Request			43
+VALUE	Original-Packet-Code	CoA-ACK				44
+VALUE	Original-Packet-Code	CoA-NAK				45
+VALUE	Original-Packet-Code	Protocol-Error			52
+
+# Error-Cause values (RFC 7930 Section 5.3)
+VALUE	Error-Cause	Response-Too-Big			601

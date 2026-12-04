@@ -62,7 +62,7 @@ import GHC.Generics (Generic)
 import Network.ProtoDict.Types (AttrDef, AttrOid, EncryptMethod)
 import Numeric (readHex)
 
--- | RADIUS packet type code (RFC 2865, RFC 2866, RFC 5176, RFC 5997).
+-- | RADIUS packet type code (RFC 2865, RFC 2866, RFC 5176, RFC 5997, RFC 7930).
 data PacketCode
   = AccessRequest -- ^ 1
   | AccessAccept -- ^ 2
@@ -78,6 +78,7 @@ data PacketCode
   | CoARequest -- ^ 43 (RFC 5176)
   | CoAAck -- ^ 44 (RFC 5176)
   | CoANak -- ^ 45 (RFC 5176)
+  | ProtocolError -- ^ 52 (RFC 7930)
   | UnknownCode !Word8 -- ^ Unrecognized or experimental wire code
   deriving stock (Eq, Ord, Show, Generic)
 
@@ -97,6 +98,7 @@ codeToWord8 DisconnectNak = 42
 codeToWord8 CoARequest = 43
 codeToWord8 CoAAck = 44
 codeToWord8 CoANak = 45
+codeToWord8 ProtocolError = 52
 codeToWord8 (UnknownCode c) = c
 
 -- | Decode a 1-octet wire packet code into a 'PacketCode'.
@@ -115,6 +117,7 @@ word8ToCode 42 = DisconnectNak
 word8ToCode 43 = CoARequest
 word8ToCode 44 = CoAAck
 word8ToCode 45 = CoANak
+word8ToCode 52 = ProtocolError
 word8ToCode c = UnknownCode c
 
 -- | Return 'True' if the 'PacketCode' represents a client-originated request.
@@ -136,6 +139,7 @@ isResponseCode DisconnectAck = True
 isResponseCode DisconnectNak = True
 isResponseCode CoAAck = True
 isResponseCode CoANak = True
+isResponseCode ProtocolError = True
 isResponseCode _ = False
 
 -- | Return 'True' for request codes whose Request Authenticator is computed as
@@ -148,11 +152,11 @@ usesZeroAuthRequestHash _ = False
 
 -- | Valid response 'PacketCode's permitted for a given request code.
 expectedResponseCodes :: PacketCode -> [PacketCode]
-expectedResponseCodes AccessRequest = [AccessAccept, AccessReject, AccessChallenge]
-expectedResponseCodes AccountingRequest = [AccountingResponse]
-expectedResponseCodes StatusServer = [AccessAccept, AccountingResponse]
-expectedResponseCodes DisconnectRequest = [DisconnectAck, DisconnectNak]
-expectedResponseCodes CoARequest = [CoAAck, CoANak]
+expectedResponseCodes AccessRequest = [AccessAccept, AccessReject, AccessChallenge, ProtocolError]
+expectedResponseCodes AccountingRequest = [AccountingResponse, ProtocolError]
+expectedResponseCodes StatusServer = [AccessAccept, AccountingResponse, ProtocolError]
+expectedResponseCodes DisconnectRequest = [DisconnectAck, DisconnectNak, ProtocolError]
+expectedResponseCodes CoARequest = [CoAAck, CoANak, ProtocolError]
 expectedResponseCodes _ = []
 
 -- | 1-octet RADIUS packet identifier (@0..255@) used to correlate requests and responses.

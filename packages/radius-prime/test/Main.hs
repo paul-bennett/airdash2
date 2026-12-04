@@ -542,7 +542,66 @@ propertyTests =
             hashSpec = "salted-sha256:" <> colonSalt <> ":" <> digestHex
         assertBool "salted-sha256 with colons in salt matches" (verifyPasswordHash hashSpec "my-pass")
         assertBool "salted-sha256 with colons in salt rejects wrong password" (not (verifyPasswordHash hashSpec "wrong-pass"))
+    , testCase "Issue #108: RFC 7930 dictionary, ProtocolError (52), >4096B wire codecs, and buildProtocolError" $ do
+        dict <- ldDictionary <$> (loadBundledRadiusDictionary >>= either (assertFailure . show) pure)
+        -- 1. Bundled dictionary.rfc7930 attributes & enum values
+        case lookupByName "Original-Packet-Code" dict of
+          Just def -> adOid def @?= ExtendedAttr 241 4
+          Nothing -> assertFailure "Original-Packet-Code (241.4) missing from bundled dictionary"
+        lookupValueNumber "Error-Cause" "Response-Too-Big" dict @?= Just 601
+        lookupValueNumber "Original-Packet-Code" "Protocol-Error" dict @?= Just 52
+
+        -- 2. ProtocolError (Code 52) helpers
+        codeToWord8 ProtocolError @?= 52
+        word8ToCode 52 @?= ProtocolError
+        assertBool "ProtocolError is a response code" (isResponseCode ProtocolError)
+        assertBool "ProtocolError is not a request code" (not (isRequestCode ProtocolError))
+        mapM_
+          (\reqC -> assertBool ("ProtocolError expected for " <> show reqC) (ProtocolError `elem` expectedResponseCodes reqC))
+          [AccessRequest, AccountingRequest, StatusServer, DisconnectRequest, CoARequest]
+
+        -- 3. >4096B packet rejected by 4096B codec, accepted & crypto-verified by 65535B RFC 7930 codec
+        let secret = SharedSecret "rfc7930-test-secret"
+            reqAuth = Authenticator (BS.replicate 16 0x3A)
+            bigAvps = replicate 40 (RawAvp 18 (BS.replicate 200 0x41)) -- ~8080 bytes
+            bigPkt = finalizeResponse dict secret reqAuth True (Packet AccessAccept 77 reqAuth bigAvps)
+        case encodePacketStrict bigPkt of
+          Left (CodecPacketTooLong n) -> assertBool ("Expected >4096 bytes, got " <> show n) (n > 4096)
+          other -> assertFailure ("Expected CodecPacketTooLong under 4096B cap, got: " <> show other)
+        wireBig <- either (assertFailure . show) pure (encodePacketWithMaxLen maxStreamPacketLength bigPkt)
+        assertBool "Encoded big packet must exceed 4096B" (BS.length wireBig > 4096)
+        case decodePacket wireBig of
+          Left (CodecInvalidDeclaredLength _ _) -> pure ()
+          other -> assertFailure ("Expected decodePacket (4096B) to reject >4096B packet, got: " <> show other)
+        decBig <- either (assertFailure . show) pure (decodePacketWithMaxLen maxStreamPacketLength wireBig)
+        decBig @?= bigPkt
+        assertBool "verifyResponseAuth succeeds on >4096B packet" (verifyResponseAuth secret reqAuth decBig)
+        assertBool "verifyMessageAuthenticator succeeds on >4096B packet" (verifyMessageAuthenticator dict secret reqAuth decBig)
+        validateStrictMessageAuthenticator dict secret reqAuth True True True decBig @?= Right ()
+
+        -- 4. Exceeding 65535B fails cleanly even when maxLen > 65535
+        let hugeAvps = replicate 270 (RawAvp 18 (BS.replicate 250 0x42)) -- >68000 bytes
+            hugePkt = Packet AccessAccept 1 reqAuth hugeAvps
+        case encodePacketWithMaxLen 100000 hugePkt of
+          Left (CodecPacketTooLong n) -> assertBool ("Expected >65535, got " <> show n) (n > 65535)
+          other -> assertFailure ("Expected CodecPacketTooLong >65535, got: " <> show other)
+
+        -- 5. buildProtocolError produces RFC 7930 §4 signed Protocol-Error (Code 52)
+        let origReq = Packet AccessRequest 42 reqAuth [RawAvp 1 "alice", RawAvp 33 "ps-hop-1", RawAvp 33 "ps-hop-2"]
+            pePkt = buildProtocolError dict secret origReq 601 []
+        pktCode pePkt @?= ProtocolError
+        pktId pePkt @?= 42
+        assertBool "Message-Authenticator placed first on Protocol-Error" (isMessageAuthenticatorFirst dict pePkt)
+        assertBool "Response Authenticator valid on Protocol-Error" (verifyResponseAuth secret reqAuth pePkt)
+        validateStrictMessageAuthenticator dict secret reqAuth False False False pePkt @?= Right ()
+        getAttrByName dict "Original-Packet-Code" pePkt @?= Right (Just (ValWord32 1))
+        getAttrByName dict "Error-Cause" pePkt @?= Right (Just (ValWord32 601))
+        [avpValue a | a <- pktAvps pePkt, avpType a == 33] @?= ["ps-hop-1", "ps-hop-2"]
+        -- Stripping Message-Authenticator from Protocol-Error must fail validation per RFC 7930 §4.1
+        let strippedPe = pePkt {pktAvps = filter (\a -> avpType a /= 80) (pktAvps pePkt)}
+        validateStrictMessageAuthenticator dict secret reqAuth False False False strippedPe @?= Left CryptoMissingMessageAuthenticator
     , testProperty "lossless Packet wire encode/decode round-trip" prop_wireRoundTrip
+    , testProperty "RFC 7930 >4096B stream Packet encode/decode round-trip" prop_largeStreamWireRoundTrip
     , testProperty "encrypt=1 User-Password round-trip" prop_encryptUserPassword
     , testProperty "encrypt=2 Tunnel-Password (tagged & untagged) round-trip" prop_encryptTunnelPassword
     , testProperty "encrypt=3 Ascend round-trip" prop_encryptAscend
@@ -565,6 +624,7 @@ genPacketCode =
     , CoARequest
     , CoAAck
     , CoANak
+    , ProtocolError
     ]
 
 prop_wireRoundTrip :: Property
@@ -576,6 +636,24 @@ prop_wireRoundTrip = property $ do
   let pkt = Packet code pid auth avps
   bs <- evalEither (encodePacketStrict pkt)
   decoded <- evalEither (decodePacket bs)
+  decoded === pkt
+
+prop_largeStreamWireRoundTrip :: Property
+prop_largeStreamWireRoundTrip = property $ do
+  code <- forAll genPacketCode
+  pid <- forAll (Gen.word8 Range.constantBounded)
+  auth <- Authenticator <$> forAll (Gen.bytes (Range.singleton 16))
+  nAvps <- forAll (Gen.int (Range.linear 25 80))
+  valLen <- forAll (Gen.int (Range.linear 180 250))
+  payloadByte <- forAll (Gen.word8 Range.constantBounded)
+  let avps = replicate nAvps (RawAvp 18 (BS.replicate valLen payloadByte))
+      pkt = Packet code pid auth avps
+  bs <- evalEither (encodePacketWithMaxLen maxStreamPacketLength pkt)
+  (BS.length bs > maxPacketLength) === True
+  case decodePacket bs of
+    Left _ -> pure ()
+    Right _ -> failure
+  decoded <- evalEither (decodePacketWithMaxLen maxStreamPacketLength bs)
   decoded === pkt
 
 prop_encryptUserPassword :: Property

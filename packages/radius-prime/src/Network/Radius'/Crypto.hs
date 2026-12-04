@@ -38,6 +38,7 @@ module Network.Radius'.Crypto
   , validateStrictMessageAuthenticator
   , finalizeRequest
   , finalizeResponse
+  , buildProtocolError
 
     -- * Attribute Encryption (encrypt=1, 2, 3)
   , encryptUserPassword
@@ -78,6 +79,12 @@ import Network.Radius'.Extended
 import Network.Radius'.Types
 import Network.Radius'.Wire
 
+encodeForCrypto :: Packet -> ByteString
+encodeForCrypto pkt =
+  case encodePacketWithMaxLen maxStreamPacketLength pkt of
+    Right bs -> bs
+    Left err -> error ("Network.Radius'.Crypto: invalid packet: " <> show err)
+
 -- | Compute the 16-octet raw MD5 digest of a 'ByteString'.
 md5 :: ByteString -> ByteString
 md5 bs = convert (hashWith MD5 bs :: Digest MD5)
@@ -98,14 +105,14 @@ generateRequestAuthenticator = Authenticator <$> getRandomBytes 16
 -- CoA-Request, and Disconnect-Request: @MD5(Code + ID + Len + 16*0x00 + Attrs + Secret)@.
 computeAccountingRequestAuth :: SharedSecret -> Packet -> Authenticator
 computeAccountingRequestAuth (SharedSecret secret) pkt =
-  let wire = encodePacket pkt {pktAuthenticator = zeroAuthenticator}
+  let wire = encodeForCrypto pkt {pktAuthenticator = zeroAuthenticator}
    in Authenticator (md5 (wire <> secret))
 
 -- | Compute RFC 2865 §3 Response Authenticator:
 -- @MD5(Code + ID + Len + RequestAuth + ResponseAttrs + Secret)@.
 computeResponseAuth :: SharedSecret -> Authenticator -> Packet -> Authenticator
 computeResponseAuth (SharedSecret secret) reqAuth pkt =
-  let wire = encodePacket pkt {pktAuthenticator = reqAuth}
+  let wire = encodeForCrypto pkt {pktAuthenticator = reqAuth}
    in Authenticator (md5 (wire <> secret))
 
 -- | Verify a request packet's Request Authenticator (validating the MD5 hash for
@@ -115,7 +122,7 @@ verifyRequestAuth (SharedSecret secret) pkt
   | usesZeroAuthRequestHash (pktCode pkt) =
       let provided = unAuthenticator (pktAuthenticator pkt)
        in BS.length provided == 16
-            && case encodePacketStrict pkt {pktAuthenticator = zeroAuthenticator} of
+            && case encodePacketWithMaxLen maxStreamPacketLength pkt {pktAuthenticator = zeroAuthenticator} of
               Left _ -> False
               Right wire -> constTimeEq provided (md5 (wire <> secret))
   | otherwise = BS.length (unAuthenticator (pktAuthenticator pkt)) == 16
@@ -125,7 +132,7 @@ verifyResponseAuth :: SharedSecret -> Authenticator -> Packet -> Bool
 verifyResponseAuth (SharedSecret secret) reqAuth pkt =
   let provided = unAuthenticator (pktAuthenticator pkt)
    in BS.length provided == 16
-        && case encodePacketStrict pkt {pktAuthenticator = reqAuth} of
+        && case encodePacketWithMaxLen maxStreamPacketLength pkt {pktAuthenticator = reqAuth} of
           Left _ -> False
           Right wire -> constTimeEq provided (md5 (wire <> secret))
 
@@ -198,7 +205,7 @@ computeMessageAuthenticator dict (SharedSecret secret) authForHmac pkt =
         if any (\a -> avpType a == maCode) (pktAvps pkt)
           then map (\a -> if avpType a == maCode then RawAvp maCode zero16 else a) (pktAvps pkt)
           else RawAvp maCode zero16 : pktAvps pkt
-      wire = encodePacket pkt {pktAuthenticator = authForHmac, pktAvps = zeroedAvps}
+      wire = encodeForCrypto pkt {pktAuthenticator = authForHmac, pktAvps = zeroedAvps}
    in hmacMd5 secret wire
 
 -- | Sign a packet with @Message-Authenticator@, always placing it as the **first**
@@ -221,7 +228,7 @@ verifyMessageAuthenticator dict (SharedSecret secret) authForHmac pkt =
    in case [avpValue a | a <- pktAvps pkt, avpType a == maCode] of
         [provided] | BS.length provided == 16 ->
           let zeroedAvps = map (\a -> if avpType a == maCode then RawAvp maCode zero16 else a) (pktAvps pkt)
-           in case encodePacketStrict pkt {pktAuthenticator = authForHmac, pktAvps = zeroedAvps} of
+           in case encodePacketWithMaxLen maxStreamPacketLength pkt {pktAuthenticator = authForHmac, pktAvps = zeroedAvps} of
                 Left _ -> False
                 Right wire -> constTimeEq provided (hmacMd5 secret wire)
         _ -> False
@@ -235,7 +242,8 @@ validateEapSecurity dict secret authForHmac pkt =
 
 -- | Full RFC 3579, RFC 5997, and Blast-RADIUS (CVE-2024-3596) @Message-Authenticator@ validation:
 --
---   * Always requires valid @Message-Authenticator@ on @EAP-Message@ and @Status-Server@.
+--   * Always requires valid @Message-Authenticator@ on @EAP-Message@, @Status-Server@,
+--     and RFC 7930 @Protocol-Error@ packets.
 --   * When @requireMa@ is @True@, requires valid @Message-Authenticator@ on all Access packets
 --     (@Access-Request@, @Access-Accept@, @Access-Reject@, @Access-Challenge@).
 --   * When @limitProxyState@ is @True@, rejects @Access-Request@ carrying @Proxy-State@ without
@@ -276,6 +284,7 @@ validateStrictMessageAuthenticator dict secret authForHmac requireMaAccess requi
         requireMaAll
           || hasEapMessage dict pkt
           || pktCode pkt == StatusServer
+          || pktCode pkt == ProtocolError
           || (requireMaAccess && isAccess)
           || (limitProxyState && pktCode pkt == AccessRequest && hasProxyState dict pkt)
       requireFirst = requireMaAll || (requireMaAccess && isAccess)
@@ -312,12 +321,55 @@ finalizeRequest dict secret includeMa pkt =
 -- and computing the RFC 2865 §3 Response Authenticator.
 finalizeResponse :: Dictionary -> SharedSecret -> Authenticator -> Bool -> Packet -> Packet
 finalizeResponse dict secret reqAuth includeMa pkt =
-  let needMa = includeMa || hasEapMessage dict pkt || hasMessageAuthenticator dict pkt
+  let needMa = includeMa || hasEapMessage dict pkt || pktCode pkt == ProtocolError || hasMessageAuthenticator dict pkt
       withMa =
         if needMa
           then signMessageAuthenticator dict secret reqAuth pkt
           else pkt
    in signResponse secret reqAuth withMa
+
+-- | Build a signed RFC 7930 §4 @Protocol-Error@ (Code 52) response for an
+-- originating RADIUS request packet.
+--
+-- Attaches @Original-Packet-Code@ (Extended-Attribute-1, @241.4@) set to the
+-- originating request code, @Error-Cause@ (Attr 101) set to the supplied cause
+-- code (e.g., @601@ for @Response-Too-Big@ or @404@ for @Invalid-Request@),
+-- any caller-provided extra AVPs, and all inbound @Proxy-State@ (Attr 33)
+-- attributes echoed in order. Always signs both @Message-Authenticator@ (placed
+-- first) and the RFC 2865 Response Authenticator.
+buildProtocolError ::
+  Dictionary ->
+  SharedSecret ->
+  Packet ->
+  Word32 ->
+  [RawAvp] ->
+  Packet
+buildProtocolError dict secret req errorCause extraAvps =
+  let origCode = fromIntegral (codeToWord8 (pktCode req)) :: Word32
+      origCodeAvps =
+        case lookupByName "Original-Packet-Code" dict of
+          Just def ->
+            case encodeRawDefAvps dict def (putWord32BE origCode) of
+              Right avps -> avps
+              Left _ -> [RawAvp 241 (BS.cons 4 (putWord32BE origCode))]
+          Nothing -> [RawAvp 241 (BS.cons 4 (putWord32BE origCode))]
+      errCauseAvps =
+        case lookupByName "Error-Cause" dict of
+          Just def ->
+            case encodeRawDefAvps dict def (putWord32BE errorCause) of
+              Right avps -> avps
+              Left _ -> [RawAvp 101 (putWord32BE errorCause)]
+          Nothing -> [RawAvp 101 (putWord32BE errorCause)]
+      psCode = resolveProxyStateCode dict
+      echoedPs = [a | a <- pktAvps req, avpType a == psCode]
+      rawPkt =
+        Packet
+          { pktCode = ProtocolError
+          , pktId = pktId req
+          , pktAuthenticator = pktAuthenticator req
+          , pktAvps = origCodeAvps <> errCauseAvps <> extraAvps <> echoedPs
+          }
+   in finalizeResponse dict secret (pktAuthenticator req) True rawPkt
 
 -- Pure Attribute Encryption (encrypt=1, 2, 3)
 

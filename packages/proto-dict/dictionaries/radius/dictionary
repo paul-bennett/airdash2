@@ -24,6 +24,7 @@ $INCLUDE dictionary.rfc6911
 $INCLUDE dictionary.rfc6929
 $INCLUDE dictionary.rfc7155
 $INCLUDE dictionary.rfc7268
+$INCLUDE dictionary.rfc7930
 $INCLUDE dictionary.rfc8044
 $INCLUDE dictionary.rfc8045
 $INCLUDE dictionary.rfc8559

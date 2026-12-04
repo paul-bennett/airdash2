@@ -42,6 +42,7 @@ data-files:
     dictionaries/radius/dictionary.rfc6929
     dictionaries/radius/dictionary.rfc7155
     dictionaries/radius/dictionary.rfc7268
+    dictionaries/radius/dictionary.rfc7930
     dictionaries/radius/dictionary.rfc8044
     dictionaries/radius/dictionary.rfc8045
     dictionaries/radius/dictionary.rfc8559

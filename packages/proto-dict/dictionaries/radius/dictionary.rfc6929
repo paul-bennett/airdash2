@@ -17,7 +17,6 @@ ATTRIBUTE	Extended-Vendor-Specific-6	246.26	evs
 ATTRIBUTE	Frag-Status			241.1	integer
 ATTRIBUTE	Proxy-State-Length		241.2	integer
 ATTRIBUTE	Response-Length			241.3	integer
-ATTRIBUTE	Original-Packet-Code		241.4	integer
 
 VALUE	Frag-Status	Fragmentation-Supported		1
 VALUE	Frag-Status	More-Data-Pending		2
