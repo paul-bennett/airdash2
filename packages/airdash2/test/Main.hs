@@ -35,7 +35,7 @@ import Network.Socket.ByteString qualified as SB
 import Network.TLS qualified as TLS
 import System.Environment (setEnv, unsetEnv)
 import System.FilePath ((</>))
-import System.IO.Temp (withSystemTempDirectory)
+import System.IO.Temp (withSystemTempDirectory, withTempDirectory)
 import System.Process (callProcess)
 import System.Timeout (timeout)
 import Test.Tasty
@@ -5645,8 +5645,10 @@ liveIntegrationTests dict =
           cancel aStuck
 
         -- 4. sdNotify sends readiness/reload/stopping datagrams over AF_UNIX NOTIFY_SOCKET
-        withSystemTempDirectory "airdash-142-sdnotify" $ \tmpDir -> do
-          let sockPath = tmpDir </> "notify.sock"
+        -- Use /tmp with a short prefix/name so the path stays well under macOS's 104-byte sun_path limit.
+        withTempDirectory "/tmp" "ad" $ \tmpDir -> do
+          let sockPath = tmpDir </> "n.sock"
+          assertBool ("Unix socket path must fit within macOS 104-byte sun_path limit, got len=" <> show (length sockPath)) (length sockPath < 104)
           bracket
             (Sock.socket Sock.AF_UNIX Sock.Datagram Sock.defaultProtocol)
             Sock.close
