@@ -153,6 +153,7 @@ data AirdashServer = AirdashServer
   , srvTrafficControl :: !TrafficControl
   , srvInFlight :: !(TVar Int)
   , srvUdpInFlight :: !(TVar Int)
+  , srvListenerStopping :: !(TVar Bool)
   , srvDraining :: !(TVar Bool)
   , srvForceClose :: !(TVar Bool)
   , srvRadSecTls :: !(Map Text (TVar TLS.ServerParams))
@@ -277,6 +278,7 @@ startServerWithDict dict cfg mCustomPolicy runner = do
 
       inFlightVar <- newTVarIO (0 :: Int)
       udpInFlightVar <- newTVarIO (0 :: Int)
+      listenerStoppingVar <- newTVarIO False
       drainingVar <- newTVarIO False
       forceCloseVar <- newTVarIO False
       trafficCtl <- newTrafficControl
@@ -292,7 +294,7 @@ startServerWithDict dict cfg mCustomPolicy runner = do
           tel
           inFlightVar
           udpInFlightVar
-          (drainingVar, forceCloseVar)
+          (listenerStoppingVar, forceCloseVar)
           trafficCtl
           runner
           (cfgListeners cfg)
@@ -323,6 +325,7 @@ startServerWithDict dict cfg mCustomPolicy runner = do
                 , srvTrafficControl = trafficCtl
                 , srvInFlight = inFlightVar
                 , srvUdpInFlight = udpInFlightVar
+                , srvListenerStopping = listenerStoppingVar
                 , srvDraining = drainingVar
                 , srvForceClose = forceCloseVar
                 , srvRadSecTls = radSecTlsMap
@@ -388,13 +391,18 @@ stopServer srv = do
 stopServerWithTimeout :: Int -> AirdashServer -> IO ()
 stopServerWithTimeout drainMs srv = do
   let closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
-  -- Phase 1: Mark server draining and stop admitting new work.
-  -- Close stream listening sockets so no new TCP/RadSec connections are accepted
-  -- (active client sockets stay open to drain), and cancel UDP recv loops while
-  -- keeping UDP sockets open so in-flight datagram handlers can send replies.
-  atomically (writeTVar (srvDraining srv) True)
+  -- Phase 1: Stop admitting new work before advertising draining state.
+  -- Signal listeners to stop accepting (so accept loops exit without backoff
+  -- and idle stream connections begin clean EOF/TLS.bye), close stream
+  -- listening sockets so no new TCP/RadSec connections are accepted (active
+  -- client sockets stay open to drain), cancel UDP recv loops while keeping
+  -- UDP sockets open so in-flight datagram handlers can send replies, and only
+  -- then mark srvDraining = True so isServerDraining strictly implies listeners
+  -- are already closed.
+  atomically (writeTVar (srvListenerStopping srv) True)
   mapM_ closeQuietly (srvStreamSockets srv)
   mapM_ (\w -> cancel w `catch` (\(_ :: SomeException) -> pure ())) (srvUdpWorkers srv)
+  atomically (writeTVar (srvDraining srv) True)
 
   -- Phase 2: Drain in-flight requests, pending mux drainers, delayed rejects,
   -- and active stream connections (flushing replies and sending bounded TLS.bye).

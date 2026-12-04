@@ -794,6 +794,8 @@ data StreamAcquireStep
   = StreamAcquired !(StreamSlot, PacketId, TVar Bool, TMVar (Either Text Packet)) ![StreamSlot]
   | StreamPoolClosed ![StreamSlot]
   | StreamPoolExhausted ![StreamSlot]
+  | StreamDialWaitTimedOut ![StreamSlot]
+  | StreamWaitPendingDial ![StreamSlot]
   | StreamShouldDial !Word64 ![StreamSlot]
 
 acquireSlotAndIdWithTimeout ::
@@ -802,25 +804,42 @@ acquireSlotAndIdWithTimeout ::
   Int ->
   IO (Either Text (StreamSlot, PacketId, TVar Bool, TMVar (Either Text Packet)))
 acquireSlotAndIdWithTimeout pool dialTimeoutMs retriesLeft = mask $ \restore -> do
-  step <- atomically $ do
-    closed <- readTVar (scpClosed pool)
-    ss <- readTVar (scpSlots pool)
-    (alive, dead) <- partitionMAlive ss
-    writeTVar (scpSlots pool) alive
-    if closed
-      then pure (StreamPoolClosed dead)
-      else do
-        mExisting <- tryAllocExisting alive
-        case mExisting of
-          Just lease -> pure (StreamAcquired lease dead)
-          Nothing -> do
-            pending <- readTVar (scpPendingDials pool)
-            if length alive + pending >= scpMaxSlots pool
-              then pure (StreamPoolExhausted dead)
-              else do
-                writeTVar (scpPendingDials pool) (pending + 1)
-                gen <- readTVar (scpGeneration pool)
-                pure (StreamShouldDial gen dead)
+  let tryStep mTimedOutVar = do
+        closed <- readTVar (scpClosed pool)
+        ss <- readTVar (scpSlots pool)
+        (alive, dead) <- partitionMAlive ss
+        writeTVar (scpSlots pool) alive
+        if closed
+          then pure (StreamPoolClosed dead)
+          else do
+            mExisting <- tryAllocExisting alive
+            case mExisting of
+              Just lease -> pure (StreamAcquired lease dead)
+              Nothing -> do
+                pending <- readTVar (scpPendingDials pool)
+                if length alive + pending >= scpMaxSlots pool
+                  then
+                    if pending > 0
+                      then case mTimedOutVar of
+                        Nothing -> pure (StreamWaitPendingDial dead)
+                        Just timedOutVar -> do
+                          timedOut <- readTVar timedOutVar
+                          if timedOut
+                            then pure (StreamDialWaitTimedOut dead)
+                            else retry
+                      else pure (StreamPoolExhausted dead)
+                  else do
+                    writeTVar (scpPendingDials pool) (pending + 1)
+                    gen <- readTVar (scpGeneration pool)
+                    pure (StreamShouldDial gen dead)
+  step0 <- atomically (tryStep Nothing)
+  step <-
+    case step0 of
+      StreamWaitPendingDial dead -> do
+        mapM_ closeStreamSlot dead
+        timedOutVar <- registerDelay (max 50 dialTimeoutMs * 1000)
+        atomically (tryStep (Just timedOutVar))
+      other -> pure other
   case step of
     StreamAcquired lease dead -> do
       mapM_ closeStreamSlot dead
@@ -831,6 +850,12 @@ acquireSlotAndIdWithTimeout pool dialTimeoutMs retriesLeft = mask $ \restore -> 
     StreamPoolExhausted dead -> do
       mapM_ closeStreamSlot dead
       pure (Left ("Stream pool exhausted (max=" <> T.pack (show (scpMaxSlots pool)) <> ")"))
+    StreamDialWaitTimedOut dead -> do
+      mapM_ closeStreamSlot dead
+      pure (Left "Stream dial timed out")
+    StreamWaitPendingDial dead -> do
+      mapM_ closeStreamSlot dead
+      pure (Left "Stream dial timed out")
     StreamShouldDial gen dead -> do
       mapM_ closeStreamSlot dead
       eDialOutcome <-
