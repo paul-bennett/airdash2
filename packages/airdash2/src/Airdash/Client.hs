@@ -32,7 +32,7 @@ module Airdash.Client
   , sendClientRequest
   ) where
 
-import Control.Exception (IOException, SomeException, bracket, catch, onException, try)
+import Control.Exception (IOException, SomeAsyncException, SomeException, bracket, catch, fromException, mask, onException, throwIO, try)
 import Data.Aeson (encode, object, (.=))
 import Data.Bits ((.|.))
 import Data.ByteString (ByteString)
@@ -425,6 +425,23 @@ sendClientRequest dict target policy mFixedId forceMa code pairs onAttempt = do
                 , cerMessageAuthValid = maValid
                 }
 
+trySync :: IO a -> IO (Either SomeException a)
+trySync act = do
+  eRes <- try act
+  case eRes of
+    Left ex ->
+      case fromException @SomeAsyncException ex of
+        Just _ -> throwIO ex
+        Nothing -> pure (Left ex)
+    Right x -> pure (Right x)
+
+catchSync :: IO a -> (SomeException -> IO a) -> IO a
+catchSync act handler =
+  act `catch` \ex ->
+    case fromException @SomeAsyncException ex of
+      Just _ -> throwIO ex
+      Nothing -> handler ex
+
 sendUdpClient ::
   Dictionary ->
   ClientTarget ->
@@ -433,14 +450,16 @@ sendUdpClient ::
   Bool ->
   (Int -> Int -> IO ()) ->
   IO (Either Text (Packet, Packet, Int))
-sendUdpClient dict target policy reqPkt0 forceMa onAttempt = do
-  eDial <- dialUdpHappyEyeballs (ctHost target) (ctPort target) 0
-  case eDial of
-    Left err -> pure (Left err)
-    Right (sock, _) ->
-      bracket (pure sock) (\s -> Sock.close s `catch` (\(_ :: SomeException) -> pure ())) $ \s -> do
-        startNs <- getMonotonicTimeNSec
-        loop s startNs 1 0
+sendUdpClient dict target policy reqPkt0 forceMa onAttempt =
+  bracket
+    (dialUdpHappyEyeballs (ctHost target) (ctPort target) 0)
+    (either (const (pure ())) (\(s, _) -> Sock.close s `catchSync` (\_ -> pure ())))
+    $ \eDial ->
+      case eDial of
+        Left err -> pure (Left err)
+        Right (s, _) -> do
+          startNs <- getMonotonicTimeNSec
+          loop s startNs 1 0
   where
     updateAcct = rpUpdateAcctDelayTime policy && pktCode reqPkt0 == AccountingRequest
     needMa = forceMa || hasMessageAuthenticator dict reqPkt0
@@ -468,9 +487,9 @@ sendUdpClient dict target policy reqPkt0 forceMa onAttempt = do
                          in finalizeRequest dict (ctSecret target) needMa updated
                       else reqPkt0
                   wire = encodePacket sentPkt
-              eSend <- try (SB.sendAll sock wire)
+              eSend <- trySync (SB.sendAll sock wire)
               case eSend of
-                Left (ex :: SomeException) -> pure (Left ("UDP send failed: " <> T.pack (show ex)))
+                Left ex -> pure (Left ("UDP send failed: " <> T.pack (show ex)))
                 Right () -> do
                   deadlineNs <- (+ (fromIntegral waitMs * 1_000_000)) <$> getMonotonicTimeNSec
                   mResp <- recvMatchingUdp sock (ctSecret target) (pktAuthenticator sentPkt) (pktId sentPkt) deadlineNs
@@ -488,9 +507,9 @@ recvMatchingUdp sock secret reqAuth expectedId deadlineNs = go
         then pure (Right Nothing)
         else do
           let remUs = fromIntegral ((deadlineNs - nowNs) `div` 1000) :: Int
-          eRecv <- try (timeout (max 1000 remUs) (SB.recv sock 4096))
+          eRecv <- trySync (timeout (max 1000 remUs) (SB.recv sock 4096))
           case eRecv of
-            Left (ex :: SomeException) -> pure (Left ("UDP recv failed: " <> T.pack (show ex)))
+            Left ex -> pure (Left ("UDP recv failed: " <> T.pack (show ex)))
             Right Nothing -> pure (Right Nothing)
             Right (Just raw) ->
               case decodePacket raw of
@@ -504,15 +523,15 @@ openTcpStream :: ClientTarget -> IO (Either Text ByteStream)
 openTcpStream = openTcpStreamWithTimeout 10000
 
 openTcpStreamWithTimeout :: Int -> ClientTarget -> IO (Either Text ByteStream)
-openTcpStreamWithTimeout connectTimeoutMs target = do
-  eDial <- dialTcpHappyEyeballs connectTimeoutMs (ctHost target) (ctPort target)
+openTcpStreamWithTimeout connectTimeoutMs target = mask $ \restore -> do
+  eDial <- restore (dialTcpHappyEyeballs connectTimeoutMs (ctHost target) (ctPort target))
   case eDial of
     Left err -> pure (Left err)
     Right (sock, _) -> do
-      let closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
-      eBs <- try (socketToByteStream sock (T.pack (ctHost target)) `onException` closeQuietly sock)
+      let closeQuietly s = Sock.close s `catchSync` (\_ -> pure ())
+      eBs <- trySync (socketToByteStream sock (T.pack (ctHost target)) `onException` closeQuietly sock)
       pure $ case eBs of
-        Left (ex :: SomeException) -> Left ("TCP stream setup failed: " <> T.pack (show ex))
+        Left ex -> Left ("TCP stream setup failed: " <> T.pack (show ex))
         Right bs -> Right bs
 
 openRadSecStream :: ClientTarget -> IO (Either Text ByteStream)
@@ -523,17 +542,17 @@ openRadSecStreamWithTimeout connectTimeoutMs target = do
   eParams <- buildClientTlsParams (ctHost target) (ctPort target) (ctTls target)
   case eParams of
     Left err -> pure (Left err)
-    Right tlsParams -> do
-      eDial <- dialTcpHappyEyeballs connectTimeoutMs (ctHost target) (ctPort target)
+    Right tlsParams -> mask $ \restore -> do
+      eDial <- restore (dialTcpHappyEyeballs connectTimeoutMs (ctHost target) (ctPort target))
       case eDial of
         Left err -> pure (Left err)
         Right (sock, _) -> do
-          let closeQuietly s = Sock.close s `catch` (\(_ :: SomeException) -> pure ())
-          eRes <- try $
-            connectRadSecWithTimeout connectTimeoutMs tlsParams sock (T.pack (ctHost target))
+          let closeQuietly s = Sock.close s `catchSync` (\_ -> pure ())
+          eRes <- trySync $
+            restore (connectRadSecWithTimeout connectTimeoutMs tlsParams sock (T.pack (ctHost target)))
               `onException` closeQuietly sock
           pure $ case eRes of
-            Left (ex :: SomeException) -> Left ("RadSec connect failed: " <> T.pack (show ex))
+            Left ex -> Left ("RadSec connect failed: " <> T.pack (show ex))
             Right bs -> Right bs
 
 sendStreamClient ::
@@ -568,20 +587,22 @@ sendStreamClient target policy reqPkt onAttempt openFn = do
                 Left err -> loop startNs (attempt + 1) plannedMs (Just err)
 
     tryOnce waitMs = do
-      mRes <- timeout (max 50 waitMs * 1000) $ do
-        eConn <- openFn target
-        case eConn of
-          Left err -> pure (Left err)
-          Right bs ->
-            bracket (pure bs) (\s -> bsClose s `catch` (\(_ :: SomeException) -> pure ())) $ \s -> do
-              sendFramedRadius s wire
-              eRaw <- recvFramedRadius s
-              case eRaw of
-                Left err -> pure (Left err)
-                Right raw ->
-                  case decodePacket raw of
-                    Left err -> pure (Left ("Invalid RADIUS response: " <> T.pack (show err)))
-                    Right pkt -> pure (Right pkt)
+      mRes <- timeout (max 50 waitMs * 1000) $
+        bracket
+          (openFn target)
+          (either (const (pure ())) (\s -> bsClose s `catchSync` (\_ -> pure ())))
+          $ \eConn ->
+            case eConn of
+              Left err -> pure (Left err)
+              Right s -> do
+                sendFramedRadius s wire
+                eRaw <- recvFramedRadius s
+                case eRaw of
+                  Left err -> pure (Left err)
+                  Right raw ->
+                    case decodePacket raw of
+                      Left err -> pure (Left ("Invalid RADIUS response: " <> T.pack (show err)))
+                      Right pkt -> pure (Right pkt)
       pure $ case mRes of
         Nothing -> Left "Stream request timed out"
         Just res -> res

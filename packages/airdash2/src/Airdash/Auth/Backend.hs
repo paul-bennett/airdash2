@@ -18,6 +18,7 @@ module Airdash.Auth.Backend
   , replaceBackendRegistry
   , unregisterBackend
   , lookupBackend
+  , withBackend
   , closeBackendRegistry
 
     -- * Built-In Backend Drivers
@@ -28,7 +29,8 @@ module Airdash.Auth.Backend
   ) where
 
 import Control.Concurrent.STM
-import Control.Exception (SomeException, catch, displayException, fromException, try)
+import Control.Exception (SomeAsyncException, SomeException, catch, displayException, finally, fromException, mask, mask_, throwIO, try)
+import Control.Monad (when)
 import Data.Aeson (FromJSON (..), decode, encode, object, withObject, (.!=), (.:), (.:?), (.=))
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
@@ -58,54 +60,120 @@ data AuthBackendDriver = AuthBackendDriver
   , abdClose :: IO ()
   }
 
+data BackendEntry = BackendEntry
+  { beDriver :: !AuthBackendDriver
+  , beActive :: !(TVar Int)
+  , beRetired :: !(TVar Bool)
+  }
+
+mkBackendEntry :: AuthBackendDriver -> IO BackendEntry
+mkBackendEntry drv = BackendEntry drv <$> newTVarIO 0 <*> newTVarIO False
+
+trySync :: IO a -> IO (Either SomeException a)
+trySync act = do
+  eRes <- try act
+  case eRes of
+    Left ex ->
+      case fromException @SomeAsyncException ex of
+        Just _ -> throwIO ex
+        Nothing -> pure (Left ex)
+    Right x -> pure (Right x)
+
+catchSync :: IO a -> (SomeException -> IO a) -> IO a
+catchSync act handler =
+  act `catch` \ex ->
+    case fromException @SomeAsyncException ex of
+      Just _ -> throwIO ex
+      Nothing -> handler ex
+
+retireBackendEntry :: BackendEntry -> IO ()
+retireBackendEntry entry = do
+  closeNow <- atomically $ do
+    already <- readTVar (beRetired entry)
+    if already
+      then pure False
+      else do
+        writeTVar (beRetired entry) True
+        act <- readTVar (beActive entry)
+        pure (act == 0)
+  when closeNow $
+    abdClose (beDriver entry) `catchSync` (\_ -> pure ())
+
 -- | Thread-safe STM registry mapping 't:BackendId' values to live 't:AuthBackendDriver' instances.
-newtype BackendRegistry = BackendRegistry (TVar (Map BackendId AuthBackendDriver))
+newtype BackendRegistry = BackendRegistry (TVar (Map BackendId BackendEntry))
 
 -- | Create an empty 't:BackendRegistry'.
 newBackendRegistry :: IO BackendRegistry
 newBackendRegistry = BackendRegistry <$> newTVarIO Map.empty
 
 -- | Register or replace an 't:AuthBackendDriver' under the given 't:BackendId',
--- closing any previously registered driver for the same ID.
+-- retiring any previously registered driver for the same ID once in-flight calls drain.
 registerBackend :: BackendRegistry -> BackendId -> AuthBackendDriver -> IO ()
-registerBackend (BackendRegistry var) bid drv = do
+registerBackend (BackendRegistry var) bid drv = mask_ $ do
+  entry <- mkBackendEntry drv
   mOld <- atomically $ do
     m <- readTVar var
-    writeTVar var (Map.insert bid drv m)
+    writeTVar var (Map.insert bid entry m)
     pure (Map.lookup bid m)
-  maybe (pure ()) (\old -> abdClose old `catch` (\(_ :: SomeException) -> pure ())) mOld
+  maybe (pure ()) retireBackendEntry mOld
 
 -- | Atomically replace the entire 't:BackendRegistry' contents with a freshly built
--- map of drivers and close every replaced or removed driver afterward.
+-- map of drivers and retire every replaced or removed driver afterward.
 replaceBackendRegistry :: BackendRegistry -> Map BackendId AuthBackendDriver -> IO ()
-replaceBackendRegistry (BackendRegistry var) newMap = do
-  oldDrvs <- atomically $ do
+replaceBackendRegistry (BackendRegistry var) newMap = mask_ $ do
+  entries <- traverse mkBackendEntry newMap
+  oldEntries <- atomically $ do
     old <- readTVar var
-    writeTVar var newMap
+    writeTVar var entries
     pure (Map.elems old)
-  mapM_ (\d -> abdClose d `catch` (\(_ :: SomeException) -> pure ())) oldDrvs
+  mapM_ retireBackendEntry oldEntries
 
--- | Remove a backend from the registry and invoke its 'abdClose' hook if present.
+-- | Remove a backend from the registry and retire its 'abdClose' hook once in-flight calls drain.
 unregisterBackend :: BackendRegistry -> BackendId -> IO ()
-unregisterBackend (BackendRegistry var) bid = do
+unregisterBackend (BackendRegistry var) bid = mask_ $ do
   mOld <- atomically $ do
     m <- readTVar var
     writeTVar var (Map.delete bid m)
     pure (Map.lookup bid m)
-  maybe (pure ()) (\old -> abdClose old `catch` (\(_ :: SomeException) -> pure ())) mOld
+  maybe (pure ()) retireBackendEntry mOld
 
 -- | Look up a registered 't:AuthBackendDriver' by 't:BackendId'.
 lookupBackend :: BackendRegistry -> BackendId -> IO (Maybe AuthBackendDriver)
-lookupBackend (BackendRegistry var) bid = Map.lookup bid <$> readTVarIO var
+lookupBackend (BackendRegistry var) bid = fmap beDriver . Map.lookup bid <$> readTVarIO var
 
--- | Clear the registry and close all currently registered backend drivers.
+-- | Run an action with a registered 't:AuthBackendDriver' while holding an active
+-- reference count so concurrent reloads/shutdowns defer 'abdClose' until the call completes.
+withBackend :: BackendRegistry -> BackendId -> (AuthBackendDriver -> IO a) -> IO (Maybe a)
+withBackend (BackendRegistry var) bid action = mask $ \restore -> do
+  mEntry <- atomically $ do
+    m <- readTVar var
+    case Map.lookup bid m of
+      Nothing -> pure Nothing
+      Just entry -> do
+        modifyTVar' (beActive entry) (+ 1)
+        pure (Just entry)
+  case mEntry of
+    Nothing -> pure Nothing
+    Just entry ->
+      (Just <$> restore (action (beDriver entry)))
+        `finally` do
+          shouldClose <- atomically $ do
+            cur <- readTVar (beActive entry)
+            let next = max 0 (cur - 1)
+            writeTVar (beActive entry) next
+            retired <- readTVar (beRetired entry)
+            pure (retired && next == 0)
+          when shouldClose $
+            abdClose (beDriver entry) `catchSync` (\_ -> pure ())
+
+-- | Clear the registry and retire all currently registered backend drivers.
 closeBackendRegistry :: BackendRegistry -> IO ()
-closeBackendRegistry (BackendRegistry var) = do
-  drvs <- atomically $ do
+closeBackendRegistry (BackendRegistry var) = mask_ $ do
+  entries <- atomically $ do
     m <- readTVar var
     writeTVar var Map.empty
     pure (Map.elems m)
-  mapM_ (\d -> abdClose d `catch` (\(_ :: SomeException) -> pure ())) drvs
+  mapM_ retireBackendEntry entries
 
 -- | Simple in-memory backend backed by an immutable or TVar user map.
 newInMemoryAuthBackend :: Map Text UserRecord -> AuthBackendDriver
@@ -134,9 +202,9 @@ instance FromJSON UserFileDoc where
 -- | Load a YAML or JSON user database file into an in-memory 't:AuthBackendDriver'.
 newFileAuthBackend :: FilePath -> IO (Either Text AuthBackendDriver)
 newFileAuthBackend path = do
-  eBytes <- try (BS.readFile path)
+  eBytes <- trySync (BS.readFile path)
   case eBytes of
-    Left (ex :: SomeException) ->
+    Left ex ->
       pure (Left ("Failed to read auth file " <> T.pack path <> ": " <> T.pack (show ex)))
     Right bs ->
       case Yaml.decodeEither' bs of
@@ -240,13 +308,13 @@ newRestAuthBackend cfg = do
 
       execBounded req = do
         eTimed <-
-          try $
+          trySync $
             timeout timeoutUs $
               withResponse req mgr $ \resp -> do
                 eBody <- readBodyBounded maxRestResponseBytes (responseBody resp)
                 pure (statusCode (responseStatus resp), eBody)
         case eTimed of
-          Left (ex :: SomeException) -> pure (Left (sanitizeRestException ex))
+          Left ex -> pure (Left (sanitizeRestException ex))
           Right Nothing -> pure (Left "request timed out")
           Right (Just res) -> pure (Right res)
 
@@ -256,8 +324,8 @@ newRestAuthBackend cfg = do
         | otherwise = do
             let encodedUser = percentEncodePathSegment uname
                 url = T.unpack (baseUrl <> "/users/" <> encodedUser)
-            eRes <- try (parseRequest url) >>= \case
-              Left (ex :: SomeException) -> pure (Left (sanitizeRestException ex))
+            eRes <- trySync (parseRequest url) >>= \case
+              Left ex -> pure (Left (sanitizeRestException ex))
               Right req0 ->
                 execBounded
                   req0
@@ -303,8 +371,8 @@ newRestAuthBackend cfg = do
         case ePayload of
           Left outcome -> pure (Right outcome)
           Right payload -> do
-            eRes <- try (parseRequest url) >>= \case
-              Left (ex :: SomeException) -> pure (Left (sanitizeRestException ex))
+            eRes <- trySync (parseRequest url) >>= \case
+              Left ex -> pure (Left (sanitizeRestException ex))
               Right req0 ->
                 execBounded
                   req0
@@ -329,8 +397,8 @@ newRestAuthBackend cfg = do
       doQueryAttrs key params = do
         let url = T.unpack (baseUrl <> "/attrs")
             payload = object ["key" .= key, "params" .= Map.fromList params]
-        eRes <- try (parseRequest url) >>= \case
-          Left (ex :: SomeException) -> pure (Left (sanitizeRestException ex))
+        eRes <- trySync (parseRequest url) >>= \case
+          Left ex -> pure (Left (sanitizeRestException ex))
           Right req0 ->
             execBounded
               req0
