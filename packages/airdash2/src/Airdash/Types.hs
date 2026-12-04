@@ -63,24 +63,23 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Word (Word8)
-import GHC.Generics (Generic)
 import Network.Radius'.Types
 import Network.Radius'.Wire (maxPacketLength, maxStreamPacketLength)
 import Airdash.Retransmit (RetransmitPolicy (..), legacyRetriesPolicy)
 
 -- | Unique logical identifier for a configured upstream RADIUS target.
 newtype TargetId = TargetId {unTargetId :: Text}
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
   deriving newtype (Hashable, FromJSON, ToJSON)
 
 -- | Unique logical identifier for a configured RADIUS client (NAS).
 newtype ClientId = ClientId {unClientId :: Text}
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
   deriving newtype (Hashable, FromJSON, ToJSON)
 
 -- | Unique logical identifier for a registered local/external authentication backend.
 newtype BackendId = BackendId {unBackendId :: Text}
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
   deriving newtype (Hashable, FromJSON, ToJSON)
 
 -- | Remote network peer address (IP literal or hostname and port).
@@ -88,14 +87,14 @@ data PeerAddr = PeerAddr
   { paHost :: !Text
   , paPort :: !Int
   }
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
 
 -- | Transport protocol used by a listener or upstream target.
 data TransportKind
   = TransportUDP
   | TransportTCP
   | TransportRadSec
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
 
 instance FromJSON TransportKind where
   parseJSON = withText "TransportKind" $ \t ->
@@ -117,7 +116,7 @@ data ListenerRole
   | RoleAcct
   | RoleCoA
   | RoleRadSec
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
 
 instance FromJSON ListenerRole where
   parseJSON = withText "ListenerRole" $ \t ->
@@ -144,7 +143,7 @@ data OcspFailMode
   -- ^ Allow the TLS handshake on OCSP responder network/timeout errors (default).
   | OcspHardFail
   -- ^ Reject the TLS handshake on OCSP responder network/timeout errors.
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
 
 instance FromJSON OcspFailMode where
   parseJSON = withText "OcspFailMode" $ \t ->
@@ -164,7 +163,7 @@ data TlsMinVersion
   -- ^ Allow TLS 1.3 and TLS 1.2 (RFC 9325 baseline; default).
   | TlsMin13
   -- ^ Require TLS 1.3 or later only (strict BCP 195 / RFC 9765 RADIUS/1.1).
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
 
 instance FromJSON TlsMinVersion where
   parseJSON = withText "TlsMinVersion" $ \t ->
@@ -212,7 +211,7 @@ data TlsConfig = TlsConfig
   , tlsMinVersion :: !TlsMinVersion
   -- ^ Minimum TLS protocol version per RFC 9325 (@\"1.2\"@ default, or @\"1.3\"@ strict).
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 -- | Default 't:TlsConfig' (mTLS client cert required on servers, strict verification,
 -- TLS 1.2+ minimum per RFC 9325, @[\"radius/1.0\"]@ ALPN offered without requiring ALPN,
@@ -267,7 +266,7 @@ data HealthCheckConfig = HealthCheckConfig
   , hcCircuitOpenMs :: !Int
   -- ^ Cooldown in milliseconds before a passively tripped circuit enters half-open recovery (default @10000@ ms).
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 -- | Default 't:HealthCheckConfig' (active probes disabled, 5 s interval, 2 s timeout, 3 failures to mark dead, 2 successes to revive, passive circuit breaker disabled with 10 s open window).
 defaultHealthCheckConfig :: HealthCheckConfig
@@ -339,7 +338,7 @@ data SecurityConfig = SecurityConfig
   , secFipsMode :: !Bool
   -- ^ RFC 9765 zero-MD5 FIPS 140-3 mode: forbids UDP/TCP/RADIUS-1.0, requires TLS 1.3 + @require_alpn: true@ + @alpn_protocols: [\"radius/1.1\"]@ on all listeners and upstreams, and rejects local CHAP-MD5 authentication (default @False@).
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 -- | Default 't:SecurityConfig' with Blast-RADIUS proxy-state protection, CoA replay window, and DoS caps enabled.
 defaultSecurityConfig :: SecurityConfig
@@ -466,7 +465,7 @@ data CertMatchConfig = CertMatchConfig
   -- ^ SHA-256 fingerprints of the DER-encoded leaf certificate (case-insensitive hex,
   -- optional colons or @\"sha256:\"@ prefix).
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 -- | Empty 't:CertMatchConfig' with no identity constraints configured.
 emptyCertMatchConfig :: CertMatchConfig
@@ -525,7 +524,7 @@ data ClientDef = ClientDef
   , cdReverseCoa :: !Bool
   -- ^ @draft-ietf-radext-reverse-coa-08@: allow sending server-initiated @CoA-Request@ / @Disconnect-Request@ backwards over accepted RadSec TLS connections from this client (default @False@).
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 instance FromJSON ClientDef where
   parseJSON = withObject "ClientDef" $ \o -> do
@@ -592,7 +591,7 @@ data UpstreamDef = UpstreamDef
   , udReverseCoa :: !Bool
   -- ^ @draft-ietf-radext-reverse-coa-08@: accept upstream-initiated reverse @CoA-Request@ / @Disconnect-Request@ frames arriving over this RadSec client pool (RadSec only; default @False@).
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 instance FromJSON UpstreamDef where
   parseJSON = withObject "UpstreamDef" $ \o -> do
@@ -661,7 +660,7 @@ data IncomingRequest = IncomingRequest
   , irRole :: !ListenerRole
   , irPacket :: !Packet
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 -- | Authenticated request metadata exposed to @RadiusM@ policies.
 data RequestContext = RequestContext
@@ -674,13 +673,13 @@ data RequestContext = RequestContext
   , rcFipsMode :: !Bool
   -- ^ @True@ when @security.fips_mode@ is active (forbidding local CHAP-MD5).
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 -- | Result of forwarding a request to a single upstream target (response + latency in ms, or error).
 data UpstreamOutcome
   = OutcomeOk !TargetId !Packet !Double
   | OutcomeErr !TargetId !Text
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 -- | Structured log severity level for telemetry emission.
 data LogLevel
@@ -688,7 +687,7 @@ data LogLevel
   | LogInfo
   | LogWarn
   | LogError
-  deriving stock (Eq, Ord, Show, Enum, Bounded, Generic)
+  deriving stock (Eq, Ord, Show, Enum, Bounded)
 
 -- | Attribute merging strategy for multi-target responses.
 data AttrMergePolicy
@@ -727,7 +726,7 @@ data PostDecisionMode
   = CancelRemaining
   | DrainInBackground !Int
   -- ^ Bounded concurrency limit for background shadow drainers.
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 -- | Incremental streaming state fed to 'ResponsePolicy'.
 data FanOutState = FanOutState
@@ -736,7 +735,7 @@ data FanOutState = FanOutState
   , fosErrors :: ![(TargetId, Text)]
   , fosCompleted :: !Bool
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 -- | Full multiplexing dispatch plan.
 data MuxPlan = MuxPlan
@@ -764,7 +763,7 @@ data TargetHealth
   = TargetHealthy
   | TargetZombie !Int
   | TargetDead
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
 
 -- | Return 'True' for positive RADIUS response codes ('AccessAccept', 'AccountingResponse', 'DisconnectAck', 'CoAAck').
 isPositiveResponse :: PacketCode -> Bool
@@ -786,7 +785,7 @@ data UserRecord = UserRecord
   , urReplyAttrs :: !(Map Text Text)
   -- ^ Authorization reply attributes (resolved via 't:Network.ProtoDict.Types.Dictionary').
   }
-  deriving stock (Eq, Generic)
+  deriving stock (Eq)
 
 instance Show UserRecord where
   show u =
@@ -830,7 +829,7 @@ data ExternalAuthCheck
   | CheckChapChallenge !Text !Word8 !ByteString !ByteString
   -- ^ username, chapId, chapResponse (16 bytes), chapChallenge (16 bytes)
   | CheckCustom !Text ![(Text, Text)]
-  deriving stock (Eq, Generic)
+  deriving stock (Eq)
 
 instance Show ExternalAuthCheck where
   show (CheckPapPassword u _) = "CheckPapPassword " <> show u <> " <redacted>"
@@ -845,7 +844,7 @@ data AuthOutcome
   -- ^ Accepted with optional reply attributes to include in Access-Accept.
   | AuthRejected !(Maybe Text)
   -- ^ Rejected with optional Reply-Message reason.
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 -- | How a local authentication route verifies credentials against a backend.
 data AuthMode
@@ -853,7 +852,7 @@ data AuthMode
   -- ^ Fetch 't:UserRecord' via @LookupUser@ and verify PAP/CHAP purely in Haskell.
   | AuthModeExternalVerify
   -- ^ Delegate verification via @VerifyExternal@ (e.g., LDAP simple bind or REST /verify).
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
 
 instance FromJSON AuthMode where
   parseJSON = withText "AuthMode" $ \t ->

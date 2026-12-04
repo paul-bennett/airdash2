@@ -61,7 +61,7 @@ data TcpRaceState
   | RaceWon !(Socket, AddrInfo)
   | RaceClosed
 
--- | Interleave resolved 'AddrInfo' entries by address family per RFC 8305 §4,
+-- | Interleave resolved 't:AddrInfo' entries by address family per RFC 8305 §4,
 -- preferring IPv6 first (@AF_INET6@, @AF_INET@, @AF_INET6@, ...), preserving
 -- relative order within each family and appending any other families at the end.
 interleaveAddrInfos :: [AddrInfo] -> [AddrInfo]
@@ -84,7 +84,7 @@ interleaveAddrInfosWithPreference preferIpv6 addrs =
 -- | Resolve a TCP host/port and connect using RFC 8305 Happy Eyeballs with
 -- 'defaultConnectionAttemptDelayMs' (250 ms) and the given total timeout in
 -- milliseconds (@<= 0@ disables the total timeout). Returns the winning
--- connected 'Socket' (with @TCP_NODELAY@ enabled) and its 'AddrInfo'.
+-- connected 'Socket' (with @TCP_NODELAY@ enabled) and its 't:AddrInfo'.
 dialTcpHappyEyeballs :: Int -> String -> Int -> IO (Either Text (Socket, AddrInfo))
 dialTcpHappyEyeballs totalTimeoutMs =
   dialTcpHappyEyeballsWithDelay totalTimeoutMs defaultConnectionAttemptDelayMs
@@ -103,7 +103,7 @@ dialTcpHappyEyeballsWithDelay totalTimeoutMs attemptDelayMs host port = do
     Right addrs ->
       dialTcpAddrsHappyEyeballs totalTimeoutMs attemptDelayMs (interleaveAddrInfos addrs)
 
--- | Race TCP connections across an already-ordered list of 'AddrInfo' targets
+-- | Race TCP connections across an already-ordered list of 't:AddrInfo' targets
 -- per RFC 8305 §5: starts the first attempt immediately, advances to the next
 -- target after @attemptDelayMs@ or immediately upon fast connection failure,
 -- returns the first connected 'Socket' (with @TCP_NODELAY@ set), and cancels
@@ -236,7 +236,7 @@ dialTcpAddrsHappyEyeballs totalTimeoutMs attemptDelayMs addrs = do
 -- | Resolve a UDP host/port, interleave resolved addresses per RFC 8305 §4,
 -- rotate by @rotationOffset@ (allowing retries/re-opens to cycle across
 -- multiple VIPs), and return the first successfully opened and connected UDP
--- 'Socket' and its 'AddrInfo'.
+-- 'Socket' and its 't:AddrInfo'.
 dialUdpHappyEyeballs :: String -> Int -> Int -> IO (Either Text (Socket, AddrInfo))
 dialUdpHappyEyeballs host port rotOffset = do
   let hints = Sock.defaultHints {addrSocketType = Datagram}
@@ -249,7 +249,7 @@ dialUdpHappyEyeballs host port rotOffset = do
     Right addrs ->
       dialUdpAddrsFallback rotOffset (interleaveAddrInfos addrs)
 
--- | Rotate an ordered list of UDP 'AddrInfo' targets by @rotationOffset@ and
+-- | Rotate an ordered list of UDP 't:AddrInfo' targets by @rotationOffset@ and
 -- return the first 'Socket' that opens and connects cleanly, closing any failed
 -- socket attempts without leaking descriptors.
 dialUdpAddrsFallback :: Int -> [AddrInfo] -> IO (Either Text (Socket, AddrInfo))

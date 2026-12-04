@@ -42,7 +42,6 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Word (Word8)
 import Data.Yaml qualified as Yaml
-import GHC.Generics (Generic)
 import Network.HTTP.Client
 import Network.HTTP.Types.Header (hContentType)
 import Network.HTTP.Types.Status (statusCode)
@@ -223,7 +222,7 @@ data RestBackendConfig = RestBackendConfig
   , rbcTls :: !(Maybe TlsConfig)
   -- ^ Optional TLS/mTLS settings (custom CA, client certificate, SNI override) for @https://@ endpoints.
   }
-  deriving stock (Eq, Generic)
+  deriving stock (Eq)
 
 instance Show RestBackendConfig where
   show cfg =

@@ -60,7 +60,6 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Word (Word16, Word32, Word64, Word8)
-import GHC.Generics (Generic)
 import Network.ProtoDict.Types (AttrDef, AttrOid, EncryptMethod)
 import Numeric (readHex)
 
@@ -82,7 +81,7 @@ data PacketCode
   | CoANak -- ^ 45 (RFC 5176)
   | ProtocolError -- ^ 52 (RFC 7930)
   | UnknownCode !Word8 -- ^ Unrecognized or experimental wire code
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
 
 -- | Convert a 'PacketCode' to its 1-octet wire value.
 codeToWord8 :: PacketCode -> Word8
@@ -167,14 +166,14 @@ data RadiusProtocolVersion
   -- ^ Classic RADIUS/1.0 (RFC 2865 / RFC 6613 / RFC 6614; 8-bit ID, MD5 authenticators, @radius/1.0@ ALPN).
   | Radius11
   -- ^ Modern RADIUS/1.1 over TLS 1.3 (RFC 9765; 16-byte opaque Token, zero MD5, @radius/1.1@ ALPN).
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
 
 -- | 1-octet RADIUS packet identifier (@0..255@) used to correlate requests and responses.
 type PacketId = Word8
 
 -- | 16-octet RADIUS Request or Response Authenticator (or RFC 9765 16-byte Token).
 newtype Authenticator = Authenticator {unAuthenticator :: ByteString}
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
 
 -- | RFC 9765 §4.1 16-octet opaque packet correlation Token (occupies the 16-byte
 -- header slot previously used by the RADIUS/1.0 Authenticator).
@@ -192,7 +191,7 @@ mkAuthenticator bs
 
 -- | RADIUS shared secret with redacted 'Show' instance to prevent accidental log leaks.
 newtype SharedSecret = SharedSecret {unSharedSecret :: ByteString}
-  deriving stock (Eq, Ord, Generic)
+  deriving stock (Eq, Ord)
 
 instance Show SharedSecret where
   show _ = "SharedSecret <redacted>"
@@ -205,7 +204,7 @@ data RawAvp = RawAvp
   { avpType :: !Word8
   , avpValue :: !ByteString
   }
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
 
 -- | Lossless RADIUS packet preserving raw AVP ordering and unknown attributes.
 data Packet = Packet
@@ -214,45 +213,45 @@ data Packet = Packet
   , pktAuthenticator :: !Authenticator
   , pktAvps :: ![RawAvp]
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 -- RFC 8044 typed network & structured values
 
 -- | IPv4 address stored as a host-order 'Word32' (RFC 8044 §3.8).
 newtype IPv4 = IPv4 {unIPv4 :: Word32}
-  deriving stock (Eq, Ord, Generic)
+  deriving stock (Eq, Ord)
 
 instance Show IPv4 where
   show (IPv4 w) = T.unpack (formatIPv4 w)
 
 -- | IPv6 address stored as a 16-octet big-endian 'ByteString' (RFC 8044 §3.9).
 newtype IPv6 = IPv6 {unIPv6 :: ByteString}
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
 
 -- | IPv4 CIDR prefix pairing a prefix bit length with an 't:IPv4' address (RFC 8044 §3.11).
 data IPv4Prefix = IPv4Prefix
   { ip4PrefixLen :: !Word8
   , ip4PrefixAddr :: !IPv4
   }
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
 
 -- | IPv6 CIDR prefix pairing a prefix bit length with up to 16 prefix octets (RFC 8044 §3.12).
 data IPv6Prefix = IPv6Prefix
   { ip6PrefixLen :: !Word8
   , ip6PrefixBytes :: !ByteString
   }
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
 
 -- | 6-octet IEEE 802 MAC address (RFC 8044 @ether@).
 newtype MacAddr = MacAddr {unMacAddr :: ByteString}
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
 
 -- | RFC 6929 TLV child entry (supports recursive nesting).
 data TlvEntry = TlvEntry
   { tlvType :: !Word8
   , tlvValue :: !ByteString
   }
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
 
 -- | Typed RADIUS attribute value aligned with RFC 8044 & RFC 2868 tags.
 data AttrValue
@@ -272,13 +271,13 @@ data AttrValue
   | ValTime !Word32
   | ValTlv ![TlvEntry]
   | ValTagged !Word8 !AttrValue
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
 
 -- | A decoded attribute paired with its dictionary definition (or preserved raw).
 data DecodedAvp
   = DecodedKnown !AttrDef !AttrValue
   | DecodedUnknown !RawAvp
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 -- | Construct an 't:IPv4' address from four dotted-quad octets @(a, b, c, d)@.
 ipv4FromOctets :: Word8 -> Word8 -> Word8 -> Word8 -> IPv4

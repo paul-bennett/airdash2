@@ -17,8 +17,10 @@ module Airdash.Mux.Dedup
   , newDedupCache
   , checkAndRegister
   , checkAndRegisterWithToken
+  , checkAndRegisterWithTokenTtl
   , completeDedup
   , completeDedupWithToken
+  , completeDedupWithTokenTtl
   , cancelDedup
   , cancelDedupWithToken
   , sweepDedup
@@ -41,10 +43,12 @@ import Data.Vector (Vector)
 import Data.Vector qualified as V
 import Data.Word (Word64, Word8)
 import GHC.Clock (getMonotonicTimeNSec)
-import GHC.Generics (Generic)
 
 -- | RFC 5080 §2.2.2 duplicate-detection 5-tuple:
 -- @(source IP, source port, packet code, packet identifier, request authenticator)@.
+-- For RFC 5176 CoA/Disconnect replay protection, 'dkClientAddr' carries the
+-- logical @ClientId@ and 'dkClientPort' is fixed at @0@ so
+-- replays from alternate source ports still match.
 data DedupKey = DedupKey
   { dkClientAddr :: !Text
   , dkClientPort :: !Int
@@ -52,9 +56,16 @@ data DedupKey = DedupKey
   , dkPacketId :: !Word8
   , dkAuthenticator :: !ByteString
   }
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
 
-instance Hashable DedupKey
+instance Hashable DedupKey where
+  hashWithSalt s (DedupKey addr port code pid auth) =
+    s
+      `hashWithSalt` addr
+      `hashWithSalt` port
+      `hashWithSalt` code
+      `hashWithSalt` pid
+      `hashWithSalt` auth
 
 -- | Unique ownership token returned when registering a new in-flight dedup slot,
 -- ensuring late 'cancelDedupWithToken' / 'completeDedupWithToken' calls cannot
@@ -128,9 +139,19 @@ checkAndRegister cache key = fst <$> checkAndRegisterWithToken cache key
 -- | Atomically look up a 't:DedupKey' and, if unseen or expired, register an in-flight entry
 -- returning both 't:DedupLookup' and a unique ownership 't:DedupToken' when 'DedupNew'.
 checkAndRegisterWithToken :: DedupCache -> DedupKey -> IO (DedupLookup, Maybe DedupToken)
-checkAndRegisterWithToken cache key = do
+checkAndRegisterWithToken cache = checkAndRegisterWithTokenNs cache (dcTtlNs cache)
+
+-- | Like 'checkAndRegisterWithToken', overriding the entry retention TTL in seconds
+-- (clamped to at least 1 second). Used for RFC 5176 CoA/Disconnect replay protection
+-- so retention always spans at least @2 * coa_replay_window_seconds@.
+checkAndRegisterWithTokenTtl :: DedupCache -> Int -> DedupKey -> IO (DedupLookup, Maybe DedupToken)
+checkAndRegisterWithTokenTtl cache ttlSec =
+  checkAndRegisterWithTokenNs cache (fromIntegral (max 1 ttlSec) * 1_000_000_000)
+
+checkAndRegisterWithTokenNs :: DedupCache -> Word64 -> DedupKey -> IO (DedupLookup, Maybe DedupToken)
+checkAndRegisterWithTokenNs cache ttlNs key = do
   now <- getMonotonicTimeNSec
-  let expAt = now + dcTtlNs cache
+  let expAt = now + ttlNs
       cap = dcMaxPerShard cache
       var = shardFor cache key
   atomically $ do
@@ -181,9 +202,18 @@ completeDedup cache key replyBytes = do
 -- | Like 'completeDedup', but only updates the entry if it still belongs to the given 't:DedupToken',
 -- preventing a stale worker (e.g. after 'flushDedup' on hot-reload or expiry) from re-inserting an obsolete reply.
 completeDedupWithToken :: DedupCache -> DedupKey -> DedupToken -> ByteString -> IO ()
-completeDedupWithToken cache key (DedupToken tok) replyBytes = do
+completeDedupWithToken cache = completeDedupWithTokenNs cache (dcTtlNs cache)
+
+-- | Like 'completeDedupWithToken', overriding the completed entry's retention TTL in seconds
+-- (clamped to at least 1 second).
+completeDedupWithTokenTtl :: DedupCache -> Int -> DedupKey -> DedupToken -> ByteString -> IO ()
+completeDedupWithTokenTtl cache ttlSec =
+  completeDedupWithTokenNs cache (fromIntegral (max 1 ttlSec) * 1_000_000_000)
+
+completeDedupWithTokenNs :: DedupCache -> Word64 -> DedupKey -> DedupToken -> ByteString -> IO ()
+completeDedupWithTokenNs cache ttlNs key (DedupToken tok) replyBytes = do
   now <- getMonotonicTimeNSec
-  let expAt = now + dcTtlNs cache
+  let expAt = now + ttlNs
       cap = dcMaxPerShard cache
   atomically $ modifyTVar' (shardFor cache key) $ \sh0 ->
     case Map.lookup key (dsByKey sh0) of
@@ -213,7 +243,7 @@ insertCompleted key replyBytes expAt cap sh0 =
         }
 
 -- | Remove an in-flight entry on error or drop so subsequent retries are not suppressed.
--- Never removes a 'DedupCompleted' cached reply.
+-- Never removes a @DedupCompleted@ cached reply.
 cancelDedup :: DedupCache -> DedupKey -> IO ()
 cancelDedup cache key =
   atomically $ modifyTVar' (shardFor cache key) $ \sh ->

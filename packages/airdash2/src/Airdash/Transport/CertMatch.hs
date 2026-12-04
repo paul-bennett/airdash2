@@ -217,11 +217,11 @@ certMatchesConfig cm signedCert
 --
 -- Semantics:
 --
---   * 'ClientDef's with 'cdCertMatch' = @Just _@ **never** match UDP, TCP, or
+--   * 't:ClientDef's with 'cdCertMatch' = @Just _@ **never** match UDP, TCP, or
 --     unauthenticated RadSec peers without a client certificate.
 --   * On 'TransportRadSec' with a verified leaf certificate, cert-specific
---     'ClientDef's are checked first (requiring **both** @addrMatch@ and
---     'certMatchesConfig'), falling back to IP-only 'ClientDef's (@cdCertMatch
+--     't:ClientDef's are checked first (requiring **both** @addrMatch@ and
+--     'certMatchesConfig'), falling back to IP-only 't:ClientDef's (@cdCertMatch
 --     = Nothing@) in declaration order.
 matchClientCertWith ::
   (Text -> Text -> Bool) ->

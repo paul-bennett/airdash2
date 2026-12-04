@@ -72,7 +72,6 @@ import Data.Text.Encoding qualified as TE
 import Data.Word (Word32, Word64)
 import Data.X509 qualified as X509
 import Data.Yaml qualified as Yaml
-import GHC.Generics (Generic)
 import Network.ProtoDict
 import Network.Radius'.Types (IPv4 (..), PacketCode (..), SharedSecret (..), ipv6ToWord64Pair, parseIPv4, parseIPv6, word8ToCode)
 import Network.Radius'.Wire (maxPacketLength, maxStreamPacketLength)
@@ -88,7 +87,7 @@ import Airdash.Types
 data BackendConfig
   = BackendFile !BackendId !FilePath
   | BackendRest !BackendId !RestBackendConfig
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 backendConfigId :: BackendConfig -> BackendId
 backendConfigId (BackendFile bid _) = bid
@@ -125,7 +124,7 @@ data AirdashConfig = AirdashConfig
   , cfgSecurity :: !SecurityConfig
   , cfgTelemetry :: !TelemetryConfig
   }
-  deriving stock (Eq, Generic)
+  deriving stock (Eq)
 
 instance Show AirdashConfig where
   show cfg =
@@ -192,7 +191,7 @@ data ListenerConfig = ListenerConfig
   , lcMaxPacketLength :: !(Maybe Int)
   -- ^ Optional RFC 7930 maximum packet length override in octets for TCP/RadSec listeners (@4096..65535@; @Nothing@ inherits @security.max_stream_packet_length@). UDP is always locked at @4096@.
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 instance FromJSON ListenerConfig where
   parseJSON = withObject "ListenerConfig" $ \o ->
@@ -224,7 +223,7 @@ data RouteMatchConfig = RouteMatchConfig
   , rmAttrPresent :: ![Text]
   , rmAttrEquals :: !(Map Text Text)
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 instance FromJSON RouteMatchConfig where
   parseJSON = withObject "RouteMatchConfig" $ \o ->
@@ -242,7 +241,7 @@ data AttrMutation = AttrMutation
   , amAttr :: !Text
   , amValue :: !(Maybe Text)
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 instance FromJSON AttrMutation where
   parseJSON = withObject "AttrMutation" $ \o -> do
@@ -267,7 +266,7 @@ data ResponsePolicyConfig
   | RpcFirstResponse
   | RpcFirstAccept
   | RpcAllAccept
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 instance FromJSON ResponsePolicyConfig where
   parseJSON v =
@@ -297,7 +296,7 @@ data AttrMergeConfig
   = AmcFromPrimary
   | AmcPreferOrder
   | AmcConcatAll
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 instance FromJSON AttrMergeConfig where
   parseJSON = withText "AttrMergeConfig" $ \t ->
@@ -314,7 +313,7 @@ instance FromJSON AttrMergeConfig where
 data PostDecisionConfig
   = PdcCancelRemaining
   | PdcDrainInBackground !Int
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 instance FromJSON PostDecisionConfig where
   parseJSON v =
@@ -342,13 +341,13 @@ data ForwardActionConfig = ForwardActionConfig
   , facUseStatePinning :: !Bool
   , facAddProxyState :: !Bool
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 -- | YAML load-balancing strategy selector (@consistent_hash@ or @weighted@).
 data LoadBalanceStrategyConfig
   = LbsConsistentHash
   | LbsWeighted
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 instance FromJSON LoadBalanceStrategyConfig where
   parseJSON = withText "LoadBalanceStrategyConfig" $ \t ->
@@ -370,7 +369,7 @@ data LoadBalanceActionConfig = LoadBalanceActionConfig
   , lbacUseStatePinning :: !Bool
   , lbacAddProxyState :: !Bool
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 -- | YAML representation of a terminal route action.
 data RouteActionConfig
@@ -381,7 +380,7 @@ data RouteActionConfig
   | ActionForward !ForwardActionConfig
   | ActionLoadBalance !LoadBalanceActionConfig
   | ActionReverseCoa !(Maybe ClientId) !Int
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 instance FromJSON RouteActionConfig where
   parseJSON = withObject "RouteActionConfig" $ \o -> do
@@ -443,7 +442,7 @@ data RouteConfig = RouteConfig
   , rcTransforms :: ![AttrMutation]
   , rcAction :: !RouteActionConfig
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 instance FromJSON RouteConfig where
   parseJSON = withObject "RouteConfig" $ \o ->
@@ -459,7 +458,7 @@ data DedupConfig = DedupConfig
   , dcTtlSeconds :: !Int
   , dcMaxEntriesPerShard :: !Int
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 -- | Default deduplication cache settings (16 shards, 30s TTL, 4096 entries per shard).
 defaultDedupConfig :: DedupConfig
@@ -478,7 +477,7 @@ data StatePinConfig = StatePinConfig
   , spTtlSeconds :: !Int
   , spMaxEntriesPerShard :: !Int
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 -- | Default @State@ pinning cache settings (16 shards, 60s TTL, 4096 entries per shard).
 defaultStatePinConfig :: StatePinConfig

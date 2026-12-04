@@ -55,7 +55,7 @@ import Network.Radius'.Extended
 import Network.Radius'.Types
 import Network.Radius'.Wire
 
--- | Resolve the effective 'VendorFormat' for a VSA 'AttrDef', preferring the
+-- | Resolve the effective 't:VendorFormat' for a VSA 't:AttrDef', preferring the
 -- attribute's own 'adVendorFormat' before falling back to the vendor table and RFC default.
 resolveAttrVendorFormat :: Dictionary -> VendorId -> AttrDef -> VendorFormat
 resolveAttrVendorFormat dict vid def =

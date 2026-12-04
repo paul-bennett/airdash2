@@ -734,9 +734,13 @@ liveIntegrationTests dict =
                   assertBool "RadSec response authenticator valid" (verifyResponseAuth clientSecret reqAuth3 resp3)
 
                   -- 5. RFC 5176 CoA-Request fan-out over UDP -> UDP + TCP
-                  let coaPkt =
+                  coaNow <- getCurrentTime
+                  let coaNowSec = fromIntegral (floor (utcTimeToPOSIXSeconds coaNow) :: Integer) :: Word32
+                      coaPkt =
                         finalizeRequest dict clientSecret True $
-                          Packet CoARequest 14 zeroAuthenticator [RawAvp 44 "sess-coa-1"]
+                          either (error . show) id $
+                            setAttrByName dict "Event-Timestamp" (ValTime coaNowSec) $
+                              Packet CoARequest 14 zeroAuthenticator [RawAvp 44 "sess-coa-1"]
                   coaResp <- sendUdpOnce inCoa (encodePacket coaPkt)
                   pktCode coaResp @?= CoAAck
                   assertBool "CoA-ACK response authenticator valid" (verifyResponseAuth clientSecret (pktAuthenticator coaPkt) coaResp)
@@ -2853,7 +2857,9 @@ liveIntegrationTests dict =
             _ <- sendTcpOnce tcpPort (encodePacket reqTcp)
             reqAcct <- either (assertFailure . T.unpack) pure $ buildClientRequest dict sec AccountingRequest 3 (Authenticator (BS.replicate 16 0)) False [("Acct-Status-Type", "1")]
             _ <- sendUdpOnceMaybe acctPort acctPort (encodePacket reqAcct)
-            reqCoa <- either (assertFailure . T.unpack) pure $ buildClientRequest dict sec CoARequest 4 (Authenticator (BS.replicate 16 0)) False []
+            nowCoaUtc <- getCurrentTime
+            let nowCoaTxt = T.pack (show (floor (utcTimeToPOSIXSeconds nowCoaUtc) :: Integer))
+            reqCoa <- either (assertFailure . T.unpack) pure $ buildClientRequest dict sec CoARequest 4 (Authenticator (BS.replicate 16 0)) False [("Event-Timestamp", nowCoaTxt)]
             _ <- sendUdpOnce coaPort (encodePacket reqCoa)
             _ <- sendUdpOnceMaybe authPort authPort "bad"
             _ <- reloadServer s cfg
@@ -7105,11 +7111,13 @@ liveIntegrationTests dict =
             connCnt @?= 1
 
             -- 2a. Explicit client_id Reverse CoA-Request via UDP CoA listener
-            let psAvp = RawAvp 33 "ctrl-proxy-state-1"
+            revNow <- getCurrentTime
+            let revNowSec = fromIntegral (floor (utcTimeToPOSIXSeconds revNow) :: Integer) :: Word32
+                psAvp = RawAvp 33 "ctrl-proxy-state-1"
                 coaReqBase =
                   either (error . show) id $
-                    setAttrByName dict "User-Name" (ValText "alice@example.com") $
-                      Packet CoARequest 10 zeroAuthenticator [psAvp]
+                    setAttrByName dict "User-Name" (ValText "alice@example.com") (Packet CoARequest 10 zeroAuthenticator [psAvp])
+                      >>= setAttrByName dict "Event-Timestamp" (ValTime revNowSec)
                 coaReqSigned = finalizeRequest dict coaCtrlSec True coaReqBase
             coaReply <- sendUdpOnce coaPort (encodePacket coaReqSigned)
             pktCode coaReply @?= CoAAck
@@ -7120,8 +7128,8 @@ liveIntegrationTests dict =
             -- 2b. Session-affinity Reverse Disconnect-Request (route has client_id = Nothing!)
             let discReqBase =
                   either (error . show) id $
-                    setAttrByName dict "Acct-Session-Id" (ValText "sess-rev-19") $
-                      Packet DisconnectRequest 11 zeroAuthenticator []
+                    setAttrByName dict "Acct-Session-Id" (ValText "sess-rev-19") (Packet DisconnectRequest 11 zeroAuthenticator [])
+                      >>= setAttrByName dict "Event-Timestamp" (ValTime revNowSec)
                 discReqSigned = finalizeRequest dict coaCtrlSec True discReqBase
             discReply <- sendUdpOnce coaPort (encodePacket discReqSigned)
             pktCode discReply @?= DisconnectAck
@@ -7143,8 +7151,8 @@ liveIntegrationTests dict =
             let discUnroutable =
                   finalizeRequest dict coaCtrlSec True $
                     either (error . show) id $
-                      setAttrByName dict "Acct-Session-Id" (ValText "sess-rev-19") $
-                        Packet DisconnectRequest 12 zeroAuthenticator [RawAvp 33 "nak-ps"]
+                      setAttrByName dict "Acct-Session-Id" (ValText "sess-rev-19") (Packet DisconnectRequest 12 zeroAuthenticator [RawAvp 33 "nak-ps"])
+                        >>= setAttrByName dict "Event-Timestamp" (ValTime revNowSec)
             nakReply <- sendUdpOnce coaPort (encodePacket discUnroutable)
             pktCode nakReply @?= DisconnectNak
             assertBool "Disconnect-NAK authenticator valid" (verifyResponseAuth coaCtrlSec (pktAuthenticator discUnroutable) nakReply)
@@ -7250,10 +7258,12 @@ liveIntegrationTests dict =
                     pure (finalizeRequest dict nasSec True baseAcct)
                 pktCode acctReply @?= AccountingResponse
                 waitUntil 1000 ((== 1) <$> serverReverseCoaConnCount upSrv (ClientId "proxy-hop"))
-                let mhDisc =
+                mhNow <- getCurrentTime
+                let mhNowSec = fromIntegral (floor (utcTimeToPOSIXSeconds mhNow) :: Integer) :: Word32
+                    mhDisc =
                       either (error . show) id $
-                        setAttrByName dict "Acct-Session-Id" (ValText "multihop-sess-19") $
-                          Packet DisconnectRequest 0 zeroAuthenticator []
+                        setAttrByName dict "Acct-Session-Id" (ValText "multihop-sess-19") (Packet DisconnectRequest 0 zeroAuthenticator [])
+                          >>= setAttrByName dict "Event-Timestamp" (ValTime mhNowSec)
                 Right mhReply <- sendReverseCoa upSrv (ClientId "proxy-hop") mhDisc 3000
                 pktCode mhReply @?= DisconnectAck
                 getAttrByName dict "Reply-Message" mhReply @?= Right (Just (ValText "leaf-multihop-ack"))
@@ -7830,6 +7840,142 @@ liveIntegrationTests dict =
               case [avpValue a | a <- pktAvps resp11, avpType a == 69] of
                 [rawTun] -> decodeRadius11PlainAttr tunPwDef rawTun @?= Right (Nothing, "tun-from-10")
                 other -> assertFailure ("Expected single plaintext Tunnel-Password in 1.1->1.0 response, got: " <> show other)
+    , testCase "Issue #125: RFC 5176 CoA/Disconnect fail-closed Event-Timestamp and port-independent replay dedup" $ do
+        -- 1. Pure unit tests for validateCoaEventTimestampWithCause / validateCoaEventTimestamp
+        let nowSec = fromIntegral (floor (utcTimeToPOSIXSeconds sampleTime) :: Integer) :: Word32
+            mkCoaWith avps = Packet CoARequest 1 zeroAuthenticator avps
+            mkDiscWith avps = Packet DisconnectRequest 2 zeroAuthenticator avps
+            tsAvp t = RawAvp 55 (putWord32BE t)
+        -- Missing Event-Timestamp fails closed with Error-Cause 402 (Missing Attribute) when window > 0
+        case validateCoaEventTimestampWithCause dict 300 sampleTime (mkCoaWith []) of
+          Left (402, _) -> pure ()
+          other -> assertFailure ("Expected Left (402, _) for missing Event-Timestamp on CoA, got: " <> show other)
+        case validateCoaEventTimestampWithCause dict 300 sampleTime (mkDiscWith []) of
+          Left (402, _) -> pure ()
+          other -> assertFailure ("Expected Left (402, _) for missing Event-Timestamp on Disconnect, got: " <> show other)
+        -- Disabled replay window (0) still permits missing Event-Timestamp
+        validateCoaEventTimestampWithCause dict 0 sampleTime (mkCoaWith []) @?= Right ()
+        -- Non-CoA packets without Event-Timestamp are unaffected
+        validateCoaEventTimestampWithCause dict 300 sampleTime (Packet AccessRequest 3 zeroAuthenticator []) @?= Right ()
+        -- Malformed Event-Timestamp (wrong length = 2 bytes) fails closed with Error-Cause 404
+        case validateCoaEventTimestampWithCause dict 300 sampleTime (mkCoaWith [RawAvp 55 "\x01\x02"]) of
+          Left (404, _) -> pure ()
+          other -> assertFailure ("Expected Left (404, _) for malformed Event-Timestamp, got: " <> show other)
+        -- Duplicate Event-Timestamp AVPs fail closed with Error-Cause 404
+        case validateCoaEventTimestampWithCause dict 300 sampleTime (mkCoaWith [tsAvp nowSec, tsAvp nowSec]) of
+          Left (404, _) -> pure ()
+          other -> assertFailure ("Expected Left (404, _) for duplicate Event-Timestamp, got: " <> show other)
+        -- Out-of-window timestamps fail closed with Error-Cause 404; in-window succeeds
+        case validateCoaEventTimestampWithCause dict 300 sampleTime (mkCoaWith [tsAvp (nowSec - 600)]) of
+          Left (404, _) -> pure ()
+          other -> assertFailure ("Expected Left (404, _) for stale Event-Timestamp, got: " <> show other)
+        validateCoaEventTimestampWithCause dict 300 sampleTime (mkCoaWith [tsAvp nowSec]) @?= Right ()
+
+        -- 2. Live loopback UDP CoA/Disconnect replay & fail-closed regression tests
+        execCountVar <- newTVarIO (0 :: Int)
+        let coaSec = SharedSecret "coa-replay-sec-125"
+            coaCfg =
+              AirdashConfig
+                { cfgDictionaries = []
+                , cfgListeners = [ListenerConfig "udp-coa-125" "127.0.0.1" 0 TransportUDP RoleCoA Nothing Nothing Nothing]
+                , cfgClients = [ClientDef (ClientId "coa-ctrl-125") "CoA Controller" "127.0.0.1" coaSec Nothing False]
+                , cfgUpstreams = []
+                , cfgBackends = []
+                , cfgRoutes = []
+                , cfgDedup = defaultDedupConfig {dcTtlSeconds = 1}
+                , cfgStatePin = defaultStatePinConfig
+                , cfgSecurity = defaultSecurityConfig {secCoaReplayWindowSec = 4}
+                , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                }
+            countingCoaPol :: PolicyExt IO
+            countingCoaPol _ = do
+              n <- liftExt $ atomically $ do
+                cur <- readTVar execCountVar
+                let next = cur + 1
+                writeTVar execCountVar next
+                pure next
+              pure (DecisionAccept [RawAvp 18 (BS8.pack ("exec-" <> show n))])
+        Right srv <- runServerWithPolicyExt coaCfg id countingCoaPol
+        flip finally (stopServer srv) $ do
+          let coaPort = serverBoundPorts srv Map.! "udp-coa-125"
+              sendFromFreshSocket wire =
+                bracket (Sock.socket Sock.AF_INET Sock.Datagram Sock.defaultProtocol) Sock.close $ \sock -> do
+                  Sock.connect sock (Sock.SockAddrInet (fromIntegral coaPort) (Sock.tupleToHostAddress (127, 0, 0, 1)))
+                  localPort <- Sock.socketPort sock
+                  SB.sendAll sock wire
+                  mRaw <- timeout 2_000_000 (SB.recv sock 4096)
+                  raw <- maybe (assertFailure "Timed out waiting for CoA reply") pure mRaw
+                  pkt <- either (assertFailure . show) pure (decodePacket raw)
+                  pure (localPort, pkt)
+
+          -- 2a. Missing Event-Timestamp on CoA-Request -> CoA-NAK with Error-Cause 402, action NOT executed
+          let missingCoa = finalizeRequest dict coaSec True (Packet CoARequest 10 zeroAuthenticator [RawAvp 33 "ps-missing"])
+          (_, missingCoaResp) <- sendFromFreshSocket (encodePacket missingCoa)
+          pktCode missingCoaResp @?= CoANak
+          assertBool "Missing-TS CoA-NAK auth valid" (verifyResponseAuth coaSec (pktAuthenticator missingCoa) missingCoaResp)
+          getAttrByName dict "Error-Cause" missingCoaResp @?= Right (Just (ValWord32 402))
+          assertBool "Missing-TS CoA-NAK echoed Proxy-State" (RawAvp 33 "ps-missing" `elem` pktAvps missingCoaResp)
+
+          -- 2b. Missing Event-Timestamp on Disconnect-Request -> Disconnect-NAK with Error-Cause 402
+          let missingDisc = finalizeRequest dict coaSec True (Packet DisconnectRequest 11 zeroAuthenticator [])
+          (_, missingDiscResp) <- sendFromFreshSocket (encodePacket missingDisc)
+          pktCode missingDiscResp @?= DisconnectNak
+          getAttrByName dict "Error-Cause" missingDiscResp @?= Right (Just (ValWord32 402))
+
+          -- 2c. Malformed Event-Timestamp (2 bytes instead of 4) -> CoA-NAK with Error-Cause 404
+          let malformedCoa = finalizeRequest dict coaSec True (Packet CoARequest 12 zeroAuthenticator [RawAvp 55 "\xaa\xbb"])
+          (_, malformedResp) <- sendFromFreshSocket (encodePacket malformedCoa)
+          pktCode malformedResp @?= CoANak
+          getAttrByName dict "Error-Cause" malformedResp @?= Right (Just (ValWord32 404))
+
+          -- 2d. Duplicate Event-Timestamp -> CoA-NAK with Error-Cause 404
+          nowUtc <- getCurrentTime
+          let nowEpoch = fromIntegral (floor (utcTimeToPOSIXSeconds nowUtc) :: Integer) :: Word32
+              dupTsCoa = finalizeRequest dict coaSec True (Packet CoARequest 13 zeroAuthenticator [tsAvp nowEpoch, tsAvp nowEpoch])
+          (_, dupTsResp) <- sendFromFreshSocket (encodePacket dupTsCoa)
+          pktCode dupTsResp @?= CoANak
+          getAttrByName dict "Error-Cause" dupTsResp @?= Right (Just (ValWord32 404))
+
+          readTVarIO execCountVar >>= (@?= 0)
+
+          -- 2e. Valid CoA-Request executes once; replaying identical bytes from a DIFFERENT UDP source port
+          -- returns the cached CoA-ACK without re-executing the action
+          let validCoa = finalizeRequest dict coaSec True (Packet CoARequest 41 zeroAuthenticator [tsAvp nowEpoch])
+              validCoaWire = encodePacket validCoa
+          (port1, ack1) <- sendFromFreshSocket validCoaWire
+          pktCode ack1 @?= CoAAck
+          getAttrByName dict "Reply-Message" ack1 @?= Right (Just (ValText "exec-1"))
+          readTVarIO execCountVar >>= (@?= 1)
+
+          (port2, ack2) <- sendFromFreshSocket validCoaWire
+          assertBool "Expected replay from a distinct ephemeral UDP source port" (port1 /= port2)
+          pktCode ack2 @?= CoAAck
+          getAttrByName dict "Reply-Message" ack2 @?= Right (Just (ValText "exec-1"))
+          readTVarIO execCountVar >>= (@?= 1)
+
+          -- 2f. Replay MUST STILL be deduplicated after regular dcTtlSeconds (1s) expires AND after reloadServer flushes srvDedup
+          threadDelay 1_300_000
+          Right _ <- reloadServer srv coaCfg
+          (_, ack3) <- sendFromFreshSocket validCoaWire
+          pktCode ack3 @?= CoAAck
+          getAttrByName dict "Reply-Message" ack3 @?= Right (Just (ValText "exec-1"))
+          readTVarIO execCountVar >>= (@?= 1)
+
+          -- 2g. Distinct valid Disconnect-Request executes once, and port-shifted replay does NOT re-execute
+          nowUtc2 <- getCurrentTime
+          let nowEpoch2 = fromIntegral (floor (utcTimeToPOSIXSeconds nowUtc2) :: Integer) :: Word32
+              validDisc = finalizeRequest dict coaSec True (Packet DisconnectRequest 42 zeroAuthenticator [tsAvp nowEpoch2])
+              validDiscWire = encodePacket validDisc
+          (dPort1, dAck1) <- sendFromFreshSocket validDiscWire
+          pktCode dAck1 @?= DisconnectAck
+          getAttrByName dict "Reply-Message" dAck1 @?= Right (Just (ValText "exec-2"))
+          readTVarIO execCountVar >>= (@?= 2)
+
+          (dPort2, dAck2) <- sendFromFreshSocket validDiscWire
+          assertBool "Expected Disconnect replay from a distinct UDP source port" (dPort1 /= dPort2)
+          pktCode dAck2 @?= DisconnectAck
+          getAttrByName dict "Reply-Message" dAck2 @?= Right (Just (ValText "exec-2"))
+          readTVarIO execCountVar >>= (@?= 2)
     ]
   where
     sendUdpOnceMaybe _ port wire =

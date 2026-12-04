@@ -44,18 +44,17 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Word (Word64, Word8)
-import GHC.Generics (Generic)
 import Network.Radius'.Auth (sha256Hex)
 import Numeric (showHex)
 import Airdash.Types (LogLevel, TlsConfig)
 
 -- | 32-character lowercase hexadecimal OpenTelemetry trace identifier (16 random bytes).
 newtype TraceId = TraceId {unTraceId :: Text}
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
 
 -- | 16-character lowercase hexadecimal OpenTelemetry span identifier (8 random bytes).
 newtype SpanId = SpanId {unSpanId :: Text}
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
 
 -- | Propagated span context carrying trace/span IDs and the sampling decision.
 data SpanContext = SpanContext
@@ -63,21 +62,21 @@ data SpanContext = SpanContext
   , scSpanId :: !SpanId
   , scSampled :: !Bool
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 -- | OpenTelemetry span role classification.
 data SpanKind
   = SpanKindInternal
   | SpanKindServer
   | SpanKindClient
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
 
 -- | Final execution status attached to a completed 't:Span'.
 data SpanStatus
   = SpanStatusUnset
   | SpanStatusOk
   | SpanStatusError !Text
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 -- | Completed OpenTelemetry span record queued for OTLP / console / in-memory export.
 data Span = Span
@@ -91,7 +90,7 @@ data Span = Span
   , spanAttributes :: ![(Text, Text)]
   , spanStatus :: !SpanStatus
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 -- | OpenTelemetry metric instrument kind.
 data MetricKind
@@ -99,7 +98,7 @@ data MetricKind
   | MetricUpDownCounter
   | MetricGauge
   | MetricHistogram
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
 
 -- | Single timestamped metric measurement with key/value attributes.
 data MetricPoint = MetricPoint
@@ -109,7 +108,7 @@ data MetricPoint = MetricPoint
   , mpTimestampNanos :: !Word64
   , mpAttributes :: ![(Text, Text)]
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 -- | Structured log event optionally correlated with an active trace and span.
 data LogRecord = LogRecord
@@ -120,14 +119,14 @@ data LogRecord = LogRecord
   , lrTraceId :: !(Maybe TraceId)
   , lrSpanId :: !(Maybe SpanId)
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 -- | Head-based trace sampling strategy.
 data Sampler
   = SampleAlwaysOn
   | SampleAlwaysOff
   | SampleTraceIdRatio !Double
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 -- | Privacy control for emitting PII (@User-Name@, peer IP:port) in telemetry
 -- spans and structured access logs.
@@ -138,7 +137,7 @@ data PiiMode
   -- ^ Replace PII values with deterministic truncated SHA-256 hashes (@sha256:<16-hex>@), optionally keyed by 'telPiiHashKey'.
   | PiiRedact
   -- ^ Replace PII values with @"[redacted]"@.
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 instance FromJSON PiiMode where
   parseJSON = withText "PiiMode" $ \t ->
@@ -196,7 +195,7 @@ data TelemetryConfig = TelemetryConfig
   , telPiiHashKey :: !(Maybe Text)
   -- ^ Optional secret key/salt mixed into SHA-256 PII hashes when @pii_mode: hash@.
   }
-  deriving stock (Eq, Generic)
+  deriving stock (Eq)
 
 instance Show TelemetryConfig where
   show tc =

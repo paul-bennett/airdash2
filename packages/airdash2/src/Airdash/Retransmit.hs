@@ -28,7 +28,6 @@ import Data.Aeson
 import Data.Bits (shiftL, (.|.))
 import Data.ByteString qualified as BS
 import Data.Word (Word32)
-import GHC.Generics (Generic)
 import Network.ProtoDict.Types (Dictionary)
 import Network.Radius'.Attribute (getAttrByName, setAttrByName)
 import Network.Radius'.Types (AttrValue (..), Packet (..), PacketCode (..))
@@ -59,7 +58,7 @@ data RetransmitPolicy = RetransmitPolicy
   -- increment @Acct-Delay-Time@ (Attr 41) by elapsed seconds, allocate a fresh @PacketId@,
   -- and recompute the RFC 2866 Request Authenticator.
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 instance FromJSON RetransmitPolicy where
   parseJSON = withObject "RetransmitPolicy" $ \o ->

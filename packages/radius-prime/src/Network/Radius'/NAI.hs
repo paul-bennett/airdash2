@@ -24,7 +24,6 @@ import Data.Char (GeneralCategory (..), generalCategory, isAlphaNum, isAscii, is
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
-import GHC.Generics (Generic)
 
 -- | RFC 7542 Network Access Identifier supporting @user\@realm@, @\@realm@,
 -- bare @user@, and single/multi-hop decorated NAIs (@homerealm!user\@visitedrealm@).
@@ -40,7 +39,7 @@ data NAI = NAI
   , naiRaw :: !Text
   -- ^ Original (or re-formatted) wire text representation.
   }
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
 
 -- | Validation errors returned by 'parseNai'.
 data NAIError

@@ -46,7 +46,6 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Word (Word32, Word8)
-import GHC.Generics (Generic)
 import Language.Haskell.TH.Syntax (Lift (..), Quote)
 import Language.Haskell.TH.Syntax qualified as TH
 
@@ -64,7 +63,7 @@ data AttrOid
   | EvsAttr !Word8 !VendorId !Word8 -- ^ RFC 6929: 241.26.vendor.attr
   | TlvChild !AttrOid !Word8 -- ^ Arbitrary nested TLV path
   | CustomOid ![Word32] -- ^ Extensibility for non-RADIUS protocols
-  deriving stock (Eq, Ord, Show, Generic, Lift)
+  deriving stock (Eq, Ord, Show, Lift)
 
 -- | Canonical RFC 8044 + FreeRADIUS attribute data types.
 data DataType
@@ -88,7 +87,7 @@ data DataType
   | DtSigned
   | DtEther
   | DtComboIp
-  deriving stock (Eq, Ord, Show, Enum, Bounded, Generic, Lift)
+  deriving stock (Eq, Ord, Show, Enum, Bounded, Lift)
 
 -- | Encryption method for an attribute (@encrypt=1..3@).
 data EncryptMethod
@@ -96,7 +95,7 @@ data EncryptMethod
   | EncryptUserPassword -- ^ encrypt=1 (RFC 2865 §5.2)
   | EncryptTunnelPassword -- ^ encrypt=2 (RFC 2868 §3.5 / RFC 2548)
   | EncryptAscend -- ^ encrypt=3 (Ascend Send-Secret)
-  deriving stock (Eq, Ord, Show, Enum, Bounded, Generic, Lift)
+  deriving stock (Eq, Ord, Show, Enum, Bounded, Lift)
 
 -- | Attribute modifier flags parsed from a dictionary @ATTRIBUTE@ declaration.
 data AttrFlags = AttrFlags
@@ -111,7 +110,7 @@ data AttrFlags = AttrFlags
   , flagArray :: !Bool
   -- ^ Whether the value encodes a packed homogeneous array (@array@).
   }
-  deriving stock (Eq, Ord, Show, Generic, Lift)
+  deriving stock (Eq, Ord, Show, Lift)
 
 -- | Default 't:AttrFlags' with no encryption and all boolean flags disabled.
 defaultAttrFlags :: AttrFlags
@@ -133,7 +132,7 @@ data VendorFormat = VendorFormat
   , vfHasContinuation :: !Bool
   -- ^ Whether a WiMAX-style continuation byte follows the length field.
   }
-  deriving stock (Eq, Ord, Show, Generic, Lift)
+  deriving stock (Eq, Ord, Show, Lift)
 
 -- | Standard RFC 2865 §5.26 VSA framing (@1@-byte type, @1@-byte length, no continuation byte).
 defaultVendorFormat :: VendorFormat
@@ -150,7 +149,7 @@ data VendorDef = VendorDef
   , vdSource :: !FilePath
   -- ^ Source dictionary file where the vendor was declared.
   }
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
 
 instance Lift VendorDef where
   lift (VendorDef n vid fmt src) =
@@ -174,7 +173,7 @@ data AttrDef = AttrDef
   , adSource :: !FilePath
   -- ^ Source dictionary file where the attribute was declared.
   }
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
 
 instance Lift AttrDef where
   lift (AttrDef n oid ty fixLen fl vf src) =
@@ -192,7 +191,7 @@ data ValueDef = ValueDef
   , valSource :: !FilePath
   -- ^ Source dictionary file where the value was declared.
   }
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
 
 instance Lift ValueDef where
   lift (ValueDef a n num src) =
@@ -211,7 +210,7 @@ data DictDecl
   | DeclAttribute !Text !OidPath !DataType !(Maybe Int) !AttrFlags
   | DeclValue !Text !Text !Integer
   | DeclDefine !Text !Text
-  deriving stock (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show)
 
 -- | Immutable compiled lookup dictionary with precomputed encrypted & concat OID sets.
 data Dictionary = Dictionary
@@ -231,7 +230,7 @@ data Dictionary = Dictionary
   , dictConcatOids :: !(Set AttrOid)
   , dictDefines :: !(Map Text Text)
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 -- | Empty compiled 't:Dictionary' containing no attributes, vendors, values, or defines.
 emptyDictionary :: Dictionary
@@ -313,7 +312,7 @@ data LoadedDictionary = LoadedDictionary
   { ldDictionary :: !Dictionary
   , ldSourceFiles :: ![FilePath]
   }
-  deriving stock (Eq, Show, Generic)
+  deriving stock (Eq, Show)
 
 instance Lift LoadedDictionary where
   lift (LoadedDictionary d fs) = [|LoadedDictionary $(lift d) $(lift fs)|]

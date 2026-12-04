@@ -37,6 +37,7 @@ module Airdash.Server
     -- * Pure RFC Validation Helpers
   , isPacketAllowedForRole
   , validateCoaEventTimestamp
+  , validateCoaEventTimestampWithCause
   , detectProxyLoop
   , isValidRealmSyntax
   , isRealmAllowed
@@ -63,7 +64,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time (UTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
-import Data.Word (Word64)
+import Data.Word (Word32, Word64)
 import Data.X509 qualified as X509
 import GHC.Clock (getMonotonicTimeNSec)
 import Network.ProtoDict.Compile (lookupByName)
@@ -165,6 +166,7 @@ type PolicyRunner =
 data AirdashServer = AirdashServer
   { srvConfigStore :: !ConfigStore
   , srvDedup :: !DedupCache
+  , srvCoaDedup :: !DedupCache
   , srvChallengePin :: !ChallengePinCache
   , srvPoolMgr :: !UpstreamPoolManager
   , srvBackends :: !BackendRegistry
@@ -308,6 +310,8 @@ startServerWithDict dict cfg mCustomPolicy runner =
       Right () -> do
         store <- newConfigStore dict cfg mCustomPolicy
         dedup <- newDedupCache (dcShards (cfgDedup cfg)) (dcTtlSeconds (cfgDedup cfg)) (dcMaxEntriesPerShard (cfgDedup cfg))
+        let coaDedupTtl = max (dcTtlSeconds (cfgDedup cfg)) (2 * max 1 (secCoaReplayWindowSec (cfgSecurity cfg)))
+        coaDedup <- newDedupCache (dcShards (cfgDedup cfg)) coaDedupTtl (dcMaxEntriesPerShard (cfgDedup cfg))
         pinCache <- newChallengePinCacheBounded (spShards (cfgStatePin cfg)) (spTtlSeconds (cfgStatePin cfg)) (spMaxEntriesPerShard (cfgStatePin cfg))
         bracketOnError (startTelemetry (cfgTelemetry cfg)) shutdownTelemetry $ \tel ->
           bracketOnError
@@ -360,13 +364,14 @@ startServerWithDict dict cfg mCustomPolicy runner =
                           , lcIpv6Only = Nothing
                           , lcMaxPacketLength = udMaxPacketLength ud
                           }
-                   in handleRawPacketWithContext store dedup muxRt backendReg tel inFlightVar trafficCtl runner upLc upPeer Nothing Radius10 (Just upCtx) raw
+                   in handleRawPacketWithContext store dedup coaDedup muxRt backendReg tel inFlightVar trafficCtl runner upLc upPeer Nothing Radius10 (Just upCtx) raw
                 startNs <- getMonotonicTimeNSec
-                bracketOnError (async (cacheSweeperLoop tel startNs dedup pinCache)) uninterruptibleCancel $ \sweeper -> do
+                bracketOnError (async (cacheSweeperLoop tel startNs dedup coaDedup pinCache)) uninterruptibleCancel $ \sweeper -> do
                   eListeners <-
                     startAllListeners
                       store
                       dedup
+                      coaDedup
                       muxRt
                       backendReg
                       tel
@@ -394,6 +399,7 @@ startServerWithDict dict cfg mCustomPolicy runner =
                           AirdashServer
                             { srvConfigStore = store
                             , srvDedup = dedup
+                            , srvCoaDedup = coaDedup
                             , srvChallengePin = pinCache
                             , srvPoolMgr = poolMgr
                             , srvBackends = backendReg
@@ -660,18 +666,20 @@ emitRuntimeGauges tel startNs dedup pinCache = do
   recordGauge tel "airdash.cache.entries" (fromIntegral pCount) [("cache", "challenge_pin")]
   recordGauge tel "airdash.server.uptime_seconds" upSec []
 
-cacheSweeperLoop :: TelemetryHandle -> Word64 -> DedupCache -> ChallengePinCache -> IO ()
-cacheSweeperLoop tel startNs dedup pinCache = go
+cacheSweeperLoop :: TelemetryHandle -> Word64 -> DedupCache -> DedupCache -> ChallengePinCache -> IO ()
+cacheSweeperLoop tel startNs dedup coaDedup pinCache = go
   where
     go = do
       threadDelay 5_000_000
       _ <- sweepDedup dedup `catchSync` (\_ -> pure 0)
+      _ <- sweepDedup coaDedup `catchSync` (\_ -> pure 0)
       _ <- sweepChallengePinCache pinCache `catchSync` (\_ -> pure 0)
       emitRuntimeGauges tel startNs dedup pinCache `catchSync` (\_ -> pure ())
       go
 
 startAllListeners ::
   ConfigStore ->
+  DedupCache ->
   DedupCache ->
   MuxRuntime ->
   BackendRegistry ->
@@ -683,7 +691,7 @@ startAllListeners ::
   PolicyRunner ->
   [ListenerConfig] ->
   IO (Either Text (Map Text Int, Map Text (TVar RadSecServerContext), [Socket], [Socket], [Async ()], [Async ()]))
-startAllListeners store dedup muxRt reg tel inFlightVar udpInFlightVar shutdownVars@(stopVar, forceVar) trafficCtl runner lcs =
+startAllListeners store dedup coaDedup muxRt reg tel inFlightVar udpInFlightVar shutdownVars@(stopVar, forceVar) trafficCtl runner lcs =
   mask $ \restore -> go restore Map.empty Map.empty [] [] [] [] lcs
   where
     cleanupPartial udpSocks streamSocks udpWorkers streamWorkers = do
@@ -697,7 +705,7 @@ startAllListeners store dedup muxRt reg tel inFlightVar udpInFlightVar shutdownV
       pure (Right (ports, tlsVars, udpSocks, streamSocks, udpWorkers, streamWorkers))
     go restore ports tlsVars udpSocks streamSocks udpWorkers streamWorkers (lc : rest) = do
       eOne <-
-        restore (startOneListener store dedup muxRt reg tel inFlightVar udpInFlightVar shutdownVars trafficCtl runner lc)
+        restore (startOneListener store dedup coaDedup muxRt reg tel inFlightVar udpInFlightVar shutdownVars trafficCtl runner lc)
           `onException` cleanupPartial udpSocks streamSocks udpWorkers streamWorkers
       case eOne of
         Left err -> do
@@ -715,6 +723,7 @@ startAllListeners store dedup muxRt reg tel inFlightVar udpInFlightVar shutdownV
 startOneListener ::
   ConfigStore ->
   DedupCache ->
+  DedupCache ->
   MuxRuntime ->
   BackendRegistry ->
   TelemetryHandle ->
@@ -725,10 +734,10 @@ startOneListener ::
   PolicyRunner ->
   ListenerConfig ->
   IO (Either Text (Int, Socket, Async (), Maybe (TVar RadSecServerContext)))
-startOneListener store dedup muxRt reg tel inFlightVar udpInFlightVar shutdownVars@(drainingVar, _) trafficCtl runner lc =
-  let handler peer raw = handleRawPacketWithCert store dedup muxRt reg tel inFlightVar trafficCtl runner lc peer Nothing raw
+startOneListener store dedup coaDedup muxRt reg tel inFlightVar udpInFlightVar shutdownVars@(drainingVar, _) trafficCtl runner lc =
+  let handler peer raw = handleRawPacketWithCert store dedup coaDedup muxRt reg tel inFlightVar trafficCtl runner lc peer Nothing raw
       radSecHandler peer sessInfo raw =
-        handleRawPacketWithContext store dedup muxRt reg tel inFlightVar trafficCtl runner lc peer (rsiPeerLeafCert sessInfo) (radSecProtocolVersion sessInfo) Nothing raw
+        handleRawPacketWithContext store dedup coaDedup muxRt reg tel inFlightVar trafficCtl runner lc peer (rsiPeerLeafCert sessInfo) (radSecProtocolVersion sessInfo) Nothing raw
       transportLabel :: Text
       transportLabel =
         case lcTransport lc of
@@ -919,7 +928,7 @@ recordAuthFailure sb secCfg cid userTxt nowNs
                 remTokens = max 0.0 (curTokens - 1.0)
             writeTVar shardVar (Map.insert key (ClientTokenBucket remTokens nowNs) cleaned)
 
--- | Apply configured 'secRejectDelayMs' OUTSIDE the 'inFlightVar' concurrency
+-- | Apply configured 'secRejectDelayMs' OUTSIDE the @inFlightVar@ concurrency
 -- cap (bounded by a separate waiter cap) so invalid @Access-Request@ floods
 -- cannot pin or exhaust @max_inflight_requests@.
 applyNonBlockingRejectDelay :: TVar Int -> Int -> IO ()
@@ -944,6 +953,7 @@ applyNonBlockingRejectDelay delayedVar delayMs
 handleRawPacketWithCert ::
   ConfigStore ->
   DedupCache ->
+  DedupCache ->
   MuxRuntime ->
   BackendRegistry ->
   TelemetryHandle ->
@@ -955,11 +965,12 @@ handleRawPacketWithCert ::
   Maybe X509.SignedCertificate ->
   ByteString ->
   IO (Maybe ByteString)
-handleRawPacketWithCert store dedup muxRt reg tel inFlightVar trafficCtl runner lc peer mLeafCert =
-  handleRawPacketWithContext store dedup muxRt reg tel inFlightVar trafficCtl runner lc peer mLeafCert Radius10 Nothing
+handleRawPacketWithCert store dedup coaDedup muxRt reg tel inFlightVar trafficCtl runner lc peer mLeafCert =
+  handleRawPacketWithContext store dedup coaDedup muxRt reg tel inFlightVar trafficCtl runner lc peer mLeafCert Radius10 Nothing
 
 handleRawPacketWithContext ::
   ConfigStore ->
+  DedupCache ->
   DedupCache ->
   MuxRuntime ->
   BackendRegistry ->
@@ -974,7 +985,7 @@ handleRawPacketWithContext ::
   Maybe RequestContext ->
   ByteString ->
   IO (Maybe ByteString)
-handleRawPacketWithContext store dedup muxRt reg tel inFlightVar trafficCtl runner lc peer mLeafCert protoVer mExplicitCtx raw = do
+handleRawPacketWithContext store dedup coaDedup muxRt reg tel inFlightVar trafficCtl runner lc peer mLeafCert protoVer mExplicitCtx raw = do
   rcfg <- readConfigStore store
   let secCfg = cfgSecurity (rcfgRaw rcfg)
       maxInFlight = secMaxInFlightRequests secCfg
@@ -995,7 +1006,7 @@ handleRawPacketWithContext store dedup muxRt reg tel inFlightVar trafficCtl runn
       else
         ( do
             recordUpDownCounter tel "airdash.server.inflight_requests" 1 []
-            restore (handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner lc peer mLeafCert protoVer mExplicitCtx raw)
+            restore (handleRawPacketBody rcfg dedup coaDedup muxRt reg tel trafficCtl runner lc peer mLeafCert protoVer mExplicitCtx raw)
               `finally` recordUpDownCounter tel "airdash.server.inflight_requests" (-1) []
         )
           `finally` atomically (modifyTVar' inFlightVar (\n -> max 0 (n - 1)))
@@ -1009,6 +1020,7 @@ handleRawPacketWithContext store dedup muxRt reg tel inFlightVar trafficCtl runn
 handleRawPacketBody ::
   RuntimeConfig ->
   DedupCache ->
+  DedupCache ->
   MuxRuntime ->
   BackendRegistry ->
   TelemetryHandle ->
@@ -1021,7 +1033,7 @@ handleRawPacketBody ::
   Maybe RequestContext ->
   ByteString ->
   IO (Maybe (ByteString, Bool))
-handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner lc peer mLeafCert protoVer mExplicitCtx raw = do
+handleRawPacketBody rcfg dedup coaDedup muxRt reg tel trafficCtl runner lc peer mLeafCert protoVer mExplicitCtx raw = do
   tStart <- getMonotonicTimeNSec
   let dict = rcfgDictionary rcfg
       clients = cfgClients (rcfgRaw rcfg)
@@ -1158,14 +1170,14 @@ handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner lc peer mLeafCert
                           pure Nothing
                         else do
                           nowUtc <- getCurrentTime
-                          case validateCoaEventTimestamp dict (secCoaReplayWindowSec secCfg) nowUtc pkt of
-                            Left reason -> do
+                          case validateCoaEventTimestampWithCause dict (secCoaReplayWindowSec secCfg) nowUtc pkt of
+                            Left (errCause, reason) -> do
                               recordCounter tel "airdash.coa.replay_rejected" 1 [("client", cidTxt)]
                               emitLog tel (Just spanCtx) LogWarn reason []
                               let nakCode = if pktCode pkt == DisconnectRequest then DisconnectNak else CoANak
                                   baseNak =
                                     either (const (Packet nakCode (pktId pkt) (pktAuthenticator pkt) [])) id $
-                                      setAttrByName dict "Error-Cause" (ValWord32 404) $
+                                      setAttrByName dict "Error-Cause" (ValWord32 errCause) $
                                         Packet nakCode (pktId pkt) (pktAuthenticator pkt) (echoInboundProxyState dict pkt [])
                                   needNakMa = hasMessageAuthenticator dict pkt || secRequireMessageAuthenticatorAll secCfg
                               case encodeOut baseNak of
@@ -1234,15 +1246,34 @@ handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner lc peer mLeafCert
                                           Right (Just (ValText sid)) | not (T.null sid) ->
                                             recordSessionAffinity (mrReverseCoa muxRt) sid cid
                                           _ -> pure ()
-                                      let dKey =
-                                            DedupKey
-                                              { dkClientAddr = paHost peer
-                                              , dkClientPort = paPort peer
-                                              , dkPacketCode = codeToWord8 (pktCode pkt)
-                                              , dkPacketId = if isR11 then 0 else pktId pkt
-                                              , dkAuthenticator = unAuthenticator (pktAuthenticator pkt)
-                                              }
-                                      (dRes, mTok) <- checkAndRegisterWithToken dedup dKey
+                                      let isCoaPkt = pktCode pkt == CoARequest || pktCode pkt == DisconnectRequest
+                                          activeDedup = if isCoaPkt then coaDedup else dedup
+                                          coaReplayTtlSec =
+                                            max
+                                              (dcTtlSeconds (cfgDedup (rcfgRaw rcfg)))
+                                              (2 * max 1 (secCoaReplayWindowSec secCfg))
+                                          dKey =
+                                            if isCoaPkt
+                                              then
+                                                DedupKey
+                                                  { dkClientAddr = cidTxt
+                                                  , dkClientPort = 0
+                                                  , dkPacketCode = codeToWord8 (pktCode pkt)
+                                                  , dkPacketId = if isR11 then 0 else pktId pkt
+                                                  , dkAuthenticator = unAuthenticator (pktAuthenticator pkt)
+                                                  }
+                                              else
+                                                DedupKey
+                                                  { dkClientAddr = paHost peer
+                                                  , dkClientPort = paPort peer
+                                                  , dkPacketCode = codeToWord8 (pktCode pkt)
+                                                  , dkPacketId = if isR11 then 0 else pktId pkt
+                                                  , dkAuthenticator = unAuthenticator (pktAuthenticator pkt)
+                                                  }
+                                      (dRes, mTok) <-
+                                        if isCoaPkt
+                                          then checkAndRegisterWithTokenTtl activeDedup coaReplayTtlSec dKey
+                                          else checkAndRegisterWithToken activeDedup dKey
                                       case dRes of
                                         DedupDuplicateInFlight -> do
                                           recordCounter tel "airdash.dedup.inflight_drop" 1 [("client", cidTxt), ("code", reqCodeTxt)]
@@ -1261,8 +1292,14 @@ handleRawPacketBody rcfg dedup muxRt reg tel trafficCtl runner lc peer mLeafCert
                                           emitAccessLog tel (cfgTelemetry (rcfgRaw rcfg)) dict ctx spanCtx pkt cachedCode latMs (Just "cache_hit")
                                           pure (Just (cached, False))
                                         DedupNew ->
-                                          let cancelOwn = maybe (cancelDedup dedup dKey) (cancelDedupWithToken dedup dKey) mTok
-                                              completeOwn bs = maybe (completeDedup dedup dKey bs) (\tok -> completeDedupWithToken dedup dKey tok bs) mTok
+                                          let cancelOwn = maybe (cancelDedup activeDedup dKey) (cancelDedupWithToken activeDedup dKey) mTok
+                                              completeOwn bs =
+                                                case mTok of
+                                                  Nothing -> completeDedup activeDedup dKey bs
+                                                  Just tok ->
+                                                    if isCoaPkt
+                                                      then completeDedupWithTokenTtl activeDedup coaReplayTtlSec dKey tok bs
+                                                      else completeDedupWithToken activeDedup dKey tok bs
                                               mAuthUser =
                                                 if pktCode pkt == AccessRequest
                                                   then case getAttrByName dict "User-Name" pkt of
@@ -1406,17 +1443,33 @@ isPacketAllowedForRole RoleCoA code = code `elem` [DisconnectRequest, CoARequest
 isPacketAllowedForRole RoleRadSec code =
   code `elem` [AccessRequest, AccountingRequest, StatusServer, DisconnectRequest, CoARequest]
 
--- | RFC 5176 §2.3 replay protection: when a @CoA-Request@ or @Disconnect-Request@ carries
--- @Event-Timestamp@ (Attr 55) and @windowSec > 0@, verify it lies within ±@windowSec@ of @nowUtc@.
+-- | RFC 5176 §2.3 replay protection: when @windowSec > 0@, a @CoA-Request@ or
+-- @Disconnect-Request@ MUST carry a single valid @Event-Timestamp@ (Attr 55)
+-- lying within ±@windowSec@ of @nowUtc@. Fails closed on missing, malformed,
+-- duplicate, or out-of-window @Event-Timestamp@ attributes.
 validateCoaEventTimestamp :: Dictionary -> Int -> UTCTime -> Packet -> Either Text ()
-validateCoaEventTimestamp dict windowSec nowUtc pkt
+validateCoaEventTimestamp dict windowSec nowUtc pkt =
+  either (Left . snd) Right (validateCoaEventTimestampWithCause dict windowSec nowUtc pkt)
+
+-- | Like 'validateCoaEventTimestamp', also returning the RFC 5176 @Error-Cause@
+-- code (@402@ Missing Attribute when @Event-Timestamp@ is absent; @404@ Invalid
+-- Request when malformed, duplicated, or outside ±@windowSec@).
+validateCoaEventTimestampWithCause :: Dictionary -> Int -> UTCTime -> Packet -> Either (Word32, Text) ()
+validateCoaEventTimestampWithCause dict windowSec nowUtc pkt
   | windowSec <= 0 = Right ()
   | pktCode pkt /= CoARequest && pktCode pkt /= DisconnectRequest = Right ()
   | otherwise =
-      case getAttrByName dict "Event-Timestamp" pkt of
-        Right (Just (ValTime ts)) -> checkWindow ts
-        Right (Just (ValWord32 ts)) -> checkWindow ts
-        _ -> Right ()
+      case getAttrsByName dict "Event-Timestamp" pkt of
+        Left err ->
+          Left (404, "Malformed Event-Timestamp attribute in CoA/Disconnect request: " <> T.pack (show err))
+        Right [] ->
+          Left (402, "RFC 5176 §2.3 missing mandatory Event-Timestamp attribute")
+        Right [ValTime ts] -> checkWindow ts
+        Right [ValWord32 ts] -> checkWindow ts
+        Right [_] ->
+          Left (404, "Malformed non-timestamp Event-Timestamp attribute in CoA/Disconnect request")
+        Right (_ : _ : _) ->
+          Left (404, "Duplicate Event-Timestamp attributes rejected in CoA/Disconnect request")
   where
     nowSec :: Integer
     nowSec = floor (utcTimeToPOSIXSeconds nowUtc)
@@ -1426,7 +1479,8 @@ validateCoaEventTimestamp dict windowSec nowUtc pkt
             then Right ()
             else
               Left
-                ( "RFC 5176 Event-Timestamp outside ±"
+                ( 404
+                , "RFC 5176 Event-Timestamp outside ±"
                     <> T.pack (show windowSec)
                     <> "s replay window (delta="
                     <> T.pack (show diff)
