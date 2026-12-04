@@ -61,4 +61,5 @@ cabal run airdash2-client -- -H 127.0.0.1 -P 1812 -s testing123 -m -a 'User-Name
 - [Developer's Guide](docs/developers-guide.md) — Eight approaches to writing RADIUS policies (YAML, Pipeline combinators, TH bindings, multi-step `RadiusM`, built-in `AuthBackend` end-server auth, custom SQL/LDAP drivers, open `PolicyExt ext` GADTs, custom streaming reducers, and pure/Hedgehog testing).
 - [Design Notes](docs/design-notes.md) — Detailed architecture, wire/crypto invariants, concurrency & auto-scaling pool model, and OpenTelemetry design.
 - [Development Roadmap](docs/roadmap.md) — Phased development plan mapping open GitHub issues across transport, security, carrier operations, roaming, and out-of-scope evaluations.
+- [Market Analysis](docs/market-analysis.md) — Living comparison of Airdash2 against FreeRADIUS, Nokia AAA, Radiator, Cisco ISE, HPE Aruba ClearPass, Microsoft NPS, and radsecproxy.
 
