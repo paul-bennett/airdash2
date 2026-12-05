@@ -50,6 +50,10 @@ module Airdash.Types
   , PacketDecision (..)
   , TargetHealth (..)
   , isPositiveResponse
+  , AdminConfig (..)
+  , defaultAdminConfig
+  , SessionConfig (..)
+  , defaultSessionConfig
   ) where
 
 import Data.Aeson (FromJSON (..), ToJSON (..), Value (..), object, withObject, withText, (.!=), (.:), (.:?), (.=))
@@ -865,3 +869,103 @@ instance FromJSON AuthMode where
 instance ToJSON AuthMode where
   toJSON AuthModeLookup = toJSON ("lookup" :: Text)
   toJSON AuthModeExternalVerify = toJSON ("external_verify" :: Text)
+
+-- | Optional Admin \/ Control HTTP(S) API configuration (#141).
+-- Redacts 'acBearerToken' in its 'Show' instance to prevent accidental log exposure.
+data AdminConfig = AdminConfig
+  { acListen :: !Text
+  -- ^ Listen address in @host:port@ or @[ipv6]:port@ format (default @\"127.0.0.1:9091\"@).
+  , acBearerToken :: !(Maybe Text)
+  -- ^ Optional static bearer token required on @\/v1\/*@ endpoints (mutually exclusive with 'acBearerTokenFile').
+  , acBearerTokenFile :: !(Maybe FilePath)
+  -- ^ Optional path to a file containing the bearer token (trailing CR\/LF trimmed; mutually exclusive with 'acBearerToken').
+  , acTls :: !(Maybe TlsConfig)
+  -- ^ Optional TLS\/mTLS settings to serve the Admin API over HTTPS.
+  , acMaxConnections :: !Int
+  -- ^ Maximum concurrent Admin HTTP(S) connections (default @32@).
+  , acReadTimeoutMs :: !Int
+  -- ^ Per-request read timeout in milliseconds (default @5000@).
+  , acWriteTimeoutMs :: !Int
+  -- ^ Per-response write timeout in milliseconds (default @5000@).
+  , acIpv6Only :: !(Maybe Bool)
+  -- ^ Optional explicit @IPV6_V6ONLY@ socket option for IPv6 bind addresses.
+  }
+  deriving stock (Eq)
+
+instance Show AdminConfig where
+  show ac =
+    "AdminConfig {acListen = "
+      <> show (acListen ac)
+      <> ", acBearerToken = "
+      <> maybe "Nothing" (const "Just \"<redacted>\"") (acBearerToken ac)
+      <> ", acBearerTokenFile = "
+      <> show (acBearerTokenFile ac)
+      <> ", acTls = "
+      <> show (acTls ac)
+      <> ", acMaxConnections = "
+      <> show (acMaxConnections ac)
+      <> ", acReadTimeoutMs = "
+      <> show (acReadTimeoutMs ac)
+      <> ", acWriteTimeoutMs = "
+      <> show (acWriteTimeoutMs ac)
+      <> ", acIpv6Only = "
+      <> show (acIpv6Only ac)
+      <> "}"
+
+-- | Default 't:AdminConfig' binding loopback @127.0.0.1:9091@ with 32 max connections and 5 s timeouts.
+defaultAdminConfig :: AdminConfig
+defaultAdminConfig =
+  AdminConfig
+    { acListen = "127.0.0.1:9091"
+    , acBearerToken = Nothing
+    , acBearerTokenFile = Nothing
+    , acTls = Nothing
+    , acMaxConnections = 32
+    , acReadTimeoutMs = 5000
+    , acWriteTimeoutMs = 5000
+    , acIpv6Only = Nothing
+    }
+
+instance FromJSON AdminConfig where
+  parseJSON = withObject "AdminConfig" $ \o ->
+    AdminConfig
+      <$> o .:? "listen" .!= acListen defaultAdminConfig
+      <*> o .:? "bearer_token"
+      <*> o .:? "bearer_token_file"
+      <*> o .:? "tls"
+      <*> o .:? "max_connections" .!= acMaxConnections defaultAdminConfig
+      <*> o .:? "read_timeout_ms" .!= acReadTimeoutMs defaultAdminConfig
+      <*> o .:? "write_timeout_ms" .!= acWriteTimeoutMs defaultAdminConfig
+      <*> o .:? "ipv6_only"
+
+-- | Optional live RFC 5176 accounting session tracking configuration (#13 \/ #115).
+data SessionConfig = SessionConfig
+  { scEnabled :: !Bool
+  -- ^ Enable live @Accounting-Request@ session ingestion into @SessionTable@ (default @False@).
+  , scShards :: !Int
+  -- ^ Number of STM shards (default @16@).
+  , scTtlSeconds :: !Int
+  -- ^ Idle session expiration TTL in seconds (default @86400@ = 24 hours).
+  , scMaxEntriesPerShard :: !Int
+  -- ^ Maximum active sessions per shard before oldest-entry eviction (default @4096@).
+  }
+  deriving stock (Eq, Show)
+
+-- | Default 't:SessionConfig' (disabled by default; 16 shards, 24 h TTL, 4096 entries per shard).
+defaultSessionConfig :: SessionConfig
+defaultSessionConfig =
+  SessionConfig
+    { scEnabled = False
+    , scShards = 16
+    , scTtlSeconds = 86400
+    , scMaxEntriesPerShard = 4096
+    }
+
+instance FromJSON SessionConfig where
+  parseJSON = withObject "SessionConfig" $ \o ->
+    SessionConfig
+      <$> o .:? "enabled" .!= scEnabled defaultSessionConfig
+      <*> o .:? "shards" .!= scShards defaultSessionConfig
+      <*> o .:? "ttl_seconds" .!= scTtlSeconds defaultSessionConfig
+      <*> o .:? "max_entries_per_shard" .!= scMaxEntriesPerShard defaultSessionConfig
+

@@ -101,6 +101,7 @@ main = do
       srv <- case eSrv of
         Left err -> TIO.hPutStrLn stderr ("Failed to start Airdash2: " <> err) >> exitFailure
         Right s -> pure s
+      setServerConfigPath srv cfgPath
       sigRef <- newIORef (SignalState False False False)
       wakeVar <- newEmptyMVar
       let postSignal f = do

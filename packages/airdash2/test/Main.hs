@@ -796,6 +796,8 @@ liveIntegrationTests dict =
                           , cfgDedup = DedupConfig 16 30 1024
                           , cfgStatePin = defaultStatePinConfig
                           , cfgSecurity = defaultSecurityConfig
+                          , cfgAdmin = Nothing
+                          , cfgSessions = defaultSessionConfig
                           , cfgTelemetry =
                               defaultTelemetryConfig
                                 { telServiceName = "airdash2-test"
@@ -985,6 +987,8 @@ liveIntegrationTests dict =
                     , cfgStatePin = defaultStatePinConfig
                     , cfgSecurity = defaultSecurityConfig
                     , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                    , cfgAdmin = Nothing
+                    , cfgSessions = defaultSessionConfig
                     }
                 -- Custom pure Haskell Policy using Pipeline combinators
                 routes =
@@ -1180,6 +1184,8 @@ liveIntegrationTests dict =
                     , cfgStatePin = defaultStatePinConfig
                     , cfgSecurity = defaultSecurityConfig
                     , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True, telSampleRatio = 1.0}
+                    , cfgAdmin = Nothing
+                    , cfgSessions = defaultSessionConfig
                     }
             eSrv <- runServerFromConfig cfg
             srv <- either (assertFailure . T.unpack) pure eSrv
@@ -1360,6 +1366,8 @@ liveIntegrationTests dict =
                   , cfgStatePin = defaultStatePinConfig
                     , cfgSecurity = defaultSecurityConfig
                   , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True, telSampleRatio = 1.0}
+                  , cfgAdmin = Nothing
+                  , cfgSessions = defaultSessionConfig
                   }
           eSrv <- runServerFromConfig cfg
           srv <- either (assertFailure . T.unpack) pure eSrv
@@ -1435,6 +1443,8 @@ liveIntegrationTests dict =
                   , cfgStatePin = defaultStatePinConfig
                   , cfgSecurity = defaultSecurityConfig
                   , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                  , cfgAdmin = Nothing
+                  , cfgSessions = defaultSessionConfig
                   }
           eSrv <- runServerFromConfig cfg
           srv <- either (assertFailure . T.unpack) pure eSrv
@@ -1472,6 +1482,8 @@ liveIntegrationTests dict =
                 , cfgStatePin = defaultStatePinConfig
                 , cfgSecurity = defaultSecurityConfig
                 , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                , cfgAdmin = Nothing
+                , cfgSessions = defaultSessionConfig
                 }
             ioHandler :: CustomDbEffect a -> IO a
             ioHandler (FetchTenantVlan _) = do
@@ -1576,6 +1588,8 @@ liveIntegrationTests dict =
                       , secMaxProxyHops = 2
                       }
                 , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                , cfgAdmin = Nothing
+                , cfgSessions = defaultSessionConfig
                 }
         eSrv <- runServerFromConfig cfg
         srv <- either (assertFailure . T.unpack) pure eSrv
@@ -1835,6 +1849,8 @@ liveIntegrationTests dict =
                 , cfgStatePin = defaultStatePinConfig
                 , cfgSecurity = defaultSecurityConfig
                 , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True, telSampleRatio = 1.0}
+                , cfgAdmin = Nothing
+                , cfgSessions = defaultSessionConfig
                 }
         Right srv <- runServerFromConfig cfg
         bracket (pure srv) stopServer $ \s -> do
@@ -1874,6 +1890,8 @@ liveIntegrationTests dict =
                 , cfgStatePin = defaultStatePinConfig
                 , cfgSecurity = defaultSecurityConfig
                 , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True, telSampleRatio = 1.0}
+                , cfgAdmin = Nothing
+                , cfgSessions = defaultSessionConfig
                 }
             acceptAllPol _ = pure (DecisionAccept [])
         Right srv <- runServerWithPolicy cfg acceptAllPol
@@ -1976,6 +1994,8 @@ liveIntegrationTests dict =
                 , cfgStatePin = defaultStatePinConfig
                 , cfgSecurity = defaultSecurityConfig -- 30s read timeout
                 , cfgTelemetry = defaultTelemetryConfig
+                , cfgAdmin = Nothing
+                , cfgSessions = defaultSessionConfig
                 }
         Right srv <- runServerFromConfig cfg
         let port = serverBoundPorts srv Map.! "tcp-stop"
@@ -2144,6 +2164,8 @@ liveIntegrationTests dict =
                     , cfgStatePin = defaultStatePinConfig
                     , cfgSecurity = defaultSecurityConfig
                     , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True, telSampleRatio = 1.0}
+                    , cfgAdmin = Nothing
+                    , cfgSessions = defaultSessionConfig
                     }
                 cfgActive = mkCfg activeSrvCert activeSrvKey activeCliCert activeCliKey
                 cfgBadSrv = mkCfg badCert badKey activeCliCert activeCliKey
@@ -2342,6 +2364,8 @@ liveIntegrationTests dict =
                   , cfgStatePin = defaultStatePinConfig
                   , cfgSecurity = defaultSecurityConfig
                   , cfgTelemetry = defaultTelemetryConfig
+                  , cfgAdmin = Nothing
+                  , cfgSessions = defaultSessionConfig
                   }
               tryRadSecRequest port mCliCertKey pid = do
                 let tlsCfg =
@@ -2421,6 +2445,8 @@ liveIntegrationTests dict =
                 , cfgStatePin = defaultStatePinConfig
                 , cfgSecurity = defaultSecurityConfig
                 , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True, telSampleRatio = 1.0, telLogRequests = logReqs}
+                , cfgAdmin = Nothing
+                , cfgSessions = defaultSessionConfig
                 }
             acceptAll _ = pure (DecisionAccept [])
         srvOn <- either (assertFailure . T.unpack) pure =<< runServerWithPolicy (mkCfg True) acceptAll
@@ -2531,6 +2557,8 @@ liveIntegrationTests dict =
                 , cfgStatePin = defaultStatePinConfig
                 , cfgSecurity = defaultSecurityConfig
                 , cfgTelemetry = defaultTelemetryConfig
+                , cfgAdmin = Nothing
+                , cfgSessions = defaultSessionConfig
                 }
         assertBool "auditConfigWarnings flags <16-byte UDP secret" (any ("weak UDP shared secret" `T.isInfixOf`) (auditConfigWarnings weakCfg))
         case validateConfig (weakCfg {cfgSecurity = defaultSecurityConfig {secMinUdpSecretBytes = 16}}) of
@@ -2571,6 +2599,8 @@ liveIntegrationTests dict =
                       , secAllowedRealms = [".allowed.example"]
                       }
                 , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True, telSampleRatio = 1.0}
+                , cfgAdmin = Nothing
+                , cfgSessions = defaultSessionConfig
                 }
             acceptAll _ = pure (DecisionAccept [])
         srv <- either (assertFailure . T.unpack) pure =<< runServerWithPolicy liveCfg acceptAll
@@ -2630,6 +2660,8 @@ liveIntegrationTests dict =
                 , cfgStatePin = defaultStatePinConfig
                 , cfgSecurity = defaultSecurityConfig {secCoaReplayWindowSec = 60}
                 , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True, telSampleRatio = 1.0, telBatchSize = 512}
+                , cfgAdmin = Nothing
+                , cfgSessions = defaultSessionConfig
                 }
             pol pkt =
               case pktCode pkt of
@@ -2786,6 +2818,8 @@ liveIntegrationTests dict =
                       , cfgStatePin = defaultStatePinConfig
                       , cfgSecurity = defaultSecurityConfig
                       , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True, telSampleRatio = 1.0, telBatchSize = 512}
+                      , cfgAdmin = Nothing
+                      , cfgSessions = defaultSessionConfig
                       }
                   routeByUser pkt = do
                     let target =
@@ -2866,6 +2900,8 @@ liveIntegrationTests dict =
                 , cfgStatePin = defaultStatePinConfig
                 , cfgSecurity = defaultSecurityConfig {secMaxTcpConnections = 1}
                 , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True, telSampleRatio = 1.0, telBatchSize = 512}
+                , cfgAdmin = Nothing
+                , cfgSessions = defaultSessionConfig
                 }
             acceptAll _ = pure (DecisionAccept [])
         srv <- either (assertFailure . T.unpack) pure =<< runServerWithPolicy cfg acceptAll
@@ -2983,6 +3019,8 @@ liveIntegrationTests dict =
                   , cfgStatePin = defaultStatePinConfig
                   , cfgSecurity = defaultSecurityConfig
                   , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True, telSampleRatio = 1.0, telBatchSize = 512}
+                  , cfgAdmin = Nothing
+                  , cfgSessions = defaultSessionConfig
                   }
           srv <- either (assertFailure . T.unpack) pure =<< runServerFromConfig cfg
           bracket (pure srv) stopServer $ \s -> do
@@ -3064,6 +3102,8 @@ liveIntegrationTests dict =
                 , cfgStatePin = defaultStatePinConfig
                 , cfgSecurity = defaultSecurityConfig
                 , cfgTelemetry = defaultTelemetryConfig {telPrometheusListen = Just "127.0.0.1:0", telSampleRatio = 1.0}
+                , cfgAdmin = Nothing
+                , cfgSessions = defaultSessionConfig
                 }
             acceptAll _ = pure (DecisionAccept [])
         srv <- either (assertFailure . T.unpack) pure =<< runServerWithPolicy cfg acceptAll
@@ -3232,6 +3272,8 @@ liveIntegrationTests dict =
                   , cfgDedup = defaultDedupConfig
                   , cfgStatePin = defaultStatePinConfig
                   , cfgSecurity = defaultSecurityConfig
+                  , cfgAdmin = Nothing
+                  , cfgSessions = defaultSessionConfig
                   , cfgTelemetry =
                       defaultTelemetryConfig
                         { telServiceName = "airdash2-grpc-test"
@@ -3326,6 +3368,8 @@ liveIntegrationTests dict =
                   , cfgStatePin = defaultStatePinConfig
                   , cfgSecurity = defaultSecurityConfig -- secRequireMessageAuthenticator = False!
                   , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True, telFlushIntervalMs = 50}
+                  , cfgAdmin = Nothing
+                  , cfgSessions = defaultSessionConfig
                   }
           bracket (startServer cfg Nothing >>= either (fail . T.unpack) pure) stopServer $ \srv -> do
             Just authPort <- pure (Map.lookup "auth-122" (serverBoundPorts srv))
@@ -3659,6 +3703,8 @@ liveIntegrationTests dict =
                   defaultStatePinConfig
                   defaultSecurityConfig
                   defaultTelemetryConfig
+                  Nothing
+                  defaultSessionConfig
           assertBool "Plaintext http:// REST backend must emit audit warning" (any ("plaintext http://" `T.isInfixOf`) (auditConfigWarnings (mkCfg "http://auth.internal:8080")))
           auditConfigWarnings (mkCfg "https://auth.internal:8443") @?= []
     , testCase "Issue #126: stream write timeout disconnects single-packet slow reader, cancels handlers, handles 1-byte trickles, and avoids RadSec TLS.bye deadlock" $ do
@@ -4057,6 +4103,8 @@ liveIntegrationTests dict =
                 defaultStatePinConfig
                 defaultSecurityConfig
                 telCfg
+                Nothing
+                defaultSessionConfig
             cfgShown = T.pack (show fullCfg)
         assertBool "TelemetryConfig Show must redact OTLP headers" (not ("OTLP_TOK_333" `T.isInfixOf` T.pack (show telCfg)))
         assertBool "AirdashConfig Show must redact client secret" (not ("CLIENT_SEC_555" `T.isInfixOf` cfgShown))
@@ -4266,6 +4314,8 @@ liveIntegrationTests dict =
                   , cfgStatePin = StatePinConfig 4 60 64
                   , cfgSecurity = defaultSecurityConfig
                   , cfgTelemetry = defaultTelemetryConfig
+                  , cfgAdmin = Nothing
+                  , cfgSessions = defaultSessionConfig
                   }
           eSrv <- startServer cfgBusy Nothing
           case eSrv of
@@ -4505,6 +4555,8 @@ liveIntegrationTests dict =
                 , cfgStatePin = StatePinConfig 4 60 64
                 , cfgSecurity = defaultSecurityConfig
                 , cfgTelemetry = defaultTelemetryConfig
+                , cfgAdmin = Nothing
+                , cfgSessions = defaultSessionConfig
                 }
             customPol :: Policy
             customPol _ = pure (DecisionAccept [RawAvp 18 "from-custom-policy"])
@@ -5290,6 +5342,8 @@ liveIntegrationTests dict =
                           , cfgStatePin = StatePinConfig 4 60 64
                           , cfgSecurity = defaultSecurityConfig
                           , cfgTelemetry = defaultTelemetryConfig
+                          , cfgAdmin = Nothing
+                          , cfgSessions = defaultSessionConfig
                           }
                   eSrv <- startServer srvCfg Nothing
                   srv <- either (assertFailure . T.unpack) pure eSrv
@@ -5387,6 +5441,8 @@ liveIntegrationTests dict =
                       , cfgDedup = DedupConfig 4 5 64
                       , cfgStatePin = StatePinConfig 4 60 64
                       , cfgSecurity = defaultSecurityConfig
+                      , cfgAdmin = Nothing
+                      , cfgSessions = defaultSessionConfig
                       , cfgTelemetry =
                           defaultTelemetryConfig
                             { telEnableInMemory = True
@@ -5572,6 +5628,8 @@ liveIntegrationTests dict =
                       , secAuthFailMaxPerMin = 2
                       }
                 , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True, telFlushIntervalMs = 20}
+                , cfgAdmin = Nothing
+                , cfgSessions = defaultSessionConfig
                 }
             pol :: Policy
             pol pkt = do
@@ -5720,6 +5778,8 @@ liveIntegrationTests dict =
                           , secRequireMessageAuthenticator = False
                           }
                     , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = False}
+                    , cfgAdmin = Nothing
+                    , cfgSessions = defaultSessionConfig
                     }
             eSrv <- runServerFromConfig cfg
             srv <- either (assertFailure . T.unpack) pure eSrv
@@ -5821,6 +5881,8 @@ liveIntegrationTests dict =
                         , secRequireMessageAuthenticator = False
                         }
                   , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = False}
+                  , cfgAdmin = Nothing
+                  , cfgSessions = defaultSessionConfig
                   }
           eStuckSrv <- runServerFromConfig stuckCfg
           stuckSrv <- either (assertFailure . T.unpack) pure eStuckSrv
@@ -5929,6 +5991,8 @@ liveIntegrationTests dict =
                 , cfgStatePin = StatePinConfig 4 60 64
                 , cfgSecurity = defaultSecurityConfig {secShutdownDrainTimeoutMs = 1000, secRequireMessageAuthenticator = False}
                 , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = False}
+                , cfgAdmin = Nothing
+                , cfgSessions = defaultSessionConfig
                 }
         replicateM_ 20 $ do
           eSrv <- runServerFromConfig cfg
@@ -6335,6 +6399,8 @@ liveIntegrationTests dict =
                             , secEnableProtocolError = True
                             }
                       , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = False}
+                      , cfgAdmin = Nothing
+                      , cfgSessions = defaultSessionConfig
                       }
               eSrv <- runServerFromConfig cfg
               srv <- either (assertFailure . T.unpack) pure eSrv
@@ -6639,6 +6705,8 @@ liveIntegrationTests dict =
                   , cfgStatePin = defaultStatePinConfig
                   , cfgSecurity = defaultSecurityConfig
                   , cfgTelemetry = defaultTelemetryConfig {telEnableInMemory = True}
+                  , cfgAdmin = Nothing
+                  , cfgSessions = defaultSessionConfig
                   }
               echoClientIdPolicy :: Policy
               echoClientIdPolicy _ = do
@@ -6715,6 +6783,8 @@ liveIntegrationTests dict =
                   , cfgStatePin = defaultStatePinConfig
                   , cfgSecurity = defaultSecurityConfig
                   , cfgTelemetry = defaultTelemetryConfig
+                  , cfgAdmin = Nothing
+                  , cfgSessions = defaultSessionConfig
                   }
               acceptPol :: Policy
               acceptPol _ = pure (DecisionAccept [RawAvp 18 "crl-ok"])
@@ -6783,6 +6853,8 @@ liveIntegrationTests dict =
                       , cfgStatePin = defaultStatePinConfig
                       , cfgSecurity = defaultSecurityConfig
                       , cfgTelemetry = defaultTelemetryConfig
+                      , cfgAdmin = Nothing
+                      , cfgSessions = defaultSessionConfig
                       }
               acceptPol :: Policy
               acceptPol _ = pure (DecisionAccept [RawAvp 18 "alpn-ok"])
@@ -6880,6 +6952,8 @@ liveIntegrationTests dict =
                         , cfgStatePin = defaultStatePinConfig
                         , cfgSecurity = defaultSecurityConfig
                         , cfgTelemetry = defaultTelemetryConfig
+                        , cfgAdmin = Nothing
+                        , cfgSessions = defaultSessionConfig
                         }
                 acceptPol :: Policy
                 acceptPol _ = pure (DecisionAccept [RawAvp 18 "ocsp-ok"])
@@ -7035,6 +7109,8 @@ liveIntegrationTests dict =
                   , cfgStatePin = defaultStatePinConfig
                   , cfgSecurity = defaultSecurityConfig
                   , cfgTelemetry = defaultTelemetryConfig
+                  , cfgAdmin = Nothing
+                  , cfgSessions = defaultSessionConfig
                   }
               echoUserPol :: Policy
               echoUserPol pkt = do
@@ -7207,6 +7283,8 @@ liveIntegrationTests dict =
                   , cfgStatePin = defaultStatePinConfig
                   , cfgSecurity = defaultSecurityConfig
                   , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                  , cfgAdmin = Nothing
+                  , cfgSessions = defaultSessionConfig
                   }
           Right srv <- runServerFromConfig srvCfg
           flip finally (stopServer srv) $ do
@@ -7325,6 +7403,8 @@ liveIntegrationTests dict =
                   , cfgStatePin = defaultStatePinConfig
                   , cfgSecurity = defaultSecurityConfig
                   , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                  , cfgAdmin = Nothing
+                  , cfgSessions = defaultSessionConfig
                   }
           Right upSrv <- runServerFromConfig upCfg
           flip finally (stopServer upSrv) $ do
@@ -7369,6 +7449,8 @@ liveIntegrationTests dict =
                     , cfgStatePin = defaultStatePinConfig
                     , cfgSecurity = defaultSecurityConfig
                     , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                    , cfgAdmin = Nothing
+                    , cfgSessions = defaultSessionConfig
                     }
             Right proxySrv <- runServerFromConfig proxyCfg
             flip finally (stopServer proxySrv) $ do
@@ -7565,6 +7647,8 @@ liveIntegrationTests dict =
                   , cfgStatePin = defaultStatePinConfig
                   , cfgSecurity = defaultSecurityConfig {secFipsMode = True}
                   , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                  , cfgAdmin = Nothing
+                  , cfgSessions = defaultSessionConfig
                   }
           Right fipsSrv <- runServerFromConfig fipsSrvCfg
           flip finally (stopServer fipsSrv) $ do
@@ -7670,6 +7754,8 @@ liveIntegrationTests dict =
                   , cfgStatePin = defaultStatePinConfig
                   , cfgSecurity = defaultSecurityConfig {secMaxInFlightRequests = 1024}
                   , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                  , cfgAdmin = Nothing
+                  , cfgSessions = defaultSessionConfig
                   }
               slowEchoPol :: PolicyExt IO
               slowEchoPol pkt = do
@@ -7740,6 +7826,8 @@ liveIntegrationTests dict =
                   , cfgStatePin = defaultStatePinConfig
                   , cfgSecurity = defaultSecurityConfig
                   , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                  , cfgAdmin = Nothing
+                  , cfgSessions = defaultSessionConfig
                   }
           Right dualSrv <- runServerFromConfig dualCfg
           flip finally (stopServer dualSrv) $ do
@@ -7816,6 +7904,8 @@ liveIntegrationTests dict =
                   , cfgStatePin = defaultStatePinConfig
                   , cfgSecurity = defaultSecurityConfig
                   , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                  , cfgAdmin = Nothing
+                  , cfgSessions = defaultSessionConfig
                   }
           Right up11Srv <- runServerWithPolicy up11Cfg up11Policy
           flip finally (stopServer up11Srv) $ do
@@ -7856,6 +7946,8 @@ liveIntegrationTests dict =
                     , cfgStatePin = defaultStatePinConfig
                     , cfgSecurity = defaultSecurityConfig
                     , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                    , cfgAdmin = Nothing
+                    , cfgSessions = defaultSessionConfig
                     }
             Right proxy10To11 <- runServerFromConfig proxy10To11Cfg
             flip finally (stopServer proxy10To11) $ do
@@ -7917,6 +8009,8 @@ liveIntegrationTests dict =
                   , cfgStatePin = defaultStatePinConfig
                   , cfgSecurity = defaultSecurityConfig
                   , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                  , cfgAdmin = Nothing
+                  , cfgSessions = defaultSessionConfig
                   }
           Right up10Srv <- runServerWithPolicy up10Cfg up10Policy
           flip finally (stopServer up10Srv) $ do
@@ -7956,6 +8050,8 @@ liveIntegrationTests dict =
                     , cfgStatePin = defaultStatePinConfig
                     , cfgSecurity = defaultSecurityConfig
                     , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                    , cfgAdmin = Nothing
+                    , cfgSessions = defaultSessionConfig
                     }
             Right proxy11To10 <- runServerFromConfig proxy11To10Cfg
             flip finally (stopServer proxy11To10) $ do
@@ -8025,6 +8121,8 @@ liveIntegrationTests dict =
                 , cfgStatePin = defaultStatePinConfig
                 , cfgSecurity = defaultSecurityConfig {secCoaReplayWindowSec = 4}
                 , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                , cfgAdmin = Nothing
+                , cfgSessions = defaultSessionConfig
                 }
             countingCoaPol :: PolicyExt IO
             countingCoaPol _ = do
@@ -8115,6 +8213,281 @@ liveIntegrationTests dict =
           pktCode dAck2 @?= DisconnectAck
           getAttrByName dict "Reply-Message" dAck2 @?= Right (Just (ValText "exec-2"))
           readTVarIO execCountVar >>= (@?= 2)
+    , testCase "Issue #141: Admin HTTP/HTTPS(mTLS) Control API (/healthz, /readyz, /v1/status, /v1/reload, upstream drain/undrain)" $ do
+        -- 1. Config validation guardrails & Show redaction
+        let unauthPublicYaml =
+              BS8.unlines
+                [ "admin:"
+                , "  listen: \"0.0.0.0:9091\""
+                ]
+        case parseConfigYaml unauthPublicYaml of
+          Left err -> assertBool ("Expected non-loopback auth error, got: " <> T.unpack err) ("non-loopback" `T.isInfixOf` T.toLower err)
+          Right _ -> assertFailure "Expected unauthenticated 0.0.0.0 admin.listen to be rejected"
+
+        let bothTokensYaml =
+              BS8.unlines
+                [ "admin:"
+                , "  listen: \"127.0.0.1:9091\""
+                , "  bearer_token: \"tok1\""
+                , "  bearer_token_file: \"/tmp/tok\""
+                ]
+        case parseConfigYaml bothTokensYaml of
+          Left err -> assertBool ("Expected mutually exclusive bearer token error, got: " <> T.unpack err) ("mutually exclusive" `T.isInfixOf` T.toLower err)
+          Right _ -> assertFailure "Expected bearer_token + bearer_token_file to be rejected"
+
+        let authPublicYaml =
+              BS8.unlines
+                [ "admin:"
+                , "  listen: \"0.0.0.0:9091\""
+                , "  bearer_token: \"SUPER_SECRET_ADMIN_TOK_141\""
+                ]
+        case parseConfigYaml authPublicYaml of
+          Left err -> assertFailure ("Expected authenticated 0.0.0.0 admin config to parse, got: " <> T.unpack err)
+          Right parsed ->
+            assertBool "AdminConfig Show must redact bearer_token" (not ("SUPER_SECRET_ADMIN_TOK_141" `T.isInfixOf` T.pack (show parsed)))
+
+        -- Helper for raw HTTP/1.1 request over plain TCP socket
+        let parseHttpResp raw =
+              let (hdrPart, bodyPart) = BS.breakSubstring "\r\n\r\n" raw
+                  body = BS.drop 4 bodyPart
+                  statusLine = BS.takeWhile (/= 13) hdrPart
+                  code =
+                    case BS8.words statusLine of
+                      (_ : c : _) -> maybe 0 id (readMaybeInt (BS8.unpack c))
+                      _ -> 0
+               in (code, body)
+            readMaybeInt s = case reads s of [(n, "")] -> Just (n :: Int); _ -> Nothing
+            recvAllSock sock acc = do
+              c <- SB.recv sock 4096
+              if BS.null c then pure acc else recvAllSock sock (acc <> c)
+            sendHttp port method path mToken body =
+              let hints = Sock.defaultHints {addrSocketType = Stream}
+                  authHdr = maybe "" (\t -> "Authorization: Bearer " <> t <> "\r\n") mToken
+                  reqWire =
+                    method
+                      <> " "
+                      <> path
+                      <> " HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      <> authHdr
+                      <> "Content-Length: "
+                      <> BS8.pack (show (BS.length body))
+                      <> "\r\nConnection: close\r\n\r\n"
+                      <> body
+               in do
+                    ai <- resolveAddrOne hints "127.0.0.1" (show port)
+                    bracket (Sock.openSocket ai) Sock.close $ \sock -> do
+                      Sock.connect sock (addrAddress ai)
+                      SB.sendAll sock reqWire
+                      raw <- recvAllSock sock BS.empty
+                      pure (parseHttpResp raw)
+            recvAllTls ctx acc = do
+              c <- TLS.recvData ctx `catch` (\(_ :: SomeException) -> pure BS.empty)
+              if BS.null c then pure acc else recvAllTls ctx (acc <> c)
+            sendHttps port tlsCfg method path mToken body = do
+              Right cliParams <- buildClientTlsParams "127.0.0.1" port (Just (tlsCfg {tlsAlpnProtocols = [], tlsRequireAlpn = False}))
+              let hints = Sock.defaultHints {addrSocketType = Stream}
+                  authHdr = maybe "" (\t -> "Authorization: Bearer " <> t <> "\r\n") mToken
+                  reqWire =
+                    method
+                      <> " "
+                      <> path
+                      <> " HTTP/1.1\r\nHost: localhost\r\n"
+                      <> authHdr
+                      <> "Content-Length: "
+                      <> BS8.pack (show (BS.length body))
+                      <> "\r\nConnection: close\r\n\r\n"
+                      <> body
+              ai <- resolveAddrOne hints "127.0.0.1" (show port)
+              bracket (Sock.openSocket ai) Sock.close $ \sock -> do
+                Sock.connect sock (addrAddress ai)
+                tlsCtx <- TLS.contextNew sock cliParams
+                TLS.handshake tlsCtx
+                TLS.sendData tlsCtx (BL.fromStrict reqWire)
+                raw <- recvAllTls tlsCtx BS.empty
+                pure (parseHttpResp raw)
+
+        -- 2. Live HTTP Admin API with bearer_token_file, /healthz, /readyz, /v1/status, drain/undrain, reload
+        withSystemTempDirectory "airdash2-admin141" $ \tmpDir -> do
+          let tokFile = tmpDir </> "admin.token"
+              upSec = SharedSecret "up-admin-sec-141"
+              cliSec = SharedSecret "cli-admin-sec-141"
+          BS8.writeFile tokFile "admin-tok-from-file-141\n"
+          let upCfg =
+                AirdashConfig
+                  { cfgDictionaries = []
+                  , cfgListeners = [ListenerConfig "up-udp" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]
+                  , cfgClients = [ClientDef (ClientId "proxy-141") "Proxy" "127.0.0.1" upSec Nothing False]
+                  , cfgUpstreams = []
+                  , cfgBackends = []
+                  , cfgRoutes = [RouteConfig "ok" (RouteMatchConfig Nothing Nothing Nothing Nothing [] Map.empty) [] (ActionAccept [AttrMutation "set" "Reply-Message" (Just "up-ok-141")])]
+                  , cfgDedup = defaultDedupConfig
+                  , cfgStatePin = defaultStatePinConfig
+                  , cfgSecurity = defaultSecurityConfig
+                  , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                  , cfgAdmin = Nothing
+                  , cfgSessions = defaultSessionConfig
+                  }
+          Right upSrv <- runServerFromConfig upCfg
+          flip finally (stopServer upSrv) $ do
+            let upPort = serverBoundPorts upSrv Map.! "up-udp"
+                admCfg =
+                  defaultAdminConfig
+                    { acListen = "127.0.0.1:0"
+                    , acBearerTokenFile = Just tokFile
+                    }
+                srvCfg =
+                  AirdashConfig
+                    { cfgDictionaries = []
+                    , cfgListeners = [ListenerConfig "rad-udp" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]
+                    , cfgClients = [ClientDef (ClientId "nas-141") "NAS" "127.0.0.1" cliSec Nothing False]
+                    , cfgUpstreams =
+                        [ UpstreamDef
+                            { udId = TargetId "up-1"
+                            , udHost = "127.0.0.1"
+                            , udPort = upPort
+                            , udTransport = TransportUDP
+                            , udSecret = Just upSec
+                            , udTimeoutMs = 1500
+                            , udRetries = 0
+                            , udMinPoolSize = 1
+                            , udMaxPoolSize = 2
+                            , udTls = Nothing
+                            , udStatusServerProbe = defaultHealthCheckConfig
+                            , udRetransmit = Nothing
+                            , udMaxPacketLength = Nothing
+                            , udReverseCoa = False
+                            }
+                        ]
+                    , cfgBackends = []
+                    , cfgRoutes =
+                        [ RouteConfig
+                            "fwd-up1"
+                            (RouteMatchConfig Nothing Nothing Nothing Nothing [] Map.empty)
+                            []
+                            (ActionForward (ForwardActionConfig [TargetId "up-1"] (RpcPrimaryOnly Nothing) AmcFromPrimary PdcCancelRemaining False False True))
+                        ]
+                    , cfgDedup = defaultDedupConfig
+                    , cfgStatePin = defaultStatePinConfig
+                    , cfgSecurity = defaultSecurityConfig
+                    , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                    , cfgAdmin = Just admCfg
+                    , cfgSessions = defaultSessionConfig
+                    }
+            Right srv <- runServerFromConfig srvCfg
+            flip finally (stopServer srv) $ do
+              let radPort = serverBoundPorts srv Map.! "rad-udp"
+              admPort <- maybe (assertFailure "Expected serverAdminPort Just") pure (serverAdminPort srv)
+
+              -- 2a. Unauthenticated /healthz & /readyz succeed
+              (cHealth, bHealth) <- sendHttp admPort "GET" "/healthz" Nothing BS.empty
+              cHealth @?= 200
+              assertBool ("Expected ok status in /healthz: " <> BS8.unpack bHealth) ("\"ok\"" `BS.isInfixOf` bHealth)
+
+              (cReady, _) <- sendHttp admPort "GET" "/readyz" Nothing BS.empty
+              cReady @?= 200
+
+              -- 2b. /v1/status enforces bearer token
+              (cNoAuth, _) <- sendHttp admPort "GET" "/v1/status" Nothing BS.empty
+              cNoAuth @?= 401
+              (cBadAuth, _) <- sendHttp admPort "GET" "/v1/status" (Just "wrong-token") BS.empty
+              cBadAuth @?= 401
+              (cOkAuth, bStatus) <- sendHttp admPort "GET" "/v1/status" (Just "admin-tok-from-file-141") BS.empty
+              cOkAuth @?= 200
+              assertBool ("Expected generation 1 in /v1/status: " <> BS8.unpack bStatus) ("\"generation\":1" `BS.isInfixOf` bStatus)
+              assertBool ("Expected up-1 in /v1/status: " <> BS8.unpack bStatus) ("\"up-1\"" `BS.isInfixOf` bStatus)
+
+              -- 2c. Live RADIUS request succeeds while up-1 is undrained
+              let mkReq i = finalizeRequest dict cliSec True (Packet AccessRequest i (Authenticator (BS.replicate 16 i)) [RawAvp 1 "alice"])
+              r1 <- sendUdpOnce radPort (encodePacket (mkReq 1))
+              pktCode r1 @?= AccessAccept
+
+              -- 2d. Drain up-1 -> /readyz returns 503, live RADIUS skips drained up-1, unknown target returns 404
+              (cDrain404, _) <- sendHttp admPort "POST" "/v1/upstreams/no-such-up/drain" (Just "admin-tok-from-file-141") BS.empty
+              cDrain404 @?= 404
+
+              (cDrain, bDrain) <- sendHttp admPort "POST" "/v1/upstreams/up-1/drain" (Just "admin-tok-from-file-141") BS.empty
+              cDrain @?= 200
+              assertBool ("Expected drained:true: " <> BS8.unpack bDrain) ("\"drained\":true" `BS.isInfixOf` bDrain)
+
+              (cNotReady, _) <- sendHttp admPort "GET" "/readyz" Nothing BS.empty
+              cNotReady @?= 503
+
+              mDrainedResp <- sendUdpOnceMaybe radPort radPort (encodePacket (mkReq 2))
+              mDrainedResp @?= Nothing
+
+              -- 2e. POST /v1/reload bumps generation to 2 AND preserves administrative drain on up-1
+              (cReload, bReload) <- sendHttp admPort "POST" "/v1/reload" (Just "admin-tok-from-file-141") BS.empty
+              cReload @?= 200
+              assertBool ("Expected generation:2 after reload: " <> BS8.unpack bReload) ("\"generation\":2" `BS.isInfixOf` bReload)
+              (cStillNotReady, _) <- sendHttp admPort "GET" "/readyz" Nothing BS.empty
+              cStillNotReady @?= 503
+
+              -- 2f. Undrain up-1 -> /readyz returns 200 again & live RADIUS succeeds
+              (cUndrain, bUndrain) <- sendHttp admPort "POST" "/v1/upstreams/up-1/undrain" (Just "admin-tok-from-file-141") BS.empty
+              cUndrain @?= 200
+              assertBool ("Expected drained:false: " <> BS8.unpack bUndrain) ("\"drained\":false" `BS.isInfixOf` bUndrain)
+
+              (cReadyAgain, _) <- sendHttp admPort "GET" "/readyz" Nothing BS.empty
+              cReadyAgain @?= 200
+
+              r3 <- sendUdpOnce radPort (encodePacket (mkReq 3))
+              pktCode r3 @?= AccessAccept
+
+          -- 3. Live HTTPS + mTLS Admin API (valid client cert succeeds, missing client cert rejected, reload-tls rotates Admin TLS)
+          (caCert, srvCert, srvKey, cliACert, cliAKey, _, _, _, _) <- generateTestCaAndPeers tmpDir Nothing
+          let srvTls =
+                defaultTlsConfig
+                  { tlsCertFile = Just srvCert
+                  , tlsKeyFile = Just srvKey
+                  , tlsCaFile = Just caCert
+                  , tlsRequireClientCert = True
+                  }
+              cliTlsOk =
+                defaultTlsConfig
+                  { tlsCertFile = Just cliACert
+                  , tlsKeyFile = Just cliAKey
+                  , tlsCaFile = Just caCert
+                  , tlsRequireClientCert = False
+                  , tlsServerName = Just "localhost"
+                  }
+              cliTlsNoCert =
+                defaultTlsConfig
+                  { tlsCertFile = Nothing
+                  , tlsKeyFile = Nothing
+                  , tlsCaFile = Just caCert
+                  , tlsRequireClientCert = False
+                  , tlsServerName = Just "localhost"
+                  }
+              httpsSrvCfg =
+                AirdashConfig
+                  { cfgDictionaries = []
+                  , cfgListeners = [ListenerConfig "udp-https-141" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]
+                  , cfgClients = [ClientDef (ClientId "nas-https") "NAS" "127.0.0.1" cliSec Nothing False]
+                  , cfgUpstreams = []
+                  , cfgBackends = []
+                  , cfgRoutes = []
+                  , cfgDedup = defaultDedupConfig
+                  , cfgStatePin = defaultStatePinConfig
+                  , cfgSecurity = defaultSecurityConfig
+                  , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                  , cfgAdmin = Just (defaultAdminConfig {acListen = "127.0.0.1:0", acTls = Just srvTls})
+                  , cfgSessions = defaultSessionConfig
+                  }
+          Right httpsSrv <- runServerFromConfig httpsSrvCfg
+          flip finally (stopServer httpsSrv) $ do
+            httpsPort <- maybe (assertFailure "Expected HTTPS admin port") pure (serverAdminPort httpsSrv)
+            (cHttps, bHttps) <- sendHttps httpsPort cliTlsOk "GET" "/v1/status" Nothing BS.empty
+            cHttps @?= 200
+            assertBool ("Expected generation:1 over HTTPS mTLS: " <> BS8.unpack bHttps) ("\"generation\":1" `BS.isInfixOf` bHttps)
+
+            (cTlsRel, bTlsRel) <- sendHttps httpsPort cliTlsOk "POST" "/v1/reload-tls" Nothing BS.empty
+            cTlsRel @?= 200
+            assertBool ("Expected tls_contexts:1 after reload-tls: " <> BS8.unpack bTlsRel) ("\"tls_contexts\":1" `BS.isInfixOf` bTlsRel)
+
+            eNoCert <- try @SomeException (sendHttps httpsPort cliTlsNoCert "GET" "/v1/status" Nothing BS.empty)
+            case eNoCert of
+              Left _ -> pure ()
+              Right (code, _) -> assertBool ("Expected mTLS handshake failure or empty/0 status without client cert, got: " <> show code) (code == 0)
     ]
   where
     sendUdpOnceMaybe _ port wire =

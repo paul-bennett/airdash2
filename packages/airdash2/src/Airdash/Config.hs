@@ -76,9 +76,11 @@ import Network.ProtoDict
 import Network.Radius'.Types (IPv4 (..), PacketCode (..), SharedSecret (..), ipv6ToWord64Pair, parseIPv4, parseIPv6, word8ToCode)
 import Network.Radius'.Wire (maxPacketLength, maxStreamPacketLength)
 import System.Environment (lookupEnv)
+import Airdash.Admin (isLoopbackHost)
 import Airdash.Auth.Backend
 import Airdash.Pipeline
 import Airdash.Policy (Policy, WeightedTarget (..), defaultHashAttrs)
+import Airdash.Telemetry.Prometheus (parseListenHostPort)
 import Airdash.Telemetry.Types (TelemetryConfig (..), defaultTelemetryConfig)
 import Airdash.Transport.CertMatch (matchClientCertWith, validateCertMatchConfig)
 import Airdash.Types
@@ -123,6 +125,10 @@ data AirdashConfig = AirdashConfig
   , cfgStatePin :: !StatePinConfig
   , cfgSecurity :: !SecurityConfig
   , cfgTelemetry :: !TelemetryConfig
+  , cfgAdmin :: !(Maybe AdminConfig)
+  -- ^ Optional Admin \/ Control HTTP(S) API listener configuration (#141).
+  , cfgSessions :: !SessionConfig
+  -- ^ Optional live RFC 5176 accounting session tracking configuration (#13 \/ #115).
   }
   deriving stock (Eq)
 
@@ -148,6 +154,10 @@ instance Show AirdashConfig where
       <> show (cfgSecurity cfg)
       <> ", cfgTelemetry = "
       <> show (cfgTelemetry cfg)
+      <> ", cfgAdmin = "
+      <> show (cfgAdmin cfg)
+      <> ", cfgSessions = "
+      <> show (cfgSessions cfg)
       <> "}"
 
 instance FromJSON AirdashConfig where
@@ -168,6 +178,8 @@ instance FromJSON AirdashConfig where
       <*> o .:? "state_pinning" .!= defaultStatePinConfig
       <*> o .:? "security" .!= defaultSecurityConfig
       <*> o .:? "telemetry" .!= defaultTelemetryConfig
+      <*> o .:? "admin"
+      <*> o .:? "sessions" .!= defaultSessionConfig
 
 -- | Inbound RADIUS listener binding (UDP, TCP, or RadSec) and protocol role.
 --
@@ -584,16 +596,21 @@ resolveConfigSecrets cfg = do
             Left err -> pure (Left err)
             Right backends -> do
               eTel <- resolveTelemetry (cfgTelemetry cfg)
-              pure $ case eTel of
-                Left err -> Left err
-                Right tel ->
-                  Right
-                    cfg
-                      { cfgClients = clients
-                      , cfgUpstreams = ups
-                      , cfgBackends = backends
-                      , cfgTelemetry = tel
-                      }
+              case eTel of
+                Left err -> pure (Left err)
+                Right tel -> do
+                  eAdm <- resolveAdmin (cfgAdmin cfg)
+                  pure $ case eAdm of
+                    Left err -> Left err
+                    Right adm ->
+                      Right
+                        cfg
+                          { cfgClients = clients
+                          , cfgUpstreams = ups
+                          , cfgBackends = backends
+                          , cfgTelemetry = tel
+                          , cfgAdmin = adm
+                          }
   where
     resolveSharedSecret :: SharedSecret -> IO (Either Text SharedSecret)
     resolveSharedSecret (SharedSecret bs) =
@@ -634,6 +651,14 @@ resolveConfigSecrets cfg = do
               eKey <- resolveSecretText keyTxt
               pure (fmap (\k -> tel {telOtlpHeaders = hdrs, telPiiHashKey = Just k}) eKey)
 
+    resolveAdmin Nothing = pure (Right Nothing)
+    resolveAdmin (Just ac) =
+      case acBearerToken ac of
+        Nothing -> pure (Right (Just ac))
+        Just tokTxt -> do
+          eTok <- resolveSecretText tokTxt
+          pure (fmap (\t -> Just (ac {acBearerToken = Just t})) eTok)
+
 -- | Read, parse, resolve file/env secrets, and validate an 't:AirdashConfig' YAML file from disk.
 -- Catches filesystem I/O errors (e.g. transiently missing files during atomic edits)
 -- and returns @Left err@ instead of throwing an uncaught 'IOException'.
@@ -671,6 +696,8 @@ validateConfig cfg = do
   whenRadSecMissingCa
   validateDedup (cfgDedup cfg)
   validateStatePin (cfgStatePin cfg)
+  validateAdmin (cfgAdmin cfg)
+  validateSessions (cfgSessions cfg)
   where
     checkUnique :: Text -> [Text] -> Either Text ()
     checkUnique kind = go Set.empty
@@ -769,6 +796,52 @@ validateConfig cfg = do
       | spShards sp < 1 = Left "state_pinning.shards must be >= 1"
       | spTtlSeconds sp < 0 = Left "state_pinning.ttl_seconds must be >= 0"
       | spMaxEntriesPerShard sp < 1 = Left "state_pinning.max_entries_per_shard must be >= 1"
+      | otherwise = Right ()
+
+    validateAdmin Nothing = Right ()
+    validateAdmin (Just ac) =
+      case parseListenHostPort (acListen ac) of
+        Left err ->
+          Left ("admin.listen must be in host:port or [ipv6]:port format (" <> err <> "): " <> acListen ac)
+        Right (hostStr, portInt)
+          | portInt < 0 || portInt > 65535 ->
+              Left "admin.listen port must be in 0..65535"
+          | isJust (acBearerToken ac) && isJust (acBearerTokenFile ac) ->
+              Left "admin.bearer_token and admin.bearer_token_file are mutually exclusive"
+          | maybe False (T.null . T.strip) (acBearerToken ac) ->
+              Left "admin.bearer_token must not be empty"
+          | acMaxConnections ac < 1 ->
+              Left "admin.max_connections must be >= 1"
+          | acReadTimeoutMs ac < 100 ->
+              Left "admin.read_timeout_ms must be >= 100"
+          | acWriteTimeoutMs ac < 100 ->
+              Left "admin.write_timeout_ms must be >= 100"
+          | otherwise -> do
+              case acTls ac of
+                Nothing -> pure ()
+                Just t -> do
+                  validateTlsConfig "Admin API" t
+                  case (tlsCertFile t, tlsKeyFile t) of
+                    (Just c, Just k) | not (null c) && not (null k) -> pure ()
+                    _ -> Left "admin.tls requires both cert_file and key_file"
+                  if tlsRequireClientCert t && maybe True (T.null . T.strip . T.pack) (tlsCaFile t)
+                    then Left "admin.tls with require_client_cert: true requires ca_file"
+                    else Right ()
+              let hasBearer = isJust (acBearerToken ac) || isJust (acBearerTokenFile ac)
+                  hasMtls = maybe False (\t -> tlsRequireClientCert t && isJust (tlsCaFile t)) (acTls ac)
+              if not (isLoopbackHost (T.pack hostStr)) && not hasBearer && not hasMtls
+                then
+                  Left
+                    ( "admin.listen '"
+                        <> acListen ac
+                        <> "' binds a non-loopback address without authentication (configure bearer_token / bearer_token_file or TLS mTLS with require_client_cert: true)"
+                    )
+                else Right ()
+
+    validateSessions sc
+      | scShards sc < 1 = Left "sessions.shards must be >= 1"
+      | scTtlSeconds sc < 1 = Left "sessions.ttl_seconds must be >= 1"
+      | scMaxEntriesPerShard sc < 1 = Left "sessions.max_entries_per_shard must be >= 1"
       | otherwise = Right ()
 
     validateSecurityConfig sc

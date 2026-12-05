@@ -22,6 +22,10 @@ module Airdash.StatusServer
   , stopHealthTracker
   , getTargetHealth
   , getAllTargetHealth
+  , drainTarget
+  , undrainTarget
+  , isTargetDrained
+  , getDrainedTargets
   , recordTargetOutcome
   , probeTargetOnce
   ) where
@@ -30,9 +34,11 @@ import Control.Concurrent (MVar, newMVar, threadDelay, withMVar)
 import Control.Concurrent.Async (Async, async, uninterruptibleCancel)
 import Control.Concurrent.STM
 import Control.Exception (SomeAsyncException, SomeException, catch, fromException, mask_, onException, throwIO)
-import Control.Monad (unless)
+import Control.Monad (unless, when)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Set (Set)
+import Data.Set qualified as Set
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
 import Network.ProtoDict.Types (Dictionary)
@@ -104,6 +110,7 @@ data HealthTracker = HealthTracker
   , htPoolMgr :: !UpstreamPoolManager
   , htTelemetry :: !TelemetryHandle
   , htStates :: !(TVar (Map TargetId TargetHealthState))
+  , htDrained :: !(TVar (Set TargetId))
   , htConfigs :: !(TVar (Map TargetId HealthCheckConfig))
   , htWorkers :: !(TVar (Map TargetId (UpstreamDef, Word64, Async ())))
   , htNextToken :: !(TVar Word64)
@@ -146,6 +153,7 @@ startHealthTracker dict poolMgr tel upstreams = mask_ $ do
   let initMap = Map.fromList [(udId u, initialHealthState) | u <- upstreams]
       cfgMap = Map.fromList [(udId u, udStatusServerProbe u) | u <- upstreams]
   stVar <- newTVarIO initMap
+  drainedVar <- newTVarIO Set.empty
   cfgVar <- newTVarIO cfgMap
   workersVar <- newTVarIO Map.empty
   tokVar <- newTVarIO 0
@@ -167,6 +175,7 @@ startHealthTracker dict poolMgr tel upstreams = mask_ $ do
       , htPoolMgr = poolMgr
       , htTelemetry = tel
       , htStates = stVar
+      , htDrained = drainedVar
       , htConfigs = cfgVar
       , htWorkers = workersVar
       , htNextToken = tokVar
@@ -175,7 +184,8 @@ startHealthTracker dict poolMgr tel upstreams = mask_ $ do
       }
 
 -- | Reconcile running @Status-Server@ health-probe workers and passive circuit
--- breaker configs against a reloaded upstream list.
+-- breaker configs against a reloaded upstream list, preserving administrative
+-- drain state for surviving targets.
 syncHealthTracker :: HealthTracker -> [UpstreamDef] -> IO ()
 syncHealthTracker ht newUpstreams =
   withMVar (htLock ht) $ \_ -> mask_ $ do
@@ -229,6 +239,7 @@ syncHealthTracker ht newUpstreams =
                 | u <- newUpstreams
                 ]
         writeTVar (htStates ht) nextStates
+        modifyTVar' (htDrained ht) (Set.intersection (Map.keysSet nextStates))
       mapM_ uninterruptibleCancel removedOrChanged
 
 -- | Cancel all background health-probe workers.
@@ -243,6 +254,8 @@ stopHealthTracker ht =
     mapM_ uninterruptibleCancel ws
 
 -- | Read the current 'TargetHealth' for an upstream 't:TargetId' (defaults to 'TargetHealthy' if untracked).
+-- Administratively drained targets always report 'TargetDead' so routing and load
+-- balancers exclude them while already-in-flight requests finish cleanly.
 -- When a passively tripped circuit's cooldown window (@hcCircuitOpenMs@) has elapsed,
 -- transitions the target into half-open recovery ('TargetZombie') so a trial request
 -- can verify whether the upstream has recovered.
@@ -250,28 +263,71 @@ getTargetHealth :: HealthTracker -> TargetId -> IO TargetHealth
 getTargetHealth ht tid = do
   nowNs <- getMonotonicTimeNSec
   atomically $ do
-    m <- readTVar (htStates ht)
-    case Map.lookup tid m of
-      Nothing -> pure TargetHealthy
-      Just st
-        | thsHealth st == TargetDead
-            && thsCircuitOpenUntilNs st > 0
-            && nowNs >= thsCircuitOpenUntilNs st -> do
-            cfgs <- readTVar (htConfigs ht)
-            let hc = Map.findWithDefault defaultHealthCheckConfig tid cfgs
-                nextCooldownNs = fromIntegral (max 100 (hcCircuitOpenMs hc)) * 1_000_000
-                halfOpenSt =
-                  st
-                    { thsHealth = TargetZombie 1
-                    , thsCircuitOpenUntilNs = nowNs + nextCooldownNs
-                    }
-            writeTVar (htStates ht) (Map.insert tid halfOpenSt m)
-            pure (TargetZombie 1)
-        | otherwise -> pure (thsHealth st)
+    drained <- readTVar (htDrained ht)
+    if Set.member tid drained
+      then pure TargetDead
+      else do
+        m <- readTVar (htStates ht)
+        case Map.lookup tid m of
+          Nothing -> pure TargetHealthy
+          Just st
+            | thsHealth st == TargetDead
+                && thsCircuitOpenUntilNs st > 0
+                && nowNs >= thsCircuitOpenUntilNs st -> do
+                cfgs <- readTVar (htConfigs ht)
+                let hc = Map.findWithDefault defaultHealthCheckConfig tid cfgs
+                    nextCooldownNs = fromIntegral (max 100 (hcCircuitOpenMs hc)) * 1_000_000
+                    halfOpenSt =
+                      st
+                        { thsHealth = TargetZombie 1
+                        , thsCircuitOpenUntilNs = nowNs + nextCooldownNs
+                        }
+                writeTVar (htStates ht) (Map.insert tid halfOpenSt m)
+                pure (TargetZombie 1)
+            | otherwise -> pure (thsHealth st)
 
--- | Read a snapshot of 'TargetHealth' across all tracked upstreams.
+-- | Read a snapshot of underlying probe/circuit 'TargetHealth' across all tracked upstreams.
 getAllTargetHealth :: HealthTracker -> IO (Map TargetId TargetHealth)
 getAllTargetHealth ht = Map.map thsHealth <$> readTVarIO (htStates ht)
+
+-- | Administratively drain (quarantine) an upstream 't:TargetId' so new requests
+-- are excluded from routing while in-flight requests complete. Returns @True@ if
+-- the target is configured in this 'HealthTracker', or @False@ if unknown.
+drainTarget :: HealthTracker -> TargetId -> IO Bool
+drainTarget ht tid = do
+  existed <- atomically $ do
+    m <- readTVar (htStates ht)
+    if Map.member tid m
+      then do
+        modifyTVar' (htDrained ht) (Set.insert tid)
+        pure True
+      else pure False
+  when existed $
+    recordGauge (htTelemetry ht) "airdash.upstream.drained" 1.0 [("target", unTargetId tid)]
+  pure existed
+
+-- | Clear administrative drain state on an upstream 't:TargetId', restoring its
+-- underlying health status for routing. Returns @True@ if the target exists.
+undrainTarget :: HealthTracker -> TargetId -> IO Bool
+undrainTarget ht tid = do
+  existed <- atomically $ do
+    m <- readTVar (htStates ht)
+    if Map.member tid m
+      then do
+        modifyTVar' (htDrained ht) (Set.delete tid)
+        pure True
+      else pure False
+  when existed $
+    recordGauge (htTelemetry ht) "airdash.upstream.drained" 0.0 [("target", unTargetId tid)]
+  pure existed
+
+-- | Return @True@ if the given upstream 't:TargetId' is administratively drained.
+isTargetDrained :: HealthTracker -> TargetId -> IO Bool
+isTargetDrained ht tid = Set.member tid <$> readTVarIO (htDrained ht)
+
+-- | Return the set of all currently administratively drained upstream 't:TargetId's.
+getDrainedTargets :: HealthTracker -> IO (Set TargetId)
+getDrainedTargets ht = readTVarIO (htDrained ht)
 
 -- | Record the outcome of a live upstream traffic exchange for passive outlier
 -- detection / circuit breaking when 'hcPassiveFailureThreshold' @> 0@.

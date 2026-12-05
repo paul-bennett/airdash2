@@ -48,6 +48,7 @@ library
         Airdash.Mux.Dedup
         Airdash.Mux.ChallengePin
         Airdash.StatusServer
+        Airdash.Admin
         Airdash.Config
         Airdash.Server
         Airdash.Client

@@ -26,11 +26,17 @@ module Airdash.Server
   , reloadServerFromFile
   , reloadTlsCertificates
   , serverBoundPorts
+  , serverAdminPort
+  , serverSessionTable
   , serverTelemetry
   , serverHealthTracker
   , serverConfigStore
   , serverPoolManager
   , serverBackendRegistry
+  , setServerConfigPath
+  , setServerAdminExtraRoute
+  , serverDrainUpstream
+  , serverUndrainUpstream
   , sendReverseCoa
   , serverReverseCoaConnCount
 
@@ -49,6 +55,7 @@ import Control.Concurrent.Async (Async, async, uninterruptibleCancel, waitCatch)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, retry, writeTVar)
 import Control.Exception (IOException, SomeAsyncException, SomeException, bracket, bracketOnError, catch, finally, fromException, mask, mask_, onException, throwIO, try)
 import Control.Monad (unless, when)
+import Data.Aeson (Value, object, (.=))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Char (isAscii, isAsciiLower, isAsciiUpper, isDigit)
@@ -59,6 +66,7 @@ import Data.List (find)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -86,6 +94,8 @@ import Network.Socket.ByteString qualified as SB
 import System.Environment (lookupEnv)
 import System.Timeout (timeout)
 import Text.Printf (printf)
+import Airdash.Accounting.Session
+import Airdash.Admin
 import Airdash.Auth.Backend
 import Airdash.Config
 import Airdash.Mux
@@ -168,6 +178,7 @@ data AirdashServer = AirdashServer
   , srvDedup :: !DedupCache
   , srvCoaDedup :: !DedupCache
   , srvChallengePin :: !ChallengePinCache
+  , srvSessions :: !SessionTable
   , srvPoolMgr :: !UpstreamPoolManager
   , srvBackends :: !BackendRegistry
   , srvHealth :: !HealthTracker
@@ -188,11 +199,22 @@ data AirdashServer = AirdashServer
   , srvSweeper :: !(Async ())
   , srvReloadLock :: !(MVar ())
   , srvHasUdpListeners :: !Bool
+  , srvAdmin :: !(Maybe AdminHandle)
+  , srvConfigPath :: !(TVar (Maybe FilePath))
+  , srvAdminExtraRoute :: !(TVar (ByteString -> [Text] -> [(Text, Text)] -> ByteString -> IO (Maybe (Int, Value))))
   }
 
 -- | Return the map from configured listener name to bound OS port number.
 serverBoundPorts :: AirdashServer -> Map Text Int
 serverBoundPorts = srvBoundPorts
+
+-- | Return the OS-bound TCP port of the optional Admin HTTP(S) API listener, if enabled.
+serverAdminPort :: AirdashServer -> Maybe Int
+serverAdminPort = fmap adminBoundPort . srvAdmin
+
+-- | Return the server's sharded RFC 5176 accounting 't:SessionTable'.
+serverSessionTable :: AirdashServer -> SessionTable
+serverSessionTable = srvSessions
 
 -- | Return the server's active 't:TelemetryHandle'.
 serverTelemetry :: AirdashServer -> TelemetryHandle
@@ -213,6 +235,28 @@ serverPoolManager = srvPoolMgr
 -- | Return the server's 'BackendRegistry' for dynamic backend inspection or registration.
 serverBackendRegistry :: AirdashServer -> BackendRegistry
 serverBackendRegistry = srvBackends
+
+-- | Associate a YAML configuration file path with this running server so
+-- @POST \/v1\/reload@ on the Admin HTTP API reloads from disk via 'reloadServerFromFile'.
+setServerConfigPath :: AirdashServer -> FilePath -> IO ()
+setServerConfigPath srv fp = atomically (writeTVar (srvConfigPath srv) (Just fp))
+
+-- | Register an extension route handler on the server's Admin HTTP(S) listener
+-- (invoked for routes not handled by built-in @\/healthz@, @\/readyz@, or @\/v1\/*@ handlers).
+setServerAdminExtraRoute ::
+  AirdashServer ->
+  (ByteString -> [Text] -> [(Text, Text)] -> ByteString -> IO (Maybe (Int, Value))) ->
+  IO ()
+setServerAdminExtraRoute srv fn = atomically (writeTVar (srvAdminExtraRoute srv) fn)
+
+-- | Administratively drain (quarantine) an upstream 't:TargetId' so new requests
+-- skip it while in-flight requests finish. Returns @False@ if unknown.
+serverDrainUpstream :: AirdashServer -> TargetId -> IO Bool
+serverDrainUpstream srv = drainTarget (srvHealth srv)
+
+-- | Clear administrative drain on an upstream 't:TargetId'. Returns @False@ if unknown.
+serverUndrainUpstream :: AirdashServer -> TargetId -> IO Bool
+serverUndrainUpstream srv = undrainTarget (srvHealth srv)
 
 -- | Send a server-originated @CoA-Request@ or @Disconnect-Request@ backwards
 -- over an active peer-initiated RadSec TLS connection for @cid@
@@ -313,6 +357,7 @@ startServerWithDict dict cfg mCustomPolicy runner =
         let coaDedupTtl = max (dcTtlSeconds (cfgDedup cfg)) (2 * max 1 (secCoaReplayWindowSec (cfgSecurity cfg)))
         coaDedup <- newDedupCache (dcShards (cfgDedup cfg)) coaDedupTtl (dcMaxEntriesPerShard (cfgDedup cfg))
         pinCache <- newChallengePinCacheBounded (spShards (cfgStatePin cfg)) (spTtlSeconds (cfgStatePin cfg)) (spMaxEntriesPerShard (cfgStatePin cfg))
+        sessionTbl <- newSessionTableBounded (scShards (cfgSessions cfg)) (scTtlSeconds (cfgSessions cfg)) (scMaxEntriesPerShard (cfgSessions cfg))
         bracketOnError (startTelemetry (cfgTelemetry cfg)) shutdownTelemetry $ \tel ->
           bracketOnError
             ( newUpstreamPoolManagerWithConfig
@@ -366,7 +411,7 @@ startServerWithDict dict cfg mCustomPolicy runner =
                           }
                    in handleRawPacketWithContext store dedup coaDedup muxRt backendReg tel inFlightVar trafficCtl runner upLc upPeer Nothing Radius10 (Just upCtx) raw
                 startNs <- getMonotonicTimeNSec
-                bracketOnError (async (cacheSweeperLoop tel startNs dedup coaDedup pinCache)) uninterruptibleCancel $ \sweeper -> do
+                bracketOnError (async (cacheSweeperLoop tel startNs dedup coaDedup pinCache sessionTbl)) uninterruptibleCancel $ \sweeper -> do
                   eListeners <-
                     startAllListeners
                       store
@@ -391,37 +436,159 @@ startServerWithDict dict cfg mCustomPolicy runner =
                       pure (Left err)
                     Right (portsMap, radSecTlsMap, udpSocks, streamSocks, udpWorkers, streamWorkers) -> do
                       reloadLock <- newMVar ()
+                      cfgPathVar <- newTVarIO Nothing
+                      extraRouteVar <- newTVarIO (\_ _ _ _ -> pure Nothing)
+                      srvRef <- newTVarIO (Nothing :: Maybe AirdashServer)
                       let hasUdp = any (\l -> lcTransport l == TransportUDP) (cfgListeners cfg)
-                      recordGauge tel "airdash.config.generation" 1.0 []
-                      emitRuntimeGauges tel startNs dedup pinCache
-                      pure $
-                        Right
-                          AirdashServer
-                            { srvConfigStore = store
-                            , srvDedup = dedup
-                            , srvCoaDedup = coaDedup
-                            , srvChallengePin = pinCache
-                            , srvPoolMgr = poolMgr
-                            , srvBackends = backendReg
-                            , srvHealth = health
-                            , srvMux = muxRt
-                            , srvTelemetry = tel
-                            , srvTrafficControl = trafficCtl
-                            , srvInFlight = inFlightVar
-                            , srvUdpInFlight = udpInFlightVar
-                            , srvListenerStopping = listenerStoppingVar
-                            , srvDraining = drainingVar
-                            , srvForceClose = forceCloseVar
-                            , srvRadSecTls = radSecTlsMap
-                            , srvBoundPorts = portsMap
-                            , srvUdpSockets = udpSocks
-                            , srvStreamSockets = streamSocks
-                            , srvUdpWorkers = udpWorkers
-                            , srvStreamWorkers = streamWorkers
-                            , srvSweeper = sweeper
-                            , srvReloadLock = reloadLock
-                            , srvHasUdpListeners = hasUdp
-                            }
+                          buildBaseServer mAdmin =
+                            AirdashServer
+                              { srvConfigStore = store
+                              , srvDedup = dedup
+                              , srvCoaDedup = coaDedup
+                              , srvChallengePin = pinCache
+                              , srvSessions = sessionTbl
+                              , srvPoolMgr = poolMgr
+                              , srvBackends = backendReg
+                              , srvHealth = health
+                              , srvMux = muxRt
+                              , srvTelemetry = tel
+                              , srvTrafficControl = trafficCtl
+                              , srvInFlight = inFlightVar
+                              , srvUdpInFlight = udpInFlightVar
+                              , srvListenerStopping = listenerStoppingVar
+                              , srvDraining = drainingVar
+                              , srvForceClose = forceCloseVar
+                              , srvRadSecTls = radSecTlsMap
+                              , srvBoundPorts = portsMap
+                              , srvUdpSockets = udpSocks
+                              , srvStreamSockets = streamSocks
+                              , srvUdpWorkers = udpWorkers
+                              , srvStreamWorkers = streamWorkers
+                              , srvSweeper = sweeper
+                              , srvReloadLock = reloadLock
+                              , srvHasUdpListeners = hasUdp
+                              , srvAdmin = mAdmin
+                              , srvConfigPath = cfgPathVar
+                              , srvAdminExtraRoute = extraRouteVar
+                              }
+                          adminHandlers =
+                            AdminHandlers
+                              { ahIsReady = do
+                                  draining <- readTVarIO drainingVar
+                                  stopping <- readTVarIO listenerStoppingVar
+                                  if draining || stopping
+                                    then pure (False, "server is shutting down")
+                                    else do
+                                      rcfg <- readConfigStore store
+                                      let ups = cfgUpstreams (rcfgRaw rcfg)
+                                      if null ups
+                                        then pure (True, "ready")
+                                        else do
+                                          hMap <- getAllTargetHealth health
+                                          drainedSet <- getDrainedTargets health
+                                          let anyUsable =
+                                                any
+                                                  ( \u ->
+                                                      not (Set.member (udId u) drainedSet)
+                                                        && Map.findWithDefault TargetHealthy (udId u) hMap /= TargetDead
+                                                  )
+                                                  ups
+                                          if anyUsable
+                                            then pure (True, "ready")
+                                            else pure (False, "all configured upstreams are dead or drained")
+                              , ahGetStatus = do
+                                  rcfg <- readConfigStore store
+                                  let rawCfg = rcfgRaw rcfg
+                                  draining <- readTVarIO drainingVar
+                                  inflight <- readTVarIO inFlightVar
+                                  hMap <- getAllTargetHealth health
+                                  drainedSet <- getDrainedTargets health
+                                  upObjs <-
+                                    mapM
+                                      ( \u -> do
+                                          let tid = udId u
+                                              h = Map.findWithDefault TargetHealthy tid hMap
+                                              dr = Set.member tid drainedSet
+                                          slots <- upstreamPoolSlotCount poolMgr tid
+                                          pure $
+                                            object
+                                              [ "id" .= unTargetId tid
+                                              , "host" .= udHost u
+                                              , "port" .= udPort u
+                                              , "transport" .= udTransport u
+                                              , "health" .= show h
+                                              , "drained" .= dr
+                                              , "pool_slots" .= slots
+                                              ]
+                                      )
+                                      (cfgUpstreams rawCfg)
+                                  dCnt <- dedupEntryCount dedup
+                                  cdCnt <- dedupEntryCount coaDedup
+                                  pCnt <- challengePinEntryCount pinCache
+                                  sCnt <- sessionTableEntryCount sessionTbl
+                                  mSrv <- readTVarIO srvRef
+                                  pure $
+                                    object
+                                      [ "generation" .= rcfgGeneration rcfg
+                                      , "draining" .= draining
+                                      , "inflight_requests" .= inflight
+                                      , "listeners" .= portsMap
+                                      , "admin_port" .= (mSrv >>= serverAdminPort)
+                                      , "sessions_enabled" .= scEnabled (cfgSessions rawCfg)
+                                      , "upstreams" .= upObjs
+                                      , "caches"
+                                          .= object
+                                            [ "dedup_entries" .= dCnt
+                                            , "coa_dedup_entries" .= cdCnt
+                                            , "challenge_pin_entries" .= pCnt
+                                            , "session_entries" .= sCnt
+                                            ]
+                                      ]
+                              , ahReload = do
+                                  mSrv <- readTVarIO srvRef
+                                  case mSrv of
+                                    Nothing -> pure (Left "Server is still starting")
+                                    Just srv -> do
+                                      mFp <- readTVarIO cfgPathVar
+                                      case mFp of
+                                        Just fp -> reloadServerFromFile srv fp
+                                        Nothing -> do
+                                          rcfg <- readConfigStore store
+                                          reloadServer srv (rcfgRaw rcfg)
+                              , ahReloadTls = do
+                                  mSrv <- readTVarIO srvRef
+                                  case mSrv of
+                                    Nothing -> pure (Left "Server is still starting")
+                                    Just srv -> reloadTlsCertificates srv
+                              , ahDrainUpstream = drainTarget health
+                              , ahUndrainUpstream = undrainTarget health
+                              , ahExtraRoute = \method segs query body -> do
+                                  fn <- readTVarIO extraRouteVar
+                                  fn method segs query body
+                              }
+                      eAdmin <-
+                        case cfgAdmin cfg of
+                          Nothing -> pure (Right Nothing)
+                          Just ac -> fmap Just <$> startAdminServer ac adminHandlers
+                      case eAdmin of
+                        Left err -> do
+                          atomically $ do
+                            writeTVar listenerStoppingVar True
+                            writeTVar forceCloseVar True
+                          mapM_ (\s -> Sock.close s `catchSync` (\_ -> pure ())) (udpSocks <> streamSocks)
+                          mapM_ uninterruptibleCancel (udpWorkers <> streamWorkers)
+                          uninterruptibleCancel sweeper
+                          stopHealthTracker health
+                          closeUpstreamPoolManager poolMgr
+                          closeBackendRegistry backendReg
+                          shutdownTelemetry tel
+                          pure (Left err)
+                        Right mAdmin -> do
+                          let srv = buildBaseServer mAdmin
+                          atomically (writeTVar srvRef (Just srv))
+                          recordGauge tel "airdash.config.generation" 1.0 []
+                          emitRuntimeGauges tel startNs dedup pinCache sessionTbl
+                          pure (Right srv)
 
 -- | Return @True@ once graceful shutdown draining has begun on this server.
 -- Suitable for readiness probes (e.g., @\/readyz@) to shed traffic during deploys.
@@ -512,6 +679,7 @@ stopServerWithTimeout drainMs srv = do
   -- connections, sockets, health probers, pools, backends, and telemetry.
   withMVar (srvReloadLock srv) $ \_ -> mask_ $ do
     atomically (writeTVar (srvForceClose srv) True)
+    maybe (pure ()) stopAdminServer (srvAdmin srv)
     uninterruptibleCancel (srvSweeper srv)
     mapM_ uninterruptibleCancel (srvStreamWorkers srv)
     mapM_ closeQuietly (srvUdpSockets srv)
@@ -608,9 +776,9 @@ reloadServerFromFile srv fp =
 
 -- | Re-read PEM certificates, private keys, and CA trust stores from disk for
 -- the server's currently active configuration and swap all RadSec listener
--- 'TLS.ServerParams' and RadSec upstream 'TLS.ClientParams' atomically with
--- zero downtime. Serialized against concurrent 'reloadServer' calls.
--- Returns the number of TLS contexts refreshed.
+-- 'TLS.ServerParams', Admin HTTPS TLS contexts, and RadSec upstream
+-- 'TLS.ClientParams' atomically with zero downtime. Serialized against
+-- concurrent 'reloadServer' calls. Returns the number of TLS contexts refreshed.
 reloadTlsCertificates :: AirdashServer -> IO (Either Text Int)
 reloadTlsCertificates srv = withMVar (srvReloadLock srv) $ \_ -> do
   stopping <- readTVarIO (srvListenerStopping srv)
@@ -629,13 +797,22 @@ reloadTlsCertificates srv = withMVar (srvReloadLock srv) $ \_ -> do
             Left err -> do
               recordCounter (srvTelemetry srv) "airdash.tls.reload_failed" 1 []
               pure (Left err)
-            Right cliTlsMap -> mask_ $ do
-              atomically $ mapM_ (uncurry writeTVar) srvTlsUpdates
-              syncUpstreamPoolsWithTls (srvPoolMgr srv) (cfgUpstreams cfg) cliTlsMap
-              let tlsCount = length srvTlsUpdates + Map.size cliTlsMap
-              when (tlsCount > 0) $
-                recordCounter (srvTelemetry srv) "airdash.tls.reloaded" (fromIntegral tlsCount) []
-              pure (Right tlsCount)
+            Right cliTlsMap -> do
+              eAdmTls <-
+                case (srvAdmin srv, cfgAdmin cfg) of
+                  (Just ah, Just ac) -> reloadAdminTls ah (acTls ac)
+                  _ -> pure (Right False)
+              case eAdmTls of
+                Left err -> do
+                  recordCounter (srvTelemetry srv) "airdash.tls.reload_failed" 1 []
+                  pure (Left err)
+                Right admReloaded -> mask_ $ do
+                  atomically $ mapM_ (uncurry writeTVar) srvTlsUpdates
+                  syncUpstreamPoolsWithTls (srvPoolMgr srv) (cfgUpstreams cfg) cliTlsMap
+                  let tlsCount = length srvTlsUpdates + Map.size cliTlsMap + if admReloaded then 1 else 0
+                  when (tlsCount > 0) $
+                    recordCounter (srvTelemetry srv) "airdash.tls.reloaded" (fromIntegral tlsCount) []
+                  pure (Right tlsCount)
 
 buildRadSecListenerTlsUpdates ::
   Map Text (TVar RadSecServerContext) ->
@@ -656,25 +833,28 @@ buildRadSecListenerTlsUpdates activeVars newListeners = go [] (Map.toList active
                 Left err -> pure (Left ("RadSec listener " <> lName <> ": " <> err))
                 Right ctx -> go ((tlsVar, ctx) : acc) rest
 
-emitRuntimeGauges :: TelemetryHandle -> Word64 -> DedupCache -> ChallengePinCache -> IO ()
-emitRuntimeGauges tel startNs dedup pinCache = do
+emitRuntimeGauges :: TelemetryHandle -> Word64 -> DedupCache -> ChallengePinCache -> SessionTable -> IO ()
+emitRuntimeGauges tel startNs dedup pinCache sessionTbl = do
   dCount <- dedupEntryCount dedup `catchSync` (\_ -> pure 0)
   pCount <- challengePinEntryCount pinCache `catchSync` (\_ -> pure 0)
+  sCount <- sessionTableEntryCount sessionTbl `catchSync` (\_ -> pure 0)
   nowNs <- getMonotonicTimeNSec
   let upSec = if nowNs >= startNs then fromIntegral (nowNs - startNs) / 1.0e9 else 0.0
   recordGauge tel "airdash.cache.entries" (fromIntegral dCount) [("cache", "dedup")]
   recordGauge tel "airdash.cache.entries" (fromIntegral pCount) [("cache", "challenge_pin")]
+  recordGauge tel "airdash.cache.entries" (fromIntegral sCount) [("cache", "sessions")]
   recordGauge tel "airdash.server.uptime_seconds" upSec []
 
-cacheSweeperLoop :: TelemetryHandle -> Word64 -> DedupCache -> DedupCache -> ChallengePinCache -> IO ()
-cacheSweeperLoop tel startNs dedup coaDedup pinCache = go
+cacheSweeperLoop :: TelemetryHandle -> Word64 -> DedupCache -> DedupCache -> ChallengePinCache -> SessionTable -> IO ()
+cacheSweeperLoop tel startNs dedup coaDedup pinCache sessionTbl = go
   where
     go = do
       threadDelay 5_000_000
       _ <- sweepDedup dedup `catchSync` (\_ -> pure 0)
       _ <- sweepDedup coaDedup `catchSync` (\_ -> pure 0)
       _ <- sweepChallengePinCache pinCache `catchSync` (\_ -> pure 0)
-      emitRuntimeGauges tel startNs dedup pinCache `catchSync` (\_ -> pure ())
+      _ <- sweepSessionTable sessionTbl `catchSync` (\_ -> pure 0)
+      emitRuntimeGauges tel startNs dedup pinCache sessionTbl `catchSync` (\_ -> pure ())
       go
 
 startAllListeners ::

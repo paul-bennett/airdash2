@@ -98,6 +98,8 @@ main = do
             , cfgStatePin = defaultStatePinConfig
             , cfgSecurity = defaultSecurityConfig
             , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0, telQueueCapacity = 8192}
+            , cfgAdmin = Nothing
+            , cfgSessions = defaultSessionConfig
             }
 
     eSrv <- runServerFromConfig cfg

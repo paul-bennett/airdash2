@@ -65,7 +65,7 @@ import Airdash.Auth.Backend (AuthBackendDriver (..), BackendRegistry, withBacken
 import Airdash.Mux.ChallengePin (ChallengePinCache, insertChallengePinForClient, lookupChallengePinForClient)
 import Airdash.Policy
 import Airdash.Retransmit (RetransmitPolicy (..), applyAcctDelayTime)
-import Airdash.StatusServer (HealthTracker, getTargetHealth, recordTargetOutcome)
+import Airdash.StatusServer (HealthTracker, getTargetHealth, isTargetDrained, recordTargetOutcome)
 import Airdash.Telemetry
 import Airdash.Telemetry.Prometheus (packetCodeMetricLabel)
 import Airdash.Telemetry.Types (SpanContext, SpanKind (..))
@@ -657,11 +657,15 @@ sendOneTarget ::
 sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
   case Map.lookup tid upMap of
     Nothing -> pure (OutcomeErr tid ("Upstream not configured: " <> unTargetId tid))
-    Just ud ->
-      let tidTxt = unTargetId tid
-          reqCodeTxt = packetCodeMetricLabel (pktCode reqPkt)
-          tel = mrTelemetry mr
-       in withSpan
+    Just ud -> do
+      drained <- isTargetDrained (mrHealth mr) tid
+      if drained
+        then pure (OutcomeErr tid ("Upstream target is administratively drained: " <> unTargetId tid))
+        else
+          let tidTxt = unTargetId tid
+              reqCodeTxt = packetCodeMetricLabel (pktCode reqPkt)
+              tel = mrTelemetry mr
+           in withSpan
             tel
             mParentCtx
             ("radius.upstream." <> tidTxt)
