@@ -14,6 +14,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
 import Data.ByteString.Lazy qualified as BL
 import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.List (sort)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust)
 import Data.Text (Text)
@@ -41,6 +42,7 @@ import System.Timeout (timeout)
 import Test.Tasty
 import Test.Tasty.Hedgehog (testProperty)
 import Test.Tasty.HUnit
+import Airdash.Accounting.Session
 import Airdash.Auth.Backend
 import Airdash.Client
 import Airdash.Config
@@ -446,6 +448,81 @@ cacheTests =
         lookupChallengePinCache sp "opaque-state-1" >>= (@?= Nothing)
         insertChallengePinCache sp "opaque-state-1" (TargetId "up-eap-2")
         lookupChallengePinCache sp "opaque-state-1" >>= (@?= Just (TargetId "up-eap-2"))
+    , testCase "Issue #114: sharded SessionTable upsert/update/delete, multi-session user index, TTL expiry, and bounded eviction" $ do
+        let t0 = UTCTime (fromGregorian 2026 12 4) 100
+            t1 = UTCTime (fromGregorian 2026 12 4) 200
+            mkRec sid mUser framedIp ts =
+              SessionRecord
+                { srAcctSessionId = sid
+                , srAcctMultiSessionId = Just ("multi-" <> sid)
+                , srClientId = ClientId "nas-1"
+                , srPeer = PeerAddr "127.0.0.1" 18130
+                , srUserName = mUser
+                , srNasIdentifier = Just "bng-01"
+                , srNasIpAddress = Just "10.0.0.1"
+                , srNasIpv6Address = Nothing
+                , srFramedIpAddress = framedIp
+                , srFramedIpv6Prefix = Nothing
+                , srStartedAt = ts
+                , srLastSeenAt = ts
+                }
+        -- 1. Insert, multi-session lookup by User-Name, update preserving srStartedAt, and delete
+        tbl <- newSessionTable 8 60
+        upsertSession tbl (mkRec "s-1" (Just "alice@isp.net") (Just "192.0.2.10") t0)
+        upsertSession tbl (mkRec "s-2" (Just "alice@isp.net") (Just "192.0.2.11") t0)
+        upsertSession tbl (mkRec "s-3" (Just "bob@isp.net") (Just "192.0.2.12") t0)
+        sessionTableEntryCount tbl >>= (@?= 3)
+
+        aliceSessions <- lookupSessionsByUser tbl "alice@isp.net"
+        sort (map srAcctSessionId aliceSessions) @?= ["s-1", "s-2"]
+
+        -- Update s-1 (Interim-Update without Framed-IP-Address): preserves srStartedAt & previous Framed-IP, updates srLastSeenAt
+        upsertSession tbl (mkRec "s-1" (Just "alice@isp.net") Nothing t1)
+        mS1 <- lookupSession tbl "s-1"
+        case mS1 of
+          Nothing -> assertFailure "Expected s-1 to exist after interim update"
+          Just r -> do
+            srStartedAt r @?= t0
+            srLastSeenAt r @?= t1
+            srFramedIpAddress r @?= Just "192.0.2.10"
+
+        -- Re-assigning User-Name on an existing session cleans up old user's secondary index
+        upsertSession tbl (mkRec "s-2" (Just "carol@isp.net") (Just "192.0.2.11") t1)
+        map srAcctSessionId <$> lookupSessionsByUser tbl "alice@isp.net" >>= (@?= ["s-1"])
+        map srAcctSessionId <$> lookupSessionsByUser tbl "carol@isp.net" >>= (@?= ["s-2"])
+
+        -- listSessions respects limit
+        limited <- listSessions tbl 2
+        length limited @?= 2
+        allLive <- listSessions tbl 0
+        length allLive @?= 3
+
+        -- Delete removes primary and secondary index
+        deleteSession tbl "s-1" >>= (@?= True)
+        deleteSession tbl "s-1" >>= (@?= False)
+        lookupSession tbl "s-1" >>= (@?= Nothing)
+        lookupSessionsByUser tbl "alice@isp.net" >>= (@?= [])
+        sessionTableEntryCount tbl >>= (@?= 2)
+
+        -- 2. Bounded per-shard capacity eviction (1 shard, cap 3 -> oldest evicted)
+        bounded <- newSessionTableBounded 1 60 3
+        mapM_ (\i -> upsertSession bounded (mkRec ("b-" <> T.pack (show i)) (Just "cap-user") Nothing t0) >> threadDelay 1_000) ([1 .. 5] :: [Int])
+        sessionTableEntryCount bounded >>= (@?= 3)
+        lookupSession bounded "b-1" >>= (@?= Nothing)
+        lookupSession bounded "b-2" >>= (@?= Nothing)
+        capUserSessions <- lookupSessionsByUser bounded "cap-user"
+        sort (map srAcctSessionId capUserSessions) @?= ["b-3", "b-4", "b-5"]
+
+        -- 3. TTL expiry & sweepSessionTable
+        shortTbl <- newSessionTable 4 1
+        upsertSession shortTbl (mkRec "exp-1" (Just "temp-user") Nothing t0)
+        sessionTableEntryCount shortTbl >>= (@?= 1)
+        threadDelay 1_150_000
+        swept <- sweepSessionTable shortTbl
+        swept @?= 1
+        sessionTableEntryCount shortTbl >>= (@?= 0)
+        lookupSession shortTbl "exp-1" >>= (@?= Nothing)
+        lookupSessionsByUser shortTbl "temp-user" >>= (@?= [])
     ]
 
 propertyTests :: TestTree
@@ -458,7 +535,69 @@ propertyTests =
     , testProperty "Consistent-hash ordering is deterministic and permutation-invariant" prop_consistentHashPermutationInvariant
     , testProperty "Consistent-hash removal never reshuffles keys mapped to surviving targets" prop_consistentHashMinimalDisruption
     , testProperty "Weighted Rendezvous hashing is permutation-invariant and minimally disruptive" prop_weightedHashMinimalDisruption
+    , testProperty "Issue #114: SessionTable primary & user secondary indexes stay consistent under arbitrary upsert/delete sequences" prop_sessionTableModelConsistency
     ]
+
+prop_sessionTableModelConsistency :: Property
+prop_sessionTableModelConsistency = property $ do
+  ops <-
+    forAll $
+      Gen.list
+        (Range.linear 1 40)
+        ( Gen.choice
+            [ (True,,)
+                <$> Gen.element ["s1", "s2", "s3", "s4", "s5", "s6"]
+                <*> Gen.maybe (Gen.element ["alice", "bob", "carol"])
+            , (False,,Nothing) <$> Gen.element ["s1", "s2", "s3", "s4", "s5", "s6"]
+            ]
+        )
+  (tblCount, modelCount, userPairsOk) <- evalIO $ do
+    tbl <- newSessionTableBounded 4 60 16
+    let applyModel m (True, sid, mUser) =
+          let mergedUser =
+                case (Map.lookup sid m, mUser) of
+                  (Just prevUser, Nothing) -> prevUser
+                  _ -> mUser
+           in Map.insert sid mergedUser m
+        applyModel m (False, sid, _) = Map.delete sid m
+        model = foldl' applyModel Map.empty ops
+    mapM_
+      ( \(isUpsert, sid, mUser) ->
+          if isUpsert
+            then
+              upsertSession
+                tbl
+                SessionRecord
+                  { srAcctSessionId = sid
+                  , srAcctMultiSessionId = Nothing
+                  , srClientId = ClientId "nas"
+                  , srPeer = PeerAddr "127.0.0.1" 1813
+                  , srUserName = mUser
+                  , srNasIdentifier = Nothing
+                  , srNasIpAddress = Nothing
+                  , srNasIpv6Address = Nothing
+                  , srFramedIpAddress = Nothing
+                  , srFramedIpv6Prefix = Nothing
+                  , srStartedAt = sampleTime
+                  , srLastSeenAt = sampleTime
+                  }
+            else do
+              _ <- deleteSession tbl sid
+              pure ()
+      )
+      ops
+    cnt <- sessionTableEntryCount tbl
+    checks <-
+      mapM
+        ( \u -> do
+            got <- sort . map srAcctSessionId <$> lookupSessionsByUser tbl u
+            let expected = sort [sid | (sid, Just mu) <- Map.toList model, mu == u]
+            pure (got == expected)
+        )
+        ["alice", "bob", "carol"]
+    pure (cnt, Map.size model, and checks)
+  tblCount === modelCount
+  userPairsOk === True
 
 prop_allAcceptShortCircuit :: Property
 prop_allAcceptShortCircuit = property $ do

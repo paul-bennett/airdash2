@@ -26,6 +26,7 @@ library
     exposed-modules:
         Airdash.Types
         Airdash.Retransmit
+        Airdash.Accounting.Session
         Airdash.Auth.Backend
         Airdash.Telemetry
         Airdash.Telemetry.Types
