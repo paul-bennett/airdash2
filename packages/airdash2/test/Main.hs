@@ -35,9 +35,10 @@ import Network.Socket qualified as Sock
 import Network.Socket.ByteString qualified as SB
 import Network.TLS qualified as TLS
 import System.Environment (setEnv, unsetEnv)
+import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory, withTempDirectory)
-import System.Process (callProcess)
+import System.Process (callProcess, readProcessWithExitCode)
 import System.Timeout (timeout)
 import Test.Tasty
 import Test.Tasty.Hedgehog (testProperty)
@@ -8825,6 +8826,266 @@ liveIntegrationTests dict =
                     ("\"acked\":1" `BS.isInfixOf` bRev && "\"transport\":\"reverse-coa\"" `BS.isInfixOf` bRev)
                   revCode <- wait revHandled
                   revCode @?= DisconnectRequest
+
+    , testCase "Issue #174: live end-to-end airdash2-ctl binary against HTTP+Bearer, HTTPS+mTLS, sessions, CoA, drain/undrain, reload, raw, and Prometheus /metrics" $ do
+        let runCtl args = readProcessWithExitCode "airdash2-ctl" args ""
+            cliSec = SharedSecret "nas-ctl-sec-174"
+            coaSec = SharedSecret "nas-coa-sec-174"
+            upSec = SharedSecret "up-ctl-sec-174"
+
+        -- Mock UDP NAS CoA/Disconnect responder (CoA-Request -> CoA-ACK; Disconnect-Request -> Disconnect-NAK 503)
+        receivedCoaVar <- newTVarIO ([] :: [Packet])
+        let startMockNasUdp = do
+              let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Datagram}
+              ai <- resolveAddrOne hints "127.0.0.1" "0"
+              sock <- Sock.openSocket ai
+              Sock.bind sock (addrAddress ai)
+              port <- fromIntegral <$> Sock.socketPort sock
+              worker <- async $ forever $ do
+                (raw, peer) <- SB.recvFrom sock 4096
+                case decodePacket raw of
+                  Right req | verifyRequestAuth coaSec req -> do
+                    atomically (modifyTVar' receivedCoaVar (<> [req]))
+                    let resp =
+                          case pktCode req of
+                            DisconnectRequest ->
+                              let nak0 = Packet DisconnectNak (pktId req) (pktAuthenticator req) []
+                                  nak1 = either (const nak0) id (setAttrByName dict "Error-Cause" (ValWord32 503) nak0)
+                               in finalizeResponse dict coaSec (pktAuthenticator req) True nak1
+                            _ ->
+                              finalizeResponse dict coaSec (pktAuthenticator req) True (Packet CoAAck (pktId req) (pktAuthenticator req) [])
+                    SB.sendAllTo sock (encodePacket resp) peer `catch` (\(_ :: SomeException) -> pure ())
+                  _ -> pure ()
+              pure (port, sock, worker)
+
+        withSystemTempDirectory "airdash2-ctl174" $ \tmpDir -> do
+          let tokFile = tmpDir </> "admin.token"
+          BS8.writeFile tokFile "ctl-bearer-secret-174\n"
+
+          -- 1. Live HTTP + Bearer token file + Prometheus + Upstream + Sessions + CoA
+          let upCfg =
+                AirdashConfig
+                  { cfgDictionaries = []
+                  , cfgListeners = [ListenerConfig "up-udp" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]
+                  , cfgClients = [ClientDef (ClientId "proxy-174") "Proxy" "127.0.0.1" upSec Nothing False Nothing Nothing]
+                  , cfgUpstreams = []
+                  , cfgBackends = []
+                  , cfgRoutes = [RouteConfig "ok" (RouteMatchConfig Nothing Nothing Nothing Nothing [] Map.empty) [] (ActionAccept [AttrMutation "set" "Reply-Message" (Just "up-ok-174")])]
+                  , cfgDedup = defaultDedupConfig
+                  , cfgStatePin = defaultStatePinConfig
+                  , cfgSecurity = defaultSecurityConfig
+                  , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                  , cfgAdmin = Nothing
+                  , cfgSessions = defaultSessionConfig
+                  }
+          Right upSrv <- runServerFromConfig upCfg
+          flip finally (stopServer upSrv) $
+            bracket startMockNasUdp (\(_, s, w) -> cancel w >> Sock.close s) $ \(nasCoaPort, _, _) -> do
+              let upPort = serverBoundPorts upSrv Map.! "up-udp"
+                  srvCfg =
+                    AirdashConfig
+                      { cfgDictionaries = []
+                      , cfgListeners =
+                          [ ListenerConfig "udp-auth" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing
+                          , ListenerConfig "udp-acct" "127.0.0.1" 0 TransportUDP RoleAcct Nothing Nothing Nothing
+                          ]
+                      , cfgClients =
+                          [ ClientDef (ClientId "nas-174") "NAS 174" "127.0.0.1" cliSec Nothing False (Just nasCoaPort) (Just coaSec)
+                          ]
+                      , cfgUpstreams =
+                          [ UpstreamDef
+                              { udId = TargetId "up-1"
+                              , udHost = "127.0.0.1"
+                              , udPort = upPort
+                              , udTransport = TransportUDP
+                              , udSecret = Just upSec
+                              , udTimeoutMs = 1500
+                              , udRetries = 0
+                              , udMinPoolSize = 1
+                              , udMaxPoolSize = 2
+                              , udTls = Nothing
+                              , udStatusServerProbe = defaultHealthCheckConfig
+                              , udRetransmit = Nothing
+                              , udMaxPacketLength = Nothing
+                              , udReverseCoa = False
+                              }
+                          ]
+                      , cfgBackends = []
+                      , cfgRoutes =
+                          [ RouteConfig "accept-all" (RouteMatchConfig Nothing Nothing Nothing Nothing [] Map.empty) [] (ActionAccept [AttrMutation "set" "Reply-Message" (Just "ok-174")])
+                          ]
+                      , cfgDedup = defaultDedupConfig
+                      , cfgStatePin = defaultStatePinConfig
+                      , cfgSecurity = defaultSecurityConfig
+                      , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0, telPrometheusListen = Just "127.0.0.1:0"}
+                      , cfgAdmin = Just (defaultAdminConfig {acListen = "127.0.0.1:0", acBearerTokenFile = Just tokFile})
+                      , cfgSessions = defaultSessionConfig {scEnabled = True}
+                      }
+              Right srv <- runServerFromConfig srvCfg
+              flip finally (stopServer srv) $ do
+                let acctPort = serverBoundPorts srv Map.! "udp-acct"
+                admPort <- maybe (assertFailure "Expected serverAdminPort") pure (serverAdminPort srv)
+                promPort <- maybe (assertFailure "Expected telemetryPrometheusPort") pure (telemetryPrometheusPort (serverTelemetry srv))
+                let baseUrl = "http://127.0.0.1:" <> show admPort
+                    promUrl = "http://127.0.0.1:" <> show promPort <> "/metrics"
+                    authArgs = ["--url", baseUrl, "--token-file", tokFile]
+
+                -- health & ready (unauthenticated)
+                (ecH, outH, _) <- runCtl ["--url", baseUrl, "health"]
+                ecH @?= ExitSuccess
+                assertBool ("Expected ok in health output: " <> outH) ("ok" `T.isInfixOf` T.pack outH)
+
+                (ecR1, outR1, _) <- runCtl ["--url", baseUrl, "ready"]
+                ecR1 @?= ExitSuccess
+                assertBool ("Expected ready in ready output: " <> outR1) ("ready" `T.isInfixOf` T.pack outR1)
+
+                -- status without token fails with exit 1 (401)
+                (ecUnauth, _, errUnauth) <- runCtl ["--url", baseUrl, "status"]
+                ecUnauth @?= ExitFailure 1
+                assertBool ("Expected 401 in stderr: " <> errUnauth) ("401" `T.isInfixOf` T.pack errUnauth)
+
+                -- status human & --json
+                (ecSt, outSt, _) <- runCtl (authArgs <> ["status"])
+                ecSt @?= ExitSuccess
+                assertBool ("Expected up-1 and Healthy in status table: " <> outSt) ("up-1" `T.isInfixOf` T.pack outSt && "Healthy" `T.isInfixOf` T.pack outSt)
+
+                (ecStJ, outStJ, _) <- runCtl (authArgs <> ["--json", "status"])
+                ecStJ @?= ExitSuccess
+                assertBool ("Expected JSON generation:1: " <> outStJ) ("\"generation\":1" `T.isInfixOf` T.pack outStJ)
+
+                -- upstream drain -> ready exits 2 (503) -> undrain -> ready exits 0
+                (ecDr, _, _) <- runCtl (authArgs <> ["upstream", "drain", "up-1"])
+                ecDr @?= ExitSuccess
+
+                (ecR2, _, _) <- runCtl ["--url", baseUrl, "ready"]
+                ecR2 @?= ExitFailure 2
+
+                (ecUndr, _, _) <- runCtl (authArgs <> ["upstream", "undrain", "up-1"])
+                ecUndr @?= ExitSuccess
+
+                (ecR3, _, _) <- runCtl ["--url", baseUrl, "ready"]
+                ecR3 @?= ExitSuccess
+
+                -- draining unknown upstream exits 2 (404)
+                (ecDrUnk, _, _) <- runCtl (authArgs <> ["upstream", "drain", "no-such-upstream"])
+                ecDrUnk @?= ExitFailure 2
+
+                -- reload increments generation to 2
+                (ecRel, outRel, _) <- runCtl (authArgs <> ["--json", "reload"])
+                ecRel @?= ExitSuccess
+                assertBool ("Expected generation:2 after reload: " <> outRel) ("\"generation\":2" `T.isInfixOf` T.pack outRel)
+
+                -- Ingest live Accounting-Start session
+                reqAuth <- generateRequestAuthenticator
+                Right acctReq <-
+                  pure $
+                    buildClientRequest
+                      dict
+                      cliSec
+                      AccountingRequest
+                      40
+                      reqAuth
+                      True
+                      [ ("Acct-Status-Type", "1")
+                      , ("Acct-Session-Id", "sess-ctl-174")
+                      , ("User-Name", "charlie@ctl.example")
+                      , ("NAS-Identifier", "bng-174")
+                      , ("Framed-IP-Address", "10.99.0.1")
+                      ]
+                Just rawAcctResp <- sendUdpOnceMaybe dict acctPort (encodePacket acctReq)
+                Right acctResp <- pure (decodePacket rawAcctResp)
+                pktCode acctResp @?= AccountingResponse
+
+                -- session list & session get (found -> 0, missing -> 2)
+                (ecSList, outSList, _) <- runCtl (authArgs <> ["session", "list", "--user", "charlie@ctl.example"])
+                ecSList @?= ExitSuccess
+                assertBool ("Expected sess-ctl-174 in session list: " <> outSList) ("sess-ctl-174" `T.isInfixOf` T.pack outSList && "charlie@ctl.example" `T.isInfixOf` T.pack outSList)
+
+                (ecSGet, outSGet, _) <- runCtl (authArgs <> ["session", "get", "sess-ctl-174"])
+                ecSGet @?= ExitSuccess
+                assertBool ("Expected 10.99.0.1 in session get: " <> outSGet) ("10.99.0.1" `T.isInfixOf` T.pack outSGet)
+
+                (ecSMiss, _, _) <- runCtl (authArgs <> ["session", "get", "missing-session"])
+                ecSMiss @?= ExitFailure 2
+
+                -- coa change --dry-run (exit 0, 0 packets sent)
+                (ecDry, outDry, _) <- runCtl (authArgs <> ["coa", "change", "--session", "sess-ctl-174", "-a", "Session-Timeout=1800", "--dry-run"])
+                ecDry @?= ExitSuccess
+                assertBool ("Expected DRY-RUN in output: " <> outDry) ("DRY-RUN" `T.isInfixOf` T.pack outDry)
+                dryCnt <- length <$> readTVarIO receivedCoaVar
+                dryCnt @?= 0
+
+                -- coa change live (CoA-ACK -> exit 0)
+                (ecChg, outChg, _) <- runCtl (authArgs <> ["coa", "change", "--session", "sess-ctl-174", "-a", "Session-Timeout=1800"])
+                ecChg @?= ExitSuccess
+                assertBool ("Expected CoAAck in output: " <> outChg) ("CoAAck" `T.isInfixOf` T.pack outChg)
+
+                -- coa authorize-only live --json (CoA-ACK -> exit 0, includes state_hex)
+                (ecAz, outAz, _) <- runCtl (authArgs <> ["--json", "coa", "authorize-only", "--session", "sess-ctl-174"])
+                ecAz @?= ExitSuccess
+                assertBool ("Expected acked:1 and state_hex: " <> outAz) ("\"acked\":1" `T.isInfixOf` T.pack outAz && "\"state_hex\":" `T.isInfixOf` T.pack outAz)
+
+                -- coa disconnect by --user (Disconnect-NAK 503 -> exit 2!)
+                (ecDisc, outDisc, _) <- runCtl (authArgs <> ["coa", "disconnect", "--user", "charlie@ctl.example"])
+                ecDisc @?= ExitFailure 2
+                assertBool ("Expected DisconnectNak and 503 in output: " <> outDisc) ("DisconnectNak" `T.isInfixOf` T.pack outDisc && "503" `T.isInfixOf` T.pack outDisc)
+
+                -- metrics --metrics-url fetches live Prometheus exposition output
+                (ecMet, outMet, _) <- runCtl ["--url", baseUrl, "metrics", "--metrics-url", promUrl]
+                ecMet @?= ExitSuccess
+                assertBool ("Expected airdash_packets_received in Prometheus metrics: " <> take 200 outMet) ("airdash_packets_received" `T.isInfixOf` T.pack outMet)
+
+                -- raw authenticated escape hatch
+                (ecRaw, outRaw, _) <- runCtl (authArgs <> ["raw", "GET", "/v1/status"])
+                ecRaw @?= ExitSuccess
+                assertBool ("Expected generation:2 in raw /v1/status: " <> outRaw) ("\"generation\":2" `T.isInfixOf` T.pack outRaw)
+
+                -- Plaintext HTTP bearer guardrail refuses non-loopback host without --allow-insecure-http
+                (ecGuard, _, errGuard) <- runCtl ["--url", "http://198.51.100.10:9091", "--token", "secret", "status"]
+                ecGuard @?= ExitFailure 1
+                assertBool ("Expected --allow-insecure-http error: " <> errGuard) ("--allow-insecure-http" `T.isInfixOf` T.pack errGuard)
+
+          -- 2. Live HTTPS + mTLS + TLS 1.3 (--ca-file, --cert-file, --key-file, --server-name, --tls13)
+          (caCert, srvCert, srvKey, cliACert, cliAKey, _, _, _, _) <- generateTestCaAndPeers tmpDir Nothing
+          let srvTls =
+                defaultTlsConfig
+                  { tlsCertFile = Just srvCert
+                  , tlsKeyFile = Just srvKey
+                  , tlsCaFile = Just caCert
+                  , tlsRequireClientCert = True
+                  }
+              httpsSrvCfg =
+                AirdashConfig
+                  { cfgDictionaries = []
+                  , cfgListeners = [ListenerConfig "udp-https-174" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]
+                  , cfgClients = [ClientDef (ClientId "nas-https-174") "NAS" "127.0.0.1" cliSec Nothing False Nothing Nothing]
+                  , cfgUpstreams = []
+                  , cfgBackends = []
+                  , cfgRoutes = []
+                  , cfgDedup = defaultDedupConfig
+                  , cfgStatePin = defaultStatePinConfig
+                  , cfgSecurity = defaultSecurityConfig
+                  , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                  , cfgAdmin = Just (defaultAdminConfig {acListen = "127.0.0.1:0", acTls = Just srvTls})
+                  , cfgSessions = defaultSessionConfig
+                  }
+          Right httpsSrv <- runServerFromConfig httpsSrvCfg
+          flip finally (stopServer httpsSrv) $ do
+            httpsPort <- maybe (assertFailure "Expected HTTPS admin port") pure (serverAdminPort httpsSrv)
+            let httpsUrl = "https://127.0.0.1:" <> show httpsPort
+                mtlsArgs = ["--url", httpsUrl, "--ca-file", caCert, "--cert-file", cliACert, "--key-file", cliAKey, "--server-name", "localhost", "--tls13"]
+
+            (ecMtls, outMtls, errMtls) <- runCtl (mtlsArgs <> ["--json", "status"])
+            assertEqual ("Expected mTLS status exit 0, stderr: " <> errMtls) ExitSuccess ecMtls
+            assertBool ("Expected generation:1 over HTTPS mTLS: " <> outMtls) ("\"generation\":1" `T.isInfixOf` T.pack outMtls)
+
+            (ecTlsRel, outTlsRel, errTlsRel) <- runCtl (mtlsArgs <> ["--json", "reload-tls"])
+            assertEqual ("Expected mTLS reload-tls exit 0, stderr: " <> errTlsRel) ExitSuccess ecTlsRel
+            assertBool ("Expected tls_contexts:1: " <> outTlsRel) ("\"tls_contexts\":1" `T.isInfixOf` T.pack outTlsRel)
+
+            -- Missing client certificate must fail with exit 1
+            (ecNoCert, _, _) <- runCtl ["--url", httpsUrl, "--ca-file", caCert, "--server-name", "localhost", "status"]
+            ecNoCert @?= ExitFailure 1
     ]
   where
     sendUdpOnceMaybe _ port wire =
