@@ -40,6 +40,14 @@ module Airdash.Server
   , sendReverseCoa
   , serverReverseCoaConnCount
 
+    -- * RFC 5176 CoA\/Disconnect Origination & Authorize-Only State
+  , CoaOriginateKind (..)
+  , CoaOriginateResult (..)
+  , originateCoaForSession
+  , originateCoaForUser
+  , serverLookupAuthorizeOnlyState
+  , serverConsumeAuthorizeOnlyState
+
     -- * Pure RFC Validation Helpers
   , isPacketAllowedForRole
   , validateCoaEventTimestamp
@@ -55,7 +63,9 @@ import Control.Concurrent.Async (Async, async, uninterruptibleCancel, waitCatch)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, retry, writeTVar)
 import Control.Exception (IOException, SomeAsyncException, SomeException, bracket, bracketOnError, catch, finally, fromException, mask, mask_, onException, throwIO, try)
 import Control.Monad (unless, when)
-import Data.Aeson (Value, object, (.=))
+import Data.Aeson (FromJSON (..), ToJSON (..), Value (..), eitherDecodeStrict', object, withObject, (.!=), (.:?), (.=))
+import Data.Aeson.Key qualified as AKey
+import Data.Aeson.KeyMap qualified as AKM
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.Char (isAscii, isAsciiLower, isAsciiUpper, isDigit)
@@ -65,13 +75,14 @@ import Data.IntMap.Strict qualified as IntMap
 import Data.List (find)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (isJust)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time (UTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
+import Data.Vector qualified as V
 import Data.Word (Word32, Word64)
 import Data.X509 qualified as X509
 import GHC.Clock (getMonotonicTimeNSec)
@@ -86,6 +97,7 @@ import Network.Radius'.Wire
   , decodeRadius11PacketWithMaxLen
   , encodePacketWithMaxLen
   , encodeRadius11PacketWithMaxLen
+  , maxPacketLength
   , maxStreamPacketLength
   )
 import Network.Socket (Socket)
@@ -94,14 +106,17 @@ import Network.Socket.ByteString qualified as SB
 import System.Environment (lookupEnv)
 import System.Timeout (timeout)
 import Text.Printf (printf)
+import Text.Read (readMaybe)
 import Airdash.Accounting.Session
 import Airdash.Admin
 import Airdash.Auth.Backend
+import Airdash.Client (ClientExchangeResult (..), ClientTarget (..), buildClientRequestWithMaxLen, sendClientRequest)
 import Airdash.Config
 import Airdash.Mux
 import Airdash.Mux.ChallengePin
 import Airdash.Mux.Dedup
 import Airdash.Policy (Policy, PolicyExt)
+import Airdash.Retransmit (RetransmitPolicy (..), defaultRfc5080Policy)
 import Airdash.StatusServer
 import Airdash.Telemetry
 import Airdash.Telemetry.Prometheus (packetCodeMetricLabel)
@@ -179,6 +194,7 @@ data AirdashServer = AirdashServer
   , srvCoaDedup :: !DedupCache
   , srvChallengePin :: !ChallengePinCache
   , srvSessions :: !SessionTable
+  , srvAuthzOnly :: !AuthorizeOnlyStore
   , srvPoolMgr :: !UpstreamPoolManager
   , srvBackends :: !BackendRegistry
   , srvHealth :: !HealthTracker
@@ -215,6 +231,14 @@ serverAdminPort = fmap adminBoundPort . srvAdmin
 -- | Return the server's sharded RFC 5176 accounting 't:SessionTable'.
 serverSessionTable :: AirdashServer -> SessionTable
 serverSessionTable = srvSessions
+
+-- | Non-destructively look up an active server-originated @Authorize-Only@ @State@ token.
+serverLookupAuthorizeOnlyState :: AirdashServer -> ClientId -> ByteString -> IO (Maybe SessionRecord)
+serverLookupAuthorizeOnlyState srv = lookupAuthorizeOnlyState (srvAuthzOnly srv)
+
+-- | Atomically look up and consume a one-time server-originated @Authorize-Only@ @State@ token.
+serverConsumeAuthorizeOnlyState :: AirdashServer -> ClientId -> ByteString -> IO (Maybe SessionRecord)
+serverConsumeAuthorizeOnlyState srv = consumeAuthorizeOnlyState (srvAuthzOnly srv)
 
 -- | Return the server's active 't:TelemetryHandle'.
 serverTelemetry :: AirdashServer -> TelemetryHandle
@@ -278,6 +302,225 @@ sendReverseCoa srv cid reqPkt timeoutMs = do
 -- for @cid@.
 serverReverseCoaConnCount :: AirdashServer -> ClientId -> IO Int
 serverReverseCoaConnCount srv = reverseCoaActiveConnCount (mrReverseCoa (srvMux srv))
+
+-- | Kind of server-originated RFC 5176 Dynamic Authorization request.
+data CoaOriginateKind
+  = CoaKindDisconnect
+  -- ^ RFC 5176 @Disconnect-Request@ (code 40) to terminate an active session.
+  | CoaKindChange
+  -- ^ RFC 5176 @CoA-Request@ (code 43) to update session attributes in place.
+  | CoaKindAuthorizeOnly
+  -- ^ RFC 5176 @CoA-Request@ (code 43) carrying @Service-Type = Authorize-Only@ (17)
+  -- and a tracked 16-octet CSPRNG @State@ token to trigger NAS re-authorization.
+  deriving stock (Eq, Ord, Show)
+
+coaKindLabel :: CoaOriginateKind -> Text
+coaKindLabel CoaKindDisconnect = "disconnect"
+coaKindLabel CoaKindChange = "change"
+coaKindLabel CoaKindAuthorizeOnly = "authorize-only"
+
+coaKindRequestCode :: CoaOriginateKind -> PacketCode
+coaKindRequestCode CoaKindDisconnect = DisconnectRequest
+coaKindRequestCode CoaKindChange = CoARequest
+coaKindRequestCode CoaKindAuthorizeOnly = CoARequest
+
+-- | Outcome of a single server-originated RFC 5176 CoA or Disconnect transaction.
+data CoaOriginateResult = CoaOriginateResult
+  { corSessionId :: !Text
+  -- ^ Targeted @Acct-Session-Id@.
+  , corClientId :: !ClientId
+  -- ^ NAS 't:ClientId' associated with the session.
+  , corTransport :: !Text
+  -- ^ Selected delivery transport (@\"reverse-coa\"@ or @\"udp\"@).
+  , corTarget :: !Text
+  -- ^ Target NAS address or Reverse-CoA tunnel identifier.
+  , corRequestCode :: !PacketCode
+  -- ^ Originated RADIUS request code ('DisconnectRequest' or 'CoARequest').
+  , corResponseCode :: !(Maybe PacketCode)
+  -- ^ Received NAS response code, or @Nothing@ on dry-run or transport error.
+  , corAck :: !Bool
+  -- ^ @True@ if the NAS responded with 'DisconnectAck' or 'CoAAck'.
+  , corErrorCause :: !(Maybe Word32)
+  -- ^ Optional RFC 5176 @Error-Cause@ code extracted from a NAK response.
+  , corError :: !(Maybe Text)
+  -- ^ Optional local validation, configuration, or transport error message.
+  , corStateHex :: !(Maybe Text)
+  -- ^ Hex-encoded @State@ token when originating 'CoaKindAuthorizeOnly'.
+  , corDryRun :: !Bool
+  -- ^ @True@ if no packet was transmitted (preview only).
+  , corAttrs :: ![(Text, Text)]
+  -- ^ Ordered attribute name\/value pairs included in the originated packet.
+  }
+  deriving stock (Eq, Show)
+
+instance ToJSON CoaOriginateResult where
+  toJSON r =
+    object
+      [ "session_id" .= corSessionId r
+      , "client_id" .= unClientId (corClientId r)
+      , "transport" .= corTransport r
+      , "target" .= corTarget r
+      , "request_code" .= show (corRequestCode r)
+      , "response_code" .= fmap show (corResponseCode r)
+      , "ack" .= corAck r
+      , "error_cause" .= corErrorCause r
+      , "error" .= corError r
+      , "state_hex" .= corStateHex r
+      , "dry_run" .= corDryRun r
+      , "attrs" .= [k <> "=" <> v | (k, v) <- corAttrs r]
+      ]
+
+bytesToHexText :: ByteString -> Text
+bytesToHexText = T.concat . map (\b -> T.pack (printf "%02x" b)) . BS.unpack
+
+-- | Originate an RFC 5176 @Disconnect-Request@ or @CoA-Request@ toward the NAS
+-- owning @rec@. Prefers an active Reverse-CoA RadSec tunnel when the client has
+-- 'cdReverseCoa' enabled and at least one live connection; otherwise falls back
+-- to RFC 5176 UDP CoA on 'cdCoaPort' (default @3799@) using 'cdCoaSecret'
+-- (fallback 'cdSecret').
+originateCoaForSession ::
+  AirdashServer ->
+  CoaOriginateKind ->
+  SessionRecord ->
+  [(Text, Text)] ->
+  Int ->
+  Bool ->
+  IO CoaOriginateResult
+originateCoaForSession srv kind rec extraAttrs rawTimeoutMs dryRun = do
+  rcfg <- readConfigStore (srvConfigStore srv)
+  let dict = rcfgDictionary rcfg
+      reqCode = coaKindRequestCode kind
+      cid = srClientId rec
+      mClient = find (\c -> cdId c == cid) (cfgClients (rcfgRaw rcfg))
+      timeoutMs = max 250 (if rawTimeoutMs <= 0 then 3000 else rawTimeoutMs)
+  nowUtc <- getCurrentTime
+  let nowEpoch :: Word32
+      nowEpoch = fromIntegral (max (0 :: Integer) (floor (utcTimeToPOSIXSeconds nowUtc)))
+  mStateHex <-
+    case kind of
+      CoaKindAuthorizeOnly
+        | dryRun -> pure (Just "00000000000000000000000000000000")
+        | otherwise -> do
+            stBytes <- issueAuthorizeOnlyState (srvAuthzOnly srv) cid rec
+            pure (Just (bytesToHexText stBytes))
+      _ -> pure Nothing
+  let baseAttrs =
+        [("Acct-Session-Id", srAcctSessionId rec)]
+          <> maybe [] (\u -> [("User-Name", u)]) (srUserName rec)
+          <> maybe [] (\n -> [("NAS-Identifier", n)]) (srNasIdentifier rec)
+          <> maybe [] (\ip -> [("NAS-IP-Address", ip)]) (srNasIpAddress rec)
+          <> maybe [] (\ip -> [("Framed-IP-Address", ip)]) (srFramedIpAddress rec)
+          <> [("Event-Timestamp", T.pack (show nowEpoch))]
+          <> case mStateHex of
+            Just hex -> [("Service-Type", "17"), ("State", "0x" <> hex)]
+            Nothing -> []
+          <> extraAttrs
+      mkResult trans tgt mResp ack mCause mErr =
+        CoaOriginateResult
+          { corSessionId = srAcctSessionId rec
+          , corClientId = cid
+          , corTransport = trans
+          , corTarget = tgt
+          , corRequestCode = reqCode
+          , corResponseCode = mResp
+          , corAck = ack
+          , corErrorCause = mCause
+          , corError = mErr
+          , corStateHex = mStateHex
+          , corDryRun = dryRun
+          , corAttrs = baseAttrs
+          }
+  case mClient of
+    Nothing -> do
+      let errMsg = "No configured client found for session client_id=" <> unClientId cid
+      recordCounter (srvTelemetry srv) "airdash.coa.originated" 1 [("kind", coaKindLabel kind), ("transport", "none"), ("outcome", "error")]
+      pure (mkResult "none" "" Nothing False Nothing (Just errMsg))
+    Just client -> do
+      revConns <-
+        if cdReverseCoa client
+          then serverReverseCoaConnCount srv cid
+          else pure 0
+      let useReverseCoa = cdReverseCoa client && revConns > 0
+          udpHost =
+            let ph = paHost (srPeer rec)
+             in if not (T.null ph)
+                  then ph
+                  else fromMaybe (fromMaybe "" (srNasIpv6Address rec)) (srNasIpAddress rec)
+          udpPort = fromMaybe 3799 (cdCoaPort client)
+          udpSecret = fromMaybe (cdSecret client) (cdCoaSecret client)
+          transLabel = if useReverseCoa then "reverse-coa" else "udp"
+          targetLabel =
+            if useReverseCoa
+              then "reverse-coa:" <> unClientId cid
+              else udpHost <> ":" <> T.pack (show udpPort)
+      reqAuth <- generateRequestAuthenticator
+      let pid = if BS.null (unAuthenticator reqAuth) then 1 else BS.index (unAuthenticator reqAuth) 0
+          maxLen = if useReverseCoa then maxStreamPacketLength else maxPacketLength
+          pktSecret = if useReverseCoa then cdSecret client else udpSecret
+      case buildClientRequestWithMaxLen maxLen dict pktSecret reqCode pid reqAuth True baseAttrs of
+        Left buildErr -> do
+          recordCounter (srvTelemetry srv) "airdash.coa.originated" 1 [("kind", coaKindLabel kind), ("transport", transLabel), ("outcome", "error")]
+          pure (mkResult transLabel targetLabel Nothing False Nothing (Just buildErr))
+        Right builtPkt
+          | dryRun ->
+              pure (mkResult transLabel targetLabel Nothing False Nothing Nothing)
+          | useReverseCoa -> do
+              eResp <- sendReverseCoa srv cid builtPkt timeoutMs
+              finalizeCoaOutcome dict transLabel targetLabel mkResult eResp
+          | T.null udpHost -> do
+              let errMsg = "Session has no reachable NAS IP/peer host for UDP CoA origination"
+              recordCounter (srvTelemetry srv) "airdash.coa.originated" 1 [("kind", coaKindLabel kind), ("transport", "udp"), ("outcome", "error")]
+              pure (mkResult "udp" targetLabel Nothing False Nothing (Just errMsg))
+          | otherwise -> do
+              let target =
+                    ClientTarget
+                      { ctHost = T.unpack udpHost
+                      , ctPort = udpPort
+                      , ctSecret = udpSecret
+                      , ctTransport = TransportUDP
+                      , ctTls = Nothing
+                      }
+                  policy =
+                    defaultRfc5080Policy
+                      { rpInitialTimeoutMs = min 1000 timeoutMs
+                      , rpMaxTimeoutMs = timeoutMs
+                      , rpMaxCount = 2
+                      , rpMaxDurationMs = timeoutMs
+                      , rpUpdateAcctDelayTime = False
+                      }
+              eEx <- sendClientRequest dict target policy (Just pid) True reqCode baseAttrs (\_ _ -> pure ())
+              case eEx of
+                Left err -> finalizeCoaOutcome dict "udp" targetLabel mkResult (Left err)
+                Right cer -> finalizeCoaOutcome dict "udp" targetLabel mkResult (Right (cerResponse cer))
+  where
+    finalizeCoaOutcome dict transLabel targetLabel mkResult eResp =
+      case eResp of
+        Left err -> do
+          recordCounter (srvTelemetry srv) "airdash.coa.originated" 1 [("kind", coaKindLabel kind), ("transport", transLabel), ("outcome", "error")]
+          pure (mkResult transLabel targetLabel Nothing False Nothing (Just err))
+        Right respPkt -> do
+          let isAck = pktCode respPkt == DisconnectAck || pktCode respPkt == CoAAck
+              mCause =
+                case getAttrByName dict "Error-Cause" respPkt of
+                  Right (Just (ValWord32 w)) -> Just w
+                  _ -> Nothing
+              outcomeLbl = if isAck then "ack" else "nak"
+          recordCounter (srvTelemetry srv) "airdash.coa.originated" 1 [("kind", coaKindLabel kind), ("transport", transLabel), ("outcome", outcomeLbl)]
+          pure (mkResult transLabel targetLabel (Just (pktCode respPkt)) isAck mCause Nothing)
+
+-- | Originate an RFC 5176 CoA or Disconnect request against every active session
+-- belonging to @uname@ in the server's 't:SessionTable'.
+originateCoaForUser ::
+  AirdashServer ->
+  CoaOriginateKind ->
+  Text ->
+  [(Text, Text)] ->
+  Int ->
+  Bool ->
+  IO [CoaOriginateResult]
+originateCoaForUser srv kind uname extraAttrs timeoutMs dryRun = do
+  recs <- lookupSessionsByUser (srvSessions srv) uname
+  mapM (\rec -> originateCoaForSession srv kind rec extraAttrs timeoutMs dryRun) recs
 
 -- | Start an Airdash2 server using the routes compiled from an 't:AirdashConfig'.
 runServerFromConfig :: AirdashConfig -> IO (Either Text AirdashServer)
@@ -358,6 +601,7 @@ startServerWithDict dict cfg mCustomPolicy runner =
         coaDedup <- newDedupCache (dcShards (cfgDedup cfg)) coaDedupTtl (dcMaxEntriesPerShard (cfgDedup cfg))
         pinCache <- newChallengePinCacheBounded (spShards (cfgStatePin cfg)) (spTtlSeconds (cfgStatePin cfg)) (spMaxEntriesPerShard (cfgStatePin cfg))
         sessionTbl <- newSessionTableBounded (scShards (cfgSessions cfg)) (scTtlSeconds (cfgSessions cfg)) (scMaxEntriesPerShard (cfgSessions cfg))
+        authzStore <- newAuthorizeOnlyStore defaultAuthorizeOnlyTtlSec defaultMaxAuthorizeOnlyEntries
         bracketOnError (startTelemetry (cfgTelemetry cfg)) shutdownTelemetry $ \tel ->
           bracketOnError
             ( newUpstreamPoolManagerWithConfig
@@ -388,6 +632,8 @@ startServerWithDict dict cfg mCustomPolicy runner =
                           , cdSecret = upstreamSecret ud
                           , cdCertMatch = Nothing
                           , cdReverseCoa = True
+                          , cdCoaPort = Nothing
+                          , cdCoaSecret = Nothing
                           }
                       upCtx =
                         RequestContext
@@ -409,14 +655,16 @@ startServerWithDict dict cfg mCustomPolicy runner =
                           , lcIpv6Only = Nothing
                           , lcMaxPacketLength = udMaxPacketLength ud
                           }
-                   in handleRawPacketWithContext store dedup coaDedup muxRt backendReg tel inFlightVar trafficCtl runner upLc upPeer Nothing Radius10 (Just upCtx) raw
+                   in handleRawPacketWithContext store dedup coaDedup sessionTbl authzStore muxRt backendReg tel inFlightVar trafficCtl runner upLc upPeer Nothing Radius10 (Just upCtx) raw
                 startNs <- getMonotonicTimeNSec
-                bracketOnError (async (cacheSweeperLoop tel startNs dedup coaDedup pinCache sessionTbl)) uninterruptibleCancel $ \sweeper -> do
+                bracketOnError (async (cacheSweeperLoop tel startNs dedup coaDedup pinCache sessionTbl authzStore)) uninterruptibleCancel $ \sweeper -> do
                   eListeners <-
                     startAllListeners
                       store
                       dedup
                       coaDedup
+                      sessionTbl
+                      authzStore
                       muxRt
                       backendReg
                       tel
@@ -447,6 +695,7 @@ startServerWithDict dict cfg mCustomPolicy runner =
                               , srvCoaDedup = coaDedup
                               , srvChallengePin = pinCache
                               , srvSessions = sessionTbl
+                              , srvAuthzOnly = authzStore
                               , srvPoolMgr = poolMgr
                               , srvBackends = backendReg
                               , srvHealth = health
@@ -526,6 +775,7 @@ startServerWithDict dict cfg mCustomPolicy runner =
                                   cdCnt <- dedupEntryCount coaDedup
                                   pCnt <- challengePinEntryCount pinCache
                                   sCnt <- sessionTableEntryCount sessionTbl
+                                  aCnt <- authorizeOnlyStoreEntryCount authzStore
                                   mSrv <- readTVarIO srvRef
                                   pure $
                                     object
@@ -542,6 +792,7 @@ startServerWithDict dict cfg mCustomPolicy runner =
                                             , "coa_dedup_entries" .= cdCnt
                                             , "challenge_pin_entries" .= pCnt
                                             , "session_entries" .= sCnt
+                                            , "authorize_only_entries" .= aCnt
                                             ]
                                       ]
                               , ahReload = do
@@ -563,8 +814,16 @@ startServerWithDict dict cfg mCustomPolicy runner =
                               , ahDrainUpstream = drainTarget health
                               , ahUndrainUpstream = undrainTarget health
                               , ahExtraRoute = \method segs query body -> do
-                                  fn <- readTVarIO extraRouteVar
-                                  fn method segs query body
+                                  mSrv <- readTVarIO srvRef
+                                  mBuiltin <-
+                                    case mSrv of
+                                      Nothing -> pure Nothing
+                                      Just srv -> handleAdminSessionCoaRoute srv method segs query body
+                                  case mBuiltin of
+                                    Just resp -> pure (Just resp)
+                                    Nothing -> do
+                                      fn <- readTVarIO extraRouteVar
+                                      fn method segs query body
                               }
                       eAdmin <-
                         case cfgAdmin cfg of
@@ -587,7 +846,7 @@ startServerWithDict dict cfg mCustomPolicy runner =
                           let srv = buildBaseServer mAdmin
                           atomically (writeTVar srvRef (Just srv))
                           recordGauge tel "airdash.config.generation" 1.0 []
-                          emitRuntimeGauges tel startNs dedup pinCache sessionTbl
+                          emitRuntimeGauges tel startNs dedup pinCache sessionTbl authzStore
                           pure (Right srv)
 
 -- | Return @True@ once graceful shutdown draining has begun on this server.
@@ -833,20 +1092,22 @@ buildRadSecListenerTlsUpdates activeVars newListeners = go [] (Map.toList active
                 Left err -> pure (Left ("RadSec listener " <> lName <> ": " <> err))
                 Right ctx -> go ((tlsVar, ctx) : acc) rest
 
-emitRuntimeGauges :: TelemetryHandle -> Word64 -> DedupCache -> ChallengePinCache -> SessionTable -> IO ()
-emitRuntimeGauges tel startNs dedup pinCache sessionTbl = do
+emitRuntimeGauges :: TelemetryHandle -> Word64 -> DedupCache -> ChallengePinCache -> SessionTable -> AuthorizeOnlyStore -> IO ()
+emitRuntimeGauges tel startNs dedup pinCache sessionTbl authzStore = do
   dCount <- dedupEntryCount dedup `catchSync` (\_ -> pure 0)
   pCount <- challengePinEntryCount pinCache `catchSync` (\_ -> pure 0)
   sCount <- sessionTableEntryCount sessionTbl `catchSync` (\_ -> pure 0)
+  aCount <- authorizeOnlyStoreEntryCount authzStore `catchSync` (\_ -> pure 0)
   nowNs <- getMonotonicTimeNSec
   let upSec = if nowNs >= startNs then fromIntegral (nowNs - startNs) / 1.0e9 else 0.0
   recordGauge tel "airdash.cache.entries" (fromIntegral dCount) [("cache", "dedup")]
   recordGauge tel "airdash.cache.entries" (fromIntegral pCount) [("cache", "challenge_pin")]
   recordGauge tel "airdash.cache.entries" (fromIntegral sCount) [("cache", "sessions")]
+  recordGauge tel "airdash.cache.entries" (fromIntegral aCount) [("cache", "authorize_only")]
   recordGauge tel "airdash.server.uptime_seconds" upSec []
 
-cacheSweeperLoop :: TelemetryHandle -> Word64 -> DedupCache -> DedupCache -> ChallengePinCache -> SessionTable -> IO ()
-cacheSweeperLoop tel startNs dedup coaDedup pinCache sessionTbl = go
+cacheSweeperLoop :: TelemetryHandle -> Word64 -> DedupCache -> DedupCache -> ChallengePinCache -> SessionTable -> AuthorizeOnlyStore -> IO ()
+cacheSweeperLoop tel startNs dedup coaDedup pinCache sessionTbl authzStore = go
   where
     go = do
       threadDelay 5_000_000
@@ -854,13 +1115,16 @@ cacheSweeperLoop tel startNs dedup coaDedup pinCache sessionTbl = go
       _ <- sweepDedup coaDedup `catchSync` (\_ -> pure 0)
       _ <- sweepChallengePinCache pinCache `catchSync` (\_ -> pure 0)
       _ <- sweepSessionTable sessionTbl `catchSync` (\_ -> pure 0)
-      emitRuntimeGauges tel startNs dedup pinCache sessionTbl `catchSync` (\_ -> pure ())
+      _ <- sweepAuthorizeOnlyStore authzStore `catchSync` (\_ -> pure 0)
+      emitRuntimeGauges tel startNs dedup pinCache sessionTbl authzStore `catchSync` (\_ -> pure ())
       go
 
 startAllListeners ::
   ConfigStore ->
   DedupCache ->
   DedupCache ->
+  SessionTable ->
+  AuthorizeOnlyStore ->
   MuxRuntime ->
   BackendRegistry ->
   TelemetryHandle ->
@@ -871,7 +1135,7 @@ startAllListeners ::
   PolicyRunner ->
   [ListenerConfig] ->
   IO (Either Text (Map Text Int, Map Text (TVar RadSecServerContext), [Socket], [Socket], [Async ()], [Async ()]))
-startAllListeners store dedup coaDedup muxRt reg tel inFlightVar udpInFlightVar shutdownVars@(stopVar, forceVar) trafficCtl runner lcs =
+startAllListeners store dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar udpInFlightVar shutdownVars@(stopVar, forceVar) trafficCtl runner lcs =
   mask $ \restore -> go restore Map.empty Map.empty [] [] [] [] lcs
   where
     cleanupPartial udpSocks streamSocks udpWorkers streamWorkers = do
@@ -885,7 +1149,7 @@ startAllListeners store dedup coaDedup muxRt reg tel inFlightVar udpInFlightVar 
       pure (Right (ports, tlsVars, udpSocks, streamSocks, udpWorkers, streamWorkers))
     go restore ports tlsVars udpSocks streamSocks udpWorkers streamWorkers (lc : rest) = do
       eOne <-
-        restore (startOneListener store dedup coaDedup muxRt reg tel inFlightVar udpInFlightVar shutdownVars trafficCtl runner lc)
+        restore (startOneListener store dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar udpInFlightVar shutdownVars trafficCtl runner lc)
           `onException` cleanupPartial udpSocks streamSocks udpWorkers streamWorkers
       case eOne of
         Left err -> do
@@ -904,6 +1168,8 @@ startOneListener ::
   ConfigStore ->
   DedupCache ->
   DedupCache ->
+  SessionTable ->
+  AuthorizeOnlyStore ->
   MuxRuntime ->
   BackendRegistry ->
   TelemetryHandle ->
@@ -914,10 +1180,10 @@ startOneListener ::
   PolicyRunner ->
   ListenerConfig ->
   IO (Either Text (Int, Socket, Async (), Maybe (TVar RadSecServerContext)))
-startOneListener store dedup coaDedup muxRt reg tel inFlightVar udpInFlightVar shutdownVars@(drainingVar, _) trafficCtl runner lc =
-  let handler peer raw = handleRawPacketWithCert store dedup coaDedup muxRt reg tel inFlightVar trafficCtl runner lc peer Nothing raw
+startOneListener store dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar udpInFlightVar shutdownVars@(drainingVar, _) trafficCtl runner lc =
+  let handler peer raw = handleRawPacketWithCert store dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar trafficCtl runner lc peer Nothing raw
       radSecHandler peer sessInfo raw =
-        handleRawPacketWithContext store dedup coaDedup muxRt reg tel inFlightVar trafficCtl runner lc peer (rsiPeerLeafCert sessInfo) (radSecProtocolVersion sessInfo) Nothing raw
+        handleRawPacketWithContext store dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar trafficCtl runner lc peer (rsiPeerLeafCert sessInfo) (radSecProtocolVersion sessInfo) Nothing raw
       transportLabel :: Text
       transportLabel =
         case lcTransport lc of
@@ -1134,6 +1400,8 @@ handleRawPacketWithCert ::
   ConfigStore ->
   DedupCache ->
   DedupCache ->
+  SessionTable ->
+  AuthorizeOnlyStore ->
   MuxRuntime ->
   BackendRegistry ->
   TelemetryHandle ->
@@ -1145,13 +1413,15 @@ handleRawPacketWithCert ::
   Maybe X509.SignedCertificate ->
   ByteString ->
   IO (Maybe ByteString)
-handleRawPacketWithCert store dedup coaDedup muxRt reg tel inFlightVar trafficCtl runner lc peer mLeafCert =
-  handleRawPacketWithContext store dedup coaDedup muxRt reg tel inFlightVar trafficCtl runner lc peer mLeafCert Radius10 Nothing
+handleRawPacketWithCert store dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar trafficCtl runner lc peer mLeafCert =
+  handleRawPacketWithContext store dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar trafficCtl runner lc peer mLeafCert Radius10 Nothing
 
 handleRawPacketWithContext ::
   ConfigStore ->
   DedupCache ->
   DedupCache ->
+  SessionTable ->
+  AuthorizeOnlyStore ->
   MuxRuntime ->
   BackendRegistry ->
   TelemetryHandle ->
@@ -1165,7 +1435,7 @@ handleRawPacketWithContext ::
   Maybe RequestContext ->
   ByteString ->
   IO (Maybe ByteString)
-handleRawPacketWithContext store dedup coaDedup muxRt reg tel inFlightVar trafficCtl runner lc peer mLeafCert protoVer mExplicitCtx raw = do
+handleRawPacketWithContext store dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar trafficCtl runner lc peer mLeafCert protoVer mExplicitCtx raw = do
   rcfg <- readConfigStore store
   let secCfg = cfgSecurity (rcfgRaw rcfg)
       maxInFlight = secMaxInFlightRequests secCfg
@@ -1186,7 +1456,7 @@ handleRawPacketWithContext store dedup coaDedup muxRt reg tel inFlightVar traffi
       else
         ( do
             recordUpDownCounter tel "airdash.server.inflight_requests" 1 []
-            restore (handleRawPacketBody rcfg dedup coaDedup muxRt reg tel trafficCtl runner lc peer mLeafCert protoVer mExplicitCtx raw)
+            restore (handleRawPacketBody rcfg dedup coaDedup sessionTbl authzStore muxRt reg tel trafficCtl runner lc peer mLeafCert protoVer mExplicitCtx raw)
               `finally` recordUpDownCounter tel "airdash.server.inflight_requests" (-1) []
         )
           `finally` atomically (modifyTVar' inFlightVar (\n -> max 0 (n - 1)))
@@ -1201,6 +1471,8 @@ handleRawPacketBody ::
   RuntimeConfig ->
   DedupCache ->
   DedupCache ->
+  SessionTable ->
+  AuthorizeOnlyStore ->
   MuxRuntime ->
   BackendRegistry ->
   TelemetryHandle ->
@@ -1213,7 +1485,7 @@ handleRawPacketBody ::
   Maybe RequestContext ->
   ByteString ->
   IO (Maybe (ByteString, Bool))
-handleRawPacketBody rcfg dedup coaDedup muxRt reg tel trafficCtl runner lc peer mLeafCert protoVer mExplicitCtx raw = do
+handleRawPacketBody rcfg dedup coaDedup sessionTbl authzStore muxRt reg tel trafficCtl runner lc peer mLeafCert protoVer mExplicitCtx raw = do
   tStart <- getMonotonicTimeNSec
   let dict = rcfgDictionary rcfg
       clients = cfgClients (rcfgRaw rcfg)
@@ -1348,202 +1620,245 @@ handleRawPacketBody rcfg dedup coaDedup muxRt reg tel trafficCtl runner lc peer 
                           recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "auth_failed")]
                           emitLog tel (Just spanCtx) LogWarn "Packet failed authenticator or Blast-RADIUS Message-Authenticator check" []
                           pure Nothing
-                        else do
-                          nowUtc <- getCurrentTime
-                          case validateCoaEventTimestampWithCause dict (secCoaReplayWindowSec secCfg) nowUtc pkt of
-                            Left (errCause, reason) -> do
-                              recordCounter tel "airdash.coa.replay_rejected" 1 [("client", cidTxt)]
-                              emitLog tel (Just spanCtx) LogWarn reason []
-                              let nakCode = if pktCode pkt == DisconnectRequest then DisconnectNak else CoANak
-                                  baseNak =
-                                    either (const (Packet nakCode (pktId pkt) (pktAuthenticator pkt) [])) id $
-                                      setAttrByName dict "Error-Cause" (ValWord32 errCause) $
-                                        Packet nakCode (pktId pkt) (pktAuthenticator pkt) (echoInboundProxyState dict pkt [])
-                                  needNakMa = hasMessageAuthenticator dict pkt || secRequireMessageAuthenticatorAll secCfg
-                              case encodeOut baseNak of
-                                Left _ -> do
-                                  recordCounter tel "airdash.packets.oversized_response" 1 []
-                                  recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
-                                  pure Nothing
-                                Right _ -> do
-                                  let signedNak = finalizeOut needNakMa pkt baseNak
-                                  case encodeOut signedNak of
-                                    Left _ -> do
-                                      recordCounter tel "airdash.packets.oversized_response" 1 []
-                                      recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
-                                      pure Nothing
-                                    Right encodedNak -> do
-                                      recordCounter tel "airdash.packets.sent" 1 [("client", cidTxt), ("code", packetCodeMetricLabel (pktCode signedNak))]
-                                      recordCoaNakMetric tel dict cidTxt signedNak
-                                      pure (Just (encodedNak, False))
-                            Right () ->
-                              case detectProxyLoop dict (mrInstanceTag muxRt) (secMaxProxyHops secCfg) pkt of
-                                Just loopMsg -> do
-                                  recordCounter tel "airdash.packets.proxy_loop" 1 [("client", cidTxt)]
-                                  emitLog tel (Just spanCtx) LogWarn loopMsg []
-                                  if pktCode pkt == AccessRequest
-                                    then do
-                                      let rejAvps = echoInboundProxyState dict pkt [RawAvp 18 "RADIUS proxy loop detected"]
-                                          needMa = hasMessageAuthenticator dict pkt || secRequireMessageAuthenticator secCfg || secRequireMessageAuthenticatorAll secCfg
-                                          baseRej = Packet AccessReject (pktId pkt) (pktAuthenticator pkt) rejAvps
-                                      case encodeOut baseRej of
-                                        Left _ -> do
-                                          recordCounter tel "airdash.packets.oversized_response" 1 []
-                                          recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
-                                          pure Nothing
-                                        Right _ -> do
-                                          let rejPkt = finalizeOut needMa pkt baseRej
-                                          case encodeOut rejPkt of
-                                            Left _ -> do
-                                              recordCounter tel "airdash.packets.oversized_response" 1 []
-                                              recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
-                                              pure Nothing
-                                            Right encodedRej -> do
-                                              recordCounter tel "airdash.packets.sent" 1 [("client", cidTxt), ("code", T.pack (show AccessReject))]
-                                              pure (Just (encodedRej, False))
-                                    else do
-                                      recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "proxy_loop")]
-                                      when (pktCode pkt == AccountingRequest) $
-                                        recordCounter tel "airdash.acct.no_records" 1 [("client", cidTxt)]
-                                      pure Nothing
-                                Nothing ->
-                                  case checkPacketRealmAllowlist dict (secAllowedRealms secCfg) pkt of
-                                    Left realmErr -> do
-                                      recordCounter tel "airdash.packets.realm_rejected" 1 [("client", cidTxt)]
-                                      recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "realm_rejected")]
-                                      when (pktCode pkt == AccountingRequest) $
-                                        recordCounter tel "airdash.acct.no_records" 1 [("client", cidTxt)]
-                                      emitLog tel (Just spanCtx) LogWarn realmErr []
-                                      pure Nothing
-                                    Right () -> do
-                                      when
-                                        ( transport == TransportRadSec
-                                            && mExplicitCtx == Nothing
-                                            && cdReverseCoa (rcClient ctx)
-                                            && pktCode pkt `elem` [AccessRequest, AccountingRequest]
-                                        )
-                                        $ case getAttrByName dict "Acct-Session-Id" pkt of
-                                          Right (Just (ValText sid)) | not (T.null sid) ->
-                                            recordSessionAffinity (mrReverseCoa muxRt) sid cid
-                                          _ -> pure ()
-                                      let isCoaPkt = pktCode pkt == CoARequest || pktCode pkt == DisconnectRequest
-                                          activeDedup = if isCoaPkt then coaDedup else dedup
-                                          coaReplayTtlSec =
-                                            max
-                                              (dcTtlSeconds (cfgDedup (rcfgRaw rcfg)))
-                                              (2 * max 1 (secCoaReplayWindowSec secCfg))
-                                          dKey =
-                                            if isCoaPkt
-                                              then
-                                                DedupKey
-                                                  { dkClientAddr = cidTxt
-                                                  , dkClientPort = 0
-                                                  , dkPacketCode = codeToWord8 (pktCode pkt)
-                                                  , dkPacketId = if isR11 then 0 else pktId pkt
-                                                  , dkAuthenticator = unAuthenticator (pktAuthenticator pkt)
-                                                  }
-                                              else
-                                                DedupKey
-                                                  { dkClientAddr = paHost peer
-                                                  , dkClientPort = paPort peer
-                                                  , dkPacketCode = codeToWord8 (pktCode pkt)
-                                                  , dkPacketId = if isR11 then 0 else pktId pkt
-                                                  , dkAuthenticator = unAuthenticator (pktAuthenticator pkt)
-                                                  }
-                                      (dRes, mTok) <-
-                                        if isCoaPkt
-                                          then checkAndRegisterWithTokenTtl activeDedup coaReplayTtlSec dKey
-                                          else checkAndRegisterWithToken activeDedup dKey
-                                      case dRes of
-                                        DedupDuplicateInFlight -> do
-                                          recordCounter tel "airdash.dedup.inflight_drop" 1 [("client", cidTxt), ("code", reqCodeTxt)]
-                                          recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "dedup_inflight")]
-                                          pure Nothing
-                                        DedupCachedReply cached -> do
-                                          recordCounter tel "airdash.dedup.cache_hit" 1 [("client", cidTxt), ("code", reqCodeTxt)]
-                                          tEnd <- getMonotonicTimeNSec
-                                          let latMs = if tEnd >= tStart then fromIntegral (tEnd - tStart) / 1_000_000.0 else 0.0
-                                              cachedCode =
-                                                either
-                                                  (const (UnknownCode 0))
-                                                  pktCode
-                                                  ((if isR11 then decodeRadius11PacketWithMaxLen else decodePacketWithMaxLen) maxStreamPacketLength cached)
-                                          recordCounter tel "airdash.packets.sent" 1 [("client", cidTxt), ("code", packetCodeMetricLabel cachedCode)]
-                                          emitAccessLog tel (cfgTelemetry (rcfgRaw rcfg)) dict ctx spanCtx pkt cachedCode latMs (Just "cache_hit")
-                                          pure (Just (cached, False))
-                                        DedupNew ->
-                                          let cancelOwn = maybe (cancelDedup activeDedup dKey) (cancelDedupWithToken activeDedup dKey) mTok
-                                              completeOwn bs =
-                                                case mTok of
-                                                  Nothing -> completeDedup activeDedup dKey bs
-                                                  Just tok ->
-                                                    if isCoaPkt
-                                                      then completeDedupWithTokenTtl activeDedup coaReplayTtlSec dKey tok bs
-                                                      else completeDedupWithToken activeDedup dKey tok bs
-                                              mAuthUser =
-                                                if pktCode pkt == AccessRequest
-                                                  then case getAttrByName dict "User-Name" pkt of
-                                                    Right (Just (ValText u)) -> Just u
-                                                    _ -> Nothing
-                                                  else Nothing
-                                           in ( do
-                                                  throttled <-
-                                                    case mAuthUser of
-                                                      Just u -> isAuthFailThrottled (tcAuthFail trafficCtl) secCfg cid u tStart
-                                                      Nothing -> pure False
-                                                  decision <-
-                                                    if throttled
-                                                      then do
-                                                        recordCounter tel "airdash.auth.throttled" 1 [("client", cidTxt)]
-                                                        pure (DecisionReject [RawAvp 18 "Authentication failed"])
-                                                      else runner rcfg muxRt reg ctx spanCtx attrsVar pkt
-                                                  mReplyPkt <- realizeDecision dict (rcfgUpstreams rcfg) muxRt ctx spanCtx pkt decision
-                                                  tEnd <- getMonotonicTimeNSec
-                                                  let latMs = if tEnd >= tStart then fromIntegral (tEnd - tStart) / 1_000_000.0 else 0.0
-                                                  recordHistogram tel "airdash.request.duration_ms" latMs [("client", cidTxt)]
-                                                  case mReplyPkt of
-                                                    Nothing -> do
-                                                      cancelOwn
-                                                      when (pktCode pkt == AccountingRequest) $
-                                                        recordCounter tel "airdash.acct.no_records" 1 [("client", cidTxt)]
-                                                      pure Nothing
-                                                    Just replyPkt ->
-                                                      case encodeOut replyPkt of
-                                                        Left (CodecPacketTooLong _) -> do
-                                                          recordCounter tel "airdash.packets.oversized_response" 1 []
-                                                          if allowProtocolError
-                                                            then do
-                                                              mPe <- emitProtocolError spanCtx 601
-                                                              case mPe of
-                                                                Nothing -> do
-                                                                  cancelOwn
-                                                                  recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
-                                                                  pure Nothing
-                                                                Just encodedPe -> do
-                                                                  completeOwn encodedPe
-                                                                  pure (Just (encodedPe, False))
-                                                            else do
-                                                              cancelOwn
-                                                              recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
-                                                              pure Nothing
-                                                        Left _ -> do
-                                                          cancelOwn
-                                                          recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "encode_error")]
-                                                          pure Nothing
-                                                        Right encoded -> do
-                                                          when (not throttled && pktCode replyPkt == AccessReject) $
-                                                            case mAuthUser of
-                                                              Just u -> recordAuthFailure (tcAuthFail trafficCtl) secCfg cid u tEnd
-                                                              Nothing -> pure ()
-                                                          completeOwn encoded
-                                                          recordCounter tel "airdash.packets.sent" 1 [("client", cidTxt), ("code", packetCodeMetricLabel (pktCode replyPkt))]
-                                                          when (pktCode pkt == AccountingRequest && pktCode replyPkt /= AccountingResponse) $
-                                                            recordCounter tel "airdash.acct.no_records" 1 [("client", cidTxt)]
-                                                          recordCoaNakMetric tel dict cidTxt replyPkt
-                                                          emitAccessLog tel (cfgTelemetry (rcfgRaw rcfg)) dict ctx spanCtx pkt (pktCode replyPkt) latMs Nothing
-                                                          pure (Just (encoded, pktCode replyPkt == AccessReject))
-                                              )
-                                                `onException` cancelOwn
+                        else case validateAuthorizeOnlyRequest dict (rcProtocolVersion ctx) pkt of
+                          Left (errCause, reason) -> do
+                            recordCounter tel "airdash.coa.authorize_only_rejected" 1 [("client", cidTxt)]
+                            emitLog tel (Just spanCtx) LogWarn reason []
+                            let baseRej0 =
+                                  Packet AccessReject (pktId pkt) (pktAuthenticator pkt) $
+                                    echoInboundProxyState dict pkt [RawAvp 18 (TE.encodeUtf8 reason)]
+                                baseRej =
+                                  either (const baseRej0) id $
+                                    setAttrByName dict "Error-Cause" (ValWord32 errCause) baseRej0
+                                needRejMa = hasMessageAuthenticator dict pkt || secRequireMessageAuthenticator secCfg || secRequireMessageAuthenticatorAll secCfg
+                                signedRej = finalizeOut needRejMa pkt baseRej
+                            case encodeOut signedRej of
+                              Left _ -> do
+                                recordCounter tel "airdash.packets.oversized_response" 1 []
+                                recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
+                                pure Nothing
+                              Right encodedRej -> do
+                                recordCounter tel "airdash.packets.sent" 1 [("client", cidTxt), ("code", packetCodeMetricLabel AccessReject)]
+                                tEnd <- getMonotonicTimeNSec
+                                let latMs = if tEnd >= tStart then fromIntegral (tEnd - tStart) / 1_000_000.0 else 0.0
+                                emitAccessLog tel (cfgTelemetry (rcfgRaw rcfg)) dict ctx spanCtx pkt AccessReject latMs Nothing
+                                pure (Just (encodedRej, False))
+                          Right () -> do
+                            nowUtc <- getCurrentTime
+                            case validateCoaEventTimestampWithCause dict (secCoaReplayWindowSec secCfg) nowUtc pkt of
+                              Left (errCause, reason) -> do
+                                recordCounter tel "airdash.coa.replay_rejected" 1 [("client", cidTxt)]
+                                emitLog tel (Just spanCtx) LogWarn reason []
+                                let nakCode = if pktCode pkt == DisconnectRequest then DisconnectNak else CoANak
+                                    baseNak =
+                                      either (const (Packet nakCode (pktId pkt) (pktAuthenticator pkt) [])) id $
+                                        setAttrByName dict "Error-Cause" (ValWord32 errCause) $
+                                          Packet nakCode (pktId pkt) (pktAuthenticator pkt) (echoInboundProxyState dict pkt [])
+                                    needNakMa = hasMessageAuthenticator dict pkt || secRequireMessageAuthenticatorAll secCfg
+                                case encodeOut baseNak of
+                                  Left _ -> do
+                                    recordCounter tel "airdash.packets.oversized_response" 1 []
+                                    recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
+                                    pure Nothing
+                                  Right _ -> do
+                                    let signedNak = finalizeOut needNakMa pkt baseNak
+                                    case encodeOut signedNak of
+                                      Left _ -> do
+                                        recordCounter tel "airdash.packets.oversized_response" 1 []
+                                        recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
+                                        pure Nothing
+                                      Right encodedNak -> do
+                                        recordCounter tel "airdash.packets.sent" 1 [("client", cidTxt), ("code", packetCodeMetricLabel (pktCode signedNak))]
+                                        recordCoaNakMetric tel dict cidTxt signedNak
+                                        pure (Just (encodedNak, False))
+                              Right () ->
+                                case detectProxyLoop dict (mrInstanceTag muxRt) (secMaxProxyHops secCfg) pkt of
+                                  Just loopMsg -> do
+                                    recordCounter tel "airdash.packets.proxy_loop" 1 [("client", cidTxt)]
+                                    emitLog tel (Just spanCtx) LogWarn loopMsg []
+                                    if pktCode pkt == AccessRequest
+                                      then do
+                                        let rejAvps = echoInboundProxyState dict pkt [RawAvp 18 "RADIUS proxy loop detected"]
+                                            needMa = hasMessageAuthenticator dict pkt || secRequireMessageAuthenticator secCfg || secRequireMessageAuthenticatorAll secCfg
+                                            baseRej = Packet AccessReject (pktId pkt) (pktAuthenticator pkt) rejAvps
+                                        case encodeOut baseRej of
+                                          Left _ -> do
+                                            recordCounter tel "airdash.packets.oversized_response" 1 []
+                                            recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
+                                            pure Nothing
+                                          Right _ -> do
+                                            let rejPkt = finalizeOut needMa pkt baseRej
+                                            case encodeOut rejPkt of
+                                              Left _ -> do
+                                                recordCounter tel "airdash.packets.oversized_response" 1 []
+                                                recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
+                                                pure Nothing
+                                              Right encodedRej -> do
+                                                recordCounter tel "airdash.packets.sent" 1 [("client", cidTxt), ("code", T.pack (show AccessReject))]
+                                                pure (Just (encodedRej, False))
+                                      else do
+                                        recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "proxy_loop")]
+                                        when (pktCode pkt == AccountingRequest) $
+                                          recordCounter tel "airdash.acct.no_records" 1 [("client", cidTxt)]
+                                        pure Nothing
+                                  Nothing ->
+                                    case checkPacketRealmAllowlist dict (secAllowedRealms secCfg) pkt of
+                                      Left realmErr -> do
+                                        recordCounter tel "airdash.packets.realm_rejected" 1 [("client", cidTxt)]
+                                        recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "realm_rejected")]
+                                        when (pktCode pkt == AccountingRequest) $
+                                          recordCounter tel "airdash.acct.no_records" 1 [("client", cidTxt)]
+                                        emitLog tel (Just spanCtx) LogWarn realmErr []
+                                        pure Nothing
+                                      Right () -> do
+                                        when
+                                          ( transport == TransportRadSec
+                                              && mExplicitCtx == Nothing
+                                              && cdReverseCoa (rcClient ctx)
+                                              && pktCode pkt `elem` [AccessRequest, AccountingRequest]
+                                          )
+                                          $ case getAttrByName dict "Acct-Session-Id" pkt of
+                                            Right (Just (ValText sid)) | not (T.null sid) ->
+                                              recordSessionAffinity (mrReverseCoa muxRt) sid cid
+                                            _ -> pure ()
+                                        let isCoaPkt = pktCode pkt == CoARequest || pktCode pkt == DisconnectRequest
+                                            activeDedup = if isCoaPkt then coaDedup else dedup
+                                            coaReplayTtlSec =
+                                              max
+                                                (dcTtlSeconds (cfgDedup (rcfgRaw rcfg)))
+                                                (2 * max 1 (secCoaReplayWindowSec secCfg))
+                                            dKey =
+                                              if isCoaPkt
+                                                then
+                                                  DedupKey
+                                                    { dkClientAddr = cidTxt
+                                                    , dkClientPort = 0
+                                                    , dkPacketCode = codeToWord8 (pktCode pkt)
+                                                    , dkPacketId = if isR11 then 0 else pktId pkt
+                                                    , dkAuthenticator = unAuthenticator (pktAuthenticator pkt)
+                                                    }
+                                                else
+                                                  DedupKey
+                                                    { dkClientAddr = paHost peer
+                                                    , dkClientPort = paPort peer
+                                                    , dkPacketCode = codeToWord8 (pktCode pkt)
+                                                    , dkPacketId = if isR11 then 0 else pktId pkt
+                                                    , dkAuthenticator = unAuthenticator (pktAuthenticator pkt)
+                                                    }
+                                        (dRes, mTok) <-
+                                          if isCoaPkt
+                                            then checkAndRegisterWithTokenTtl activeDedup coaReplayTtlSec dKey
+                                            else checkAndRegisterWithToken activeDedup dKey
+                                        case dRes of
+                                          DedupDuplicateInFlight -> do
+                                            recordCounter tel "airdash.dedup.inflight_drop" 1 [("client", cidTxt), ("code", reqCodeTxt)]
+                                            recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "dedup_inflight")]
+                                            pure Nothing
+                                          DedupCachedReply cached -> do
+                                            recordCounter tel "airdash.dedup.cache_hit" 1 [("client", cidTxt), ("code", reqCodeTxt)]
+                                            tEnd <- getMonotonicTimeNSec
+                                            let latMs = if tEnd >= tStart then fromIntegral (tEnd - tStart) / 1_000_000.0 else 0.0
+                                                cachedCode =
+                                                  either
+                                                    (const (UnknownCode 0))
+                                                    pktCode
+                                                    ((if isR11 then decodeRadius11PacketWithMaxLen else decodePacketWithMaxLen) maxStreamPacketLength cached)
+                                            recordCounter tel "airdash.packets.sent" 1 [("client", cidTxt), ("code", packetCodeMetricLabel cachedCode)]
+                                            emitAccessLog tel (cfgTelemetry (rcfgRaw rcfg)) dict ctx spanCtx pkt cachedCode latMs (Just "cache_hit")
+                                            pure (Just (cached, False))
+                                          DedupNew ->
+                                            let cancelOwn = maybe (cancelDedup activeDedup dKey) (cancelDedupWithToken activeDedup dKey) mTok
+                                                completeOwn bs =
+                                                  case mTok of
+                                                    Nothing -> completeDedup activeDedup dKey bs
+                                                    Just tok ->
+                                                      if isCoaPkt
+                                                        then completeDedupWithTokenTtl activeDedup coaReplayTtlSec dKey tok bs
+                                                        else completeDedupWithToken activeDedup dKey tok bs
+                                                mAuthUser =
+                                                  if pktCode pkt == AccessRequest
+                                                    then case getAttrByName dict "User-Name" pkt of
+                                                      Right (Just (ValText u)) -> Just u
+                                                      _ -> Nothing
+                                                    else Nothing
+                                             in ( do
+                                                    throttled <-
+                                                      case mAuthUser of
+                                                        Just u -> isAuthFailThrottled (tcAuthFail trafficCtl) secCfg cid u tStart
+                                                        Nothing -> pure False
+                                                    decision <-
+                                                      if throttled
+                                                        then do
+                                                          recordCounter tel "airdash.auth.throttled" 1 [("client", cidTxt)]
+                                                          pure (DecisionReject [RawAvp 18 "Authentication failed"])
+                                                        else runner rcfg muxRt reg ctx spanCtx attrsVar pkt
+                                                    mReplyPkt <- realizeDecision dict (rcfgUpstreams rcfg) muxRt ctx spanCtx pkt decision
+                                                    tEnd <- getMonotonicTimeNSec
+                                                    let latMs = if tEnd >= tStart then fromIntegral (tEnd - tStart) / 1_000_000.0 else 0.0
+                                                    recordHistogram tel "airdash.request.duration_ms" latMs [("client", cidTxt)]
+                                                    case mReplyPkt of
+                                                      Nothing -> do
+                                                        cancelOwn
+                                                        when (pktCode pkt == AccountingRequest) $
+                                                          recordCounter tel "airdash.acct.no_records" 1 [("client", cidTxt)]
+                                                        pure Nothing
+                                                      Just replyPkt ->
+                                                        case encodeOut replyPkt of
+                                                          Left (CodecPacketTooLong _) -> do
+                                                            recordCounter tel "airdash.packets.oversized_response" 1 []
+                                                            if allowProtocolError
+                                                              then do
+                                                                mPe <- emitProtocolError spanCtx 601
+                                                                case mPe of
+                                                                  Nothing -> do
+                                                                    cancelOwn
+                                                                    recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
+                                                                    pure Nothing
+                                                                  Just encodedPe -> do
+                                                                    completeOwn encodedPe
+                                                                    pure (Just (encodedPe, False))
+                                                              else do
+                                                                cancelOwn
+                                                                recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
+                                                                pure Nothing
+                                                          Left _ -> do
+                                                            cancelOwn
+                                                            recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "encode_error")]
+                                                            pure Nothing
+                                                          Right encoded -> do
+                                                            when (not throttled && pktCode replyPkt == AccessReject) $
+                                                              case mAuthUser of
+                                                                Just u -> recordAuthFailure (tcAuthFail trafficCtl) secCfg cid u tEnd
+                                                                Nothing -> pure ()
+                                                            when
+                                                              ( pktCode pkt == AccountingRequest
+                                                                  && pktCode replyPkt == AccountingResponse
+                                                                  && scEnabled (cfgSessions (rcfgRaw rcfg))
+                                                              )
+                                                              $ do
+                                                                mEvt <- ingestAccountingPacket dict sessionTbl ctx nowUtc pkt
+                                                                case mEvt of
+                                                                  Just evt -> recordCounter tel "airdash.sessions.events" 1 [("client", cidTxt), ("event", evt)]
+                                                                  Nothing -> pure ()
+                                                            when
+                                                              ( isAuthorizeOnlyRequest dict pkt
+                                                                  && (pktCode replyPkt == AccessAccept || pktCode replyPkt == AccessReject)
+                                                              )
+                                                              $ case getAttrByName dict "State" pkt of
+                                                                Right (Just (ValOctets stBytes)) -> do
+                                                                  mConsumed <- consumeAuthorizeOnlyState authzStore cid stBytes
+                                                                  when (isJust mConsumed) $
+                                                                    recordCounter tel "airdash.coa.authorize_only_completed" 1 [("client", cidTxt)]
+                                                                _ -> pure ()
+                                                            completeOwn encoded
+                                                            recordCounter tel "airdash.packets.sent" 1 [("client", cidTxt), ("code", packetCodeMetricLabel (pktCode replyPkt))]
+                                                            when (pktCode pkt == AccountingRequest && pktCode replyPkt /= AccountingResponse) $
+                                                              recordCounter tel "airdash.acct.no_records" 1 [("client", cidTxt)]
+                                                            recordCoaNakMetric tel dict cidTxt replyPkt
+                                                            emitAccessLog tel (cfgTelemetry (rcfgRaw rcfg)) dict ctx spanCtx pkt (pktCode replyPkt) latMs Nothing
+                                                            pure (Just (encoded, pktCode replyPkt == AccessReject))
+                                                )
+                                                  `onException` cancelOwn
 
 recordCoaNakMetric :: TelemetryHandle -> Dictionary -> Text -> Packet -> IO ()
 recordCoaNakMetric tel dict cidTxt replyPkt
@@ -1751,3 +2066,160 @@ checkPacketRealmAllowlist dict allowlist pkt =
       Left "Non-text User-Name attribute while security.allowed_realms is enforced"
     Right (_ : _ : _) ->
       Left "Duplicate User-Name attributes are rejected while security.allowed_realms is enforced"
+
+data CoaRequestBody = CoaRequestBody
+  { crbSessionId :: !(Maybe Text)
+  , crbUserName :: !(Maybe Text)
+  , crbAttrs :: !(Maybe Value)
+  , crbDryRun :: !Bool
+  , crbTimeoutMs :: !Int
+  }
+
+instance FromJSON CoaRequestBody where
+  parseJSON = withObject "CoaRequestBody" $ \o ->
+    CoaRequestBody
+      <$> o .:? "session_id"
+      <*> o .:? "user_name"
+      <*> o .:? "attrs"
+      <*> o .:? "dry_run" .!= False
+      <*> o .:? "timeout_ms" .!= 3000
+
+parseAttrTextPair :: Text -> Either Text (Text, Text)
+parseAttrTextPair raw =
+  let (k, rest) = T.breakOn "=" raw
+   in if T.null rest || T.null (T.strip k)
+        then Left ("Invalid attribute specification (expected 'Name=Value'): " <> raw)
+        else Right (T.strip k, T.drop 1 rest)
+
+parseCoaAttrsValue :: Maybe Value -> Either Text [(Text, Text)]
+parseCoaAttrsValue Nothing = Right []
+parseCoaAttrsValue (Just Null) = Right []
+parseCoaAttrsValue (Just (Array vec)) = traverse parseElem (V.toList vec)
+  where
+    parseElem (String s) = parseAttrTextPair s
+    parseElem other = Left ("Expected 'Name=Value' string in attrs array, got: " <> T.pack (show other))
+parseCoaAttrsValue (Just (Object obj)) =
+  traverse parseEntry (AKM.toList obj)
+  where
+    parseEntry (k, String v) = Right (AKey.toText k, v)
+    parseEntry (k, Number n) = Right (AKey.toText k, T.pack (show n))
+    parseEntry (k, Bool b) = Right (AKey.toText k, if b then "true" else "false")
+    parseEntry (k, other) = Left ("Unsupported JSON value for attribute " <> AKey.toText k <> ": " <> T.pack (show other))
+parseCoaAttrsValue (Just other) =
+  Left ("Expected attrs to be a JSON array of 'Name=Value' strings or an object, got: " <> T.pack (show other))
+
+handleAdminSessionCoaRoute ::
+  AirdashServer ->
+  ByteString ->
+  [Text] ->
+  [(Text, Text)] ->
+  ByteString ->
+  IO (Maybe (Int, Value))
+handleAdminSessionCoaRoute srv method segs query body =
+  case (method, segs) of
+    ("GET", ["v1", "sessions"]) -> do
+      rcfg <- readConfigStore (srvConfigStore srv)
+      let enabled = scEnabled (cfgSessions (rcfgRaw rcfg))
+          mUser = lookup "user" query
+          rawLimit =
+            case lookup "limit" query >>= (readMaybe @Int . T.unpack) of
+              Just n | n > 0 -> min 10000 n
+              _ -> 100
+      recs <-
+        case mUser of
+          Just u | not (T.null u) -> take rawLimit <$> lookupSessionsByUser (srvSessions srv) u
+          _ -> listSessions (srvSessions srv) rawLimit
+      pure $
+        Just
+          ( 200
+          , object
+              [ "enabled" .= enabled
+              , "count" .= length recs
+              , "sessions" .= recs
+              ]
+          )
+    ("GET", ["v1", "sessions", sid]) -> do
+      mRec <- lookupSession (srvSessions srv) sid
+      case mRec of
+        Nothing ->
+          pure (Just (404, object ["error" .= ("session not found" :: Text), "acct_session_id" .= sid]))
+        Just rec ->
+          pure (Just (200, toJSON rec))
+    ("POST", ["v1", "coa", "disconnect"]) ->
+      Just <$> handleCoaPost CoaKindDisconnect
+    ("POST", ["v1", "coa", "change"]) ->
+      Just <$> handleCoaPost CoaKindChange
+    ("POST", ["v1", "coa", "authorize-only"]) ->
+      Just <$> handleCoaPost CoaKindAuthorizeOnly
+    _ -> pure Nothing
+  where
+    handleCoaPost kind =
+      case eitherDecodeStrict' @CoaRequestBody body of
+        Left err ->
+          pure (400, object ["error" .= ("Invalid JSON request body: " <> T.pack err)])
+        Right req ->
+          case parseCoaAttrsValue (crbAttrs req) of
+            Left attrErr ->
+              pure (400, object ["error" .= attrErr])
+            Right extraAttrs ->
+              let mSid = crbSessionId req >>= (\t -> if T.null (T.strip t) then Nothing else Just (T.strip t))
+                  mUser = crbUserName req >>= (\t -> if T.null (T.strip t) then Nothing else Just (T.strip t))
+               in case (mSid, mUser) of
+                    (Just _, Just _) ->
+                      pure (400, object ["error" .= ("Specify either session_id or user_name, not both" :: Text)])
+                    (Nothing, Nothing) ->
+                      pure (400, object ["error" .= ("Missing required session_id or user_name" :: Text)])
+                    (Just sid, Nothing) -> do
+                      mRec <- lookupSession (srvSessions srv) sid
+                      case mRec of
+                        Nothing ->
+                          pure
+                            ( 404
+                            , object
+                                [ "error" .= ("No active session found for session_id" :: Text)
+                                , "kind" .= coaKindLabel kind
+                                , "dry_run" .= crbDryRun req
+                                , "total" .= (0 :: Int)
+                                , "acked" .= (0 :: Int)
+                                , "naked" .= (0 :: Int)
+                                , "errors" .= (0 :: Int)
+                                , "results" .= ([] :: [CoaOriginateResult])
+                                ]
+                            )
+                        Just rec -> do
+                          res <- originateCoaForSession srv kind rec extraAttrs (crbTimeoutMs req) (crbDryRun req)
+                          pure (summarizeResults kind (crbDryRun req) [res])
+                    (Nothing, Just uname) -> do
+                      results <- originateCoaForUser srv kind uname extraAttrs (crbTimeoutMs req) (crbDryRun req)
+                      if null results
+                        then
+                          pure
+                            ( 404
+                            , object
+                                [ "error" .= ("No active sessions found for user_name" :: Text)
+                                , "kind" .= coaKindLabel kind
+                                , "dry_run" .= crbDryRun req
+                                , "total" .= (0 :: Int)
+                                , "acked" .= (0 :: Int)
+                                , "naked" .= (0 :: Int)
+                                , "errors" .= (0 :: Int)
+                                , "results" .= ([] :: [CoaOriginateResult])
+                                ]
+                            )
+                        else pure (summarizeResults kind (crbDryRun req) results)
+
+    summarizeResults kind dryRun results =
+      let acked = length (filter corAck results)
+          errCnt = length (filter (isJust . corError) results)
+          naked = length (filter (\r -> not (corAck r) && not (isJust (corError r)) && not (corDryRun r)) results)
+       in ( 200
+          , object
+              [ "kind" .= coaKindLabel kind
+              , "dry_run" .= dryRun
+              , "total" .= length results
+              , "acked" .= acked
+              , "naked" .= naked
+              , "errors" .= errCnt
+              , "results" .= results
+              ]
+          )

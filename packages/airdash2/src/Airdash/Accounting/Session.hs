@@ -23,6 +23,20 @@ module Airdash.Accounting.Session
   , listSessions
   , sweepSessionTable
   , sessionTableEntryCount
+  , ingestAccountingPacket
+
+    -- * RFC 5176 Authorize-Only Validation & State Registry
+  , AuthorizeOnlyStore
+  , defaultAuthorizeOnlyTtlSec
+  , defaultMaxAuthorizeOnlyEntries
+  , newAuthorizeOnlyStore
+  , issueAuthorizeOnlyState
+  , lookupAuthorizeOnlyState
+  , consumeAuthorizeOnlyState
+  , sweepAuthorizeOnlyStore
+  , authorizeOnlyStoreEntryCount
+  , isAuthorizeOnlyRequest
+  , validateAuthorizeOnlyRequest
   ) where
 
 import Control.Concurrent.STM
@@ -38,12 +52,27 @@ import Data.Maybe (mapMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
+import Data.Text qualified as T
 import Data.Time (UTCTime)
 import Data.Vector (Vector)
 import Data.Vector qualified as V
-import Data.Word (Word64)
+import Data.Word (Word16, Word32, Word64)
 import GHC.Clock (getMonotonicTimeNSec)
-import Airdash.Types (ClientId (..), PeerAddr (..))
+import Network.ProtoDict.Types (Dictionary)
+import Network.Radius'.Attribute (getAttrByName, getAttrsByName)
+import Network.Radius'.Crypto (hasMessageAuthenticator)
+import Network.Radius'.Types
+  ( AttrValue (..)
+  , IPv4 (..)
+  , IPv6 (..)
+  , IPv6Prefix (..)
+  , Packet (..)
+  , PacketCode (..)
+  , RadiusProtocolVersion (..)
+  , formatIPv4
+  )
+import Text.Printf (printf)
+import Airdash.Types (ClientDef (..), ClientId (..), PeerAddr (..), RequestContext (..))
 
 -- | Active RADIUS accounting session tracked from @Accounting-Request@ packets
 -- (Start / Interim-Update) until @Accounting-Stop@ or TTL expiry.
@@ -325,3 +354,264 @@ sessionTableEntryCount tbl =
     (\acc var -> (+ acc) . Map.size . ssByKey <$> readTVarIO var)
     0
     (stShardsVec tbl)
+
+-- | Format a 16-octet IPv6 address into colon-separated hex groups.
+formatIPv6Bytes :: ByteString -> Text
+formatIPv6Bytes bs =
+  let padded = BS.take 16 (bs <> BS.replicate 16 0)
+      groupAt i =
+        let hi = fromIntegral (BS.index padded (2 * i)) :: Word16
+            lo = fromIntegral (BS.index padded (2 * i + 1)) :: Word16
+         in T.pack (printf "%x" ((hi `shiftL` 8) .|. lo))
+   in T.intercalate ":" [groupAt i | i <- [0 .. 7]]
+
+-- | Ingest an authenticated RFC 2866 @Accounting-Request@ packet into the
+-- 't:SessionTable'.
+--
+--   * @Acct-Status-Type = 1@ (Start) -> inserts\/updates session, returns @Just \"start\"@.
+--   * @Acct-Status-Type = 3@ (Interim-Update) -> refreshes session & merges attributes, returns @Just \"interim_update\"@.
+--   * @Acct-Status-Type = 2@ (Stop) -> removes session, returns @Just \"stop\"@.
+--   * Non-accounting packets, packets missing @Acct-Session-Id@, or other status
+--     types (e.g., Accounting-On\/Off) leave the table unchanged and return @Nothing@.
+ingestAccountingPacket ::
+  Dictionary ->
+  SessionTable ->
+  RequestContext ->
+  UTCTime ->
+  Packet ->
+  IO (Maybe Text)
+ingestAccountingPacket dict tbl ctx nowUtc pkt
+  | pktCode pkt /= AccountingRequest = pure Nothing
+  | otherwise =
+      case getAttrByName dict "Acct-Status-Type" pkt of
+        Right (Just (ValWord32 statusType)) ->
+          case getTextAttr "Acct-Session-Id" of
+            Nothing -> pure Nothing
+            Just sid
+              | T.null sid -> pure Nothing
+              | statusType == 1 || statusType == 3 -> do
+                  let rec =
+                        SessionRecord
+                          { srAcctSessionId = sid
+                          , srAcctMultiSessionId = getTextAttr "Acct-Multi-Session-Id"
+                          , srClientId = cdId (rcClient ctx)
+                          , srPeer = rcPeer ctx
+                          , srUserName = getTextAttr "User-Name"
+                          , srNasIdentifier = getTextAttr "NAS-Identifier"
+                          , srNasIpAddress = getIPv4Attr "NAS-IP-Address"
+                          , srNasIpv6Address = getIPv6Attr "NAS-IPv6-Address"
+                          , srFramedIpAddress = getIPv4Attr "Framed-IP-Address"
+                          , srFramedIpv6Prefix = getIPv6PrefixAttr "Framed-IPv6-Prefix"
+                          , srStartedAt = nowUtc
+                          , srLastSeenAt = nowUtc
+                          }
+                  upsertSession tbl rec
+                  pure (Just (if statusType == 1 then "start" else "interim_update"))
+              | statusType == 2 -> do
+                  _ <- deleteSession tbl sid
+                  pure (Just "stop")
+              | otherwise -> pure Nothing
+        _ -> pure Nothing
+  where
+    getTextAttr name =
+      case getAttrByName dict name pkt of
+        Right (Just (ValText t)) | not (T.null t) -> Just t
+        _ -> Nothing
+
+    getIPv4Attr name =
+      case getAttrByName dict name pkt of
+        Right (Just (ValIPv4 (IPv4 w))) -> Just (formatIPv4 w)
+        _ -> Nothing
+
+    getIPv6Attr name =
+      case getAttrByName dict name pkt of
+        Right (Just (ValIPv6 (IPv6 bs))) -> Just (formatIPv6Bytes bs)
+        _ -> Nothing
+
+    getIPv6PrefixAttr name =
+      case getAttrByName dict name pkt of
+        Right (Just (ValIPv6Prefix (IPv6Prefix pLen pBytes))) ->
+          Just (formatIPv6Bytes pBytes <> "/" <> T.pack (show pLen))
+        _ -> Nothing
+
+-- | Default TTL (in seconds) for originated RFC 5176 @Authorize-Only@ @State@ tokens (@300s@).
+defaultAuthorizeOnlyTtlSec :: Int
+defaultAuthorizeOnlyTtlSec = 300
+
+-- | Default maximum number of pending @Authorize-Only@ @State@ tokens retained (@16384@).
+defaultMaxAuthorizeOnlyEntries :: Int
+defaultMaxAuthorizeOnlyEntries = 16384
+
+data AuthorizeOnlyEntry = AuthorizeOnlyEntry
+  { aoeRecord :: !SessionRecord
+  , aoeExpiryNs :: !Word64
+  }
+
+data AuthorizeOnlyState = AuthorizeOnlyState
+  { aosByKey :: !(Map (ClientId, ByteString) AuthorizeOnlyEntry)
+  , aosByExpiry :: !(Set (Word64, (ClientId, ByteString)))
+  }
+
+-- | Bounded, TTL-expiring STM registry tracking server-originated RFC 5176
+-- @Service-Type = Authorize-Only@ (17) @State@ tokens keyed by @(ClientId, State)@.
+data AuthorizeOnlyStore = AuthorizeOnlyStore
+  { aosVar :: !(TVar AuthorizeOnlyState)
+  , aosTtlNs :: !Word64
+  , aosMaxEntries :: !Int
+  }
+
+-- | Create a bounded 't:AuthorizeOnlyStore' with the given TTL (seconds) and capacity cap.
+newAuthorizeOnlyStore :: Int -> Int -> IO AuthorizeOnlyStore
+newAuthorizeOnlyStore ttlSec maxEntries = do
+  tv <- newTVarIO (AuthorizeOnlyState Map.empty Set.empty)
+  pure
+    AuthorizeOnlyStore
+      { aosVar = tv
+      , aosTtlNs = fromIntegral (max 1 ttlSec) * 1_000_000_000
+      , aosMaxEntries = max 1 maxEntries
+      }
+
+-- | Generate a fresh 16-octet CSPRNG @State@ token, bind it to @(cid, rec)@
+-- in the 't:AuthorizeOnlyStore' until expiry, and return the raw token bytes.
+issueAuthorizeOnlyState :: AuthorizeOnlyStore -> ClientId -> SessionRecord -> IO ByteString
+issueAuthorizeOnlyState store cid rec = do
+  tok <- getRandomBytes 16 :: IO ByteString
+  now <- getMonotonicTimeNSec
+  let key = (cid, tok)
+      expAt = now + aosTtlNs store
+      cap = aosMaxEntries store
+  atomically $ modifyTVar' (aosVar store) $ \st0 ->
+    let st1 =
+          case Map.lookup key (aosByKey st0) of
+            Nothing -> st0
+            Just old -> removeAuthzEntry key old st0
+        st2 = evictAuthz now cap st1
+     in AuthorizeOnlyState
+          { aosByKey = Map.insert key (AuthorizeOnlyEntry rec expAt) (aosByKey st2)
+          , aosByExpiry = Set.insert (expAt, key) (aosByExpiry st2)
+          }
+  pure tok
+  where
+    evictAuthz now cap st
+      | Map.size (aosByKey st) < cap =
+          case Set.minView (aosByExpiry st) of
+            Just ((e, k), _) | e <= now ->
+              case Map.lookup k (aosByKey st) of
+                Just old -> evictAuthz now cap (removeAuthzEntry k old st)
+                Nothing -> evictAuthz now cap st {aosByExpiry = Set.delete (e, k) (aosByExpiry st)}
+            _ -> st
+      | otherwise =
+          case Set.minView (aosByExpiry st) of
+            Nothing -> st
+            Just ((e, k), _) ->
+              case Map.lookup k (aosByKey st) of
+                Just old -> evictAuthz now cap (removeAuthzEntry k old st)
+                Nothing -> evictAuthz now cap st {aosByExpiry = Set.delete (e, k) (aosByExpiry st)}
+
+removeAuthzEntry :: (ClientId, ByteString) -> AuthorizeOnlyEntry -> AuthorizeOnlyState -> AuthorizeOnlyState
+removeAuthzEntry key old st =
+  AuthorizeOnlyState
+    { aosByKey = Map.delete key (aosByKey st)
+    , aosByExpiry = Set.delete (aoeExpiryNs old, key) (aosByExpiry st)
+    }
+
+-- | Non-destructively look up an active @Authorize-Only@ @State@ token for @cid@.
+lookupAuthorizeOnlyState :: AuthorizeOnlyStore -> ClientId -> ByteString -> IO (Maybe SessionRecord)
+lookupAuthorizeOnlyState store cid tok = do
+  now <- getMonotonicTimeNSec
+  let key = (cid, tok)
+  atomically $ do
+    st <- readTVar (aosVar store)
+    case Map.lookup key (aosByKey st) of
+      Just e | aoeExpiryNs e > now -> pure (Just (aoeRecord e))
+      Just old -> do
+        writeTVar (aosVar store) (removeAuthzEntry key old st)
+        pure Nothing
+      Nothing -> pure Nothing
+
+-- | Atomically look up and consume (delete) an active one-time @Authorize-Only@
+-- @State@ token for @cid@, returning the associated 't:SessionRecord' if valid.
+consumeAuthorizeOnlyState :: AuthorizeOnlyStore -> ClientId -> ByteString -> IO (Maybe SessionRecord)
+consumeAuthorizeOnlyState store cid tok = do
+  now <- getMonotonicTimeNSec
+  let key = (cid, tok)
+  atomically $ do
+    st <- readTVar (aosVar store)
+    case Map.lookup key (aosByKey st) of
+      Nothing -> pure Nothing
+      Just old -> do
+        writeTVar (aosVar store) (removeAuthzEntry key old st)
+        if aoeExpiryNs old > now
+          then pure (Just (aoeRecord old))
+          else pure Nothing
+
+-- | Evict all expired entries from the 't:AuthorizeOnlyStore' and return the count removed.
+sweepAuthorizeOnlyStore :: AuthorizeOnlyStore -> IO Int
+sweepAuthorizeOnlyStore store = do
+  now <- getMonotonicTimeNSec
+  atomically $ do
+    st <- readTVar (aosVar store)
+    let (expiredSet, _) = Set.spanAntitone (\(e, _) -> e <= now) (aosByExpiry st)
+    if Set.null expiredSet
+      then pure 0
+      else do
+        let st' =
+              Set.foldl'
+                ( \cur (_, k) ->
+                    case Map.lookup k (aosByKey cur) of
+                      Just old | aoeExpiryNs old <= now -> removeAuthzEntry k old cur
+                      _ -> cur
+                )
+                st
+                expiredSet
+        writeTVar (aosVar store) st'
+        pure (Set.size expiredSet)
+
+-- | Return the current number of entries stored in the 't:AuthorizeOnlyStore'.
+authorizeOnlyStoreEntryCount :: AuthorizeOnlyStore -> IO Int
+authorizeOnlyStoreEntryCount store = Map.size . aosByKey <$> readTVarIO (aosVar store)
+
+-- | Return @True@ if the packet is an @Access-Request@ carrying RFC 5176
+-- @Service-Type = Authorize-Only@ (integer value @17@).
+isAuthorizeOnlyRequest :: Dictionary -> Packet -> Bool
+isAuthorizeOnlyRequest dict pkt
+  | pktCode pkt /= AccessRequest = False
+  | otherwise =
+      case getAttrByName dict "Service-Type" pkt of
+        Right (Just (ValWord32 17)) -> True
+        _ -> False
+
+-- | Enforce RFC 5176 §2.4 \/ §3.2 security invariants on @Access-Request@ packets
+-- carrying @Service-Type = Authorize-Only@ (17):
+--
+--   1. MUST include a non-empty @State@ (Attr 24) attribute; otherwise returns
+--      @Left (402, reason)@ (Missing Attribute).
+--   2. On RADIUS\/1.0 ('Radius10'), MUST include @Message-Authenticator@ (Attr 80);
+--      otherwise returns @Left (402, reason)@. (On RADIUS\/1.1 over TLS 1.3,
+--      transport integrity replaces MD5 @Message-Authenticator@ per RFC 9765.)
+validateAuthorizeOnlyRequest ::
+  Dictionary ->
+  RadiusProtocolVersion ->
+  Packet ->
+  Either (Word32, Text) ()
+validateAuthorizeOnlyRequest dict protoVer pkt
+  | not (isAuthorizeOnlyRequest dict pkt) = Right ()
+  | otherwise =
+      case getAttrsByName dict "State" pkt of
+        Left err ->
+          Left (404, "Malformed State attribute in Service-Type=Authorize-Only Access-Request: " <> T.pack (show err))
+        Right [] ->
+          Left (402, "RFC 5176 Service-Type=Authorize-Only Access-Request missing mandatory State attribute")
+        Right vals ->
+          let hasNonEmptyState = any isNonEmptyOctets vals
+           in if not hasNonEmptyState
+                then Left (402, "RFC 5176 Service-Type=Authorize-Only Access-Request carries empty State attribute")
+                else case protoVer of
+                  Radius11 -> Right ()
+                  Radius10 ->
+                    if hasMessageAuthenticator dict pkt
+                      then Right ()
+                      else Left (402, "RFC 5176 Service-Type=Authorize-Only Access-Request missing mandatory Message-Authenticator")
+  where
+    isNonEmptyOctets (ValOctets bs) = not (BS.null bs)
+    isNonEmptyOctets _ = False

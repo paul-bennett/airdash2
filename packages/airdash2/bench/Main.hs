@@ -73,7 +73,7 @@ main = do
           AirdashConfig
             { cfgDictionaries = []
             , cfgListeners = [ListenerConfig "udp-bench" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]
-            , cfgClients = [ClientDef (ClientId "bench-nas") "Bench NAS" "127.0.0.1" clientSecret Nothing False]
+            , cfgClients = [ClientDef (ClientId "bench-nas") "Bench NAS" "127.0.0.1" clientSecret Nothing False Nothing Nothing]
             , cfgUpstreams = upDefs
             , cfgBackends = []
             , cfgRoutes =

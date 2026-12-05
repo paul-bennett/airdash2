@@ -292,7 +292,7 @@ getAllTargetHealth ht = Map.map thsHealth <$> readTVarIO (htStates ht)
 
 -- | Administratively drain (quarantine) an upstream 't:TargetId' so new requests
 -- are excluded from routing while in-flight requests complete. Returns @True@ if
--- the target is configured in this 'HealthTracker', or @False@ if unknown.
+-- the target is configured in this 't:HealthTracker', or @False@ if unknown.
 drainTarget :: HealthTracker -> TargetId -> IO Bool
 drainTarget ht tid = do
   existed <- atomically $ do

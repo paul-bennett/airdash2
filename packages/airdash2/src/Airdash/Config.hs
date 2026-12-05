@@ -620,7 +620,12 @@ resolveConfigSecrets cfg = do
 
     resolveClient c = do
       eSec <- resolveSharedSecret (cdSecret c)
-      pure (fmap (\s -> c {cdSecret = s}) eSec)
+      case eSec of
+        Left err -> pure (Left err)
+        Right s ->
+          case cdCoaSecret c of
+            Nothing -> pure (Right (c {cdSecret = s}))
+            Just cs -> fmap (\cs' -> c {cdSecret = s, cdCoaSecret = Just cs'}) <$> resolveSharedSecret cs
 
     resolveUpstream u =
       case udSecret u of
@@ -744,6 +749,8 @@ validateConfig cfg = do
     validateClient c
       | not (isValidAddressSpec (cdAddress c)) =
           Left ("Client '" <> unClientId (cdId c) <> "' has invalid address/CIDR: '" <> cdAddress c <> "'")
+      | Just p <- cdCoaPort c, p < 1 || p > 65535 =
+          Left ("Client '" <> unClientId (cdId c) <> "' has out-of-range coa_port: " <> T.pack (show p))
       | Just cm <- cdCertMatch c =
           either (\e -> Left ("Client '" <> unClientId (cdId c) <> "': " <> e)) Right (validateCertMatchConfig cm)
       | otherwise = Right ()

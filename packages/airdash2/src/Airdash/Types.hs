@@ -527,6 +527,10 @@ data ClientDef = ClientDef
   -- ^ Optional X.509 peer leaf certificate identity matcher (RadSec only; @Nothing@ = IP/CIDR matching only).
   , cdReverseCoa :: !Bool
   -- ^ @draft-ietf-radext-reverse-coa-08@: allow sending server-initiated @CoA-Request@ / @Disconnect-Request@ backwards over accepted RadSec TLS connections from this client (default @False@).
+  , cdCoaPort :: !(Maybe Int)
+  -- ^ Optional RFC 5176 UDP CoA\/Disconnect target port on this NAS (default @3799@ when @Nothing@).
+  , cdCoaSecret :: !(Maybe SharedSecret)
+  -- ^ Optional RFC 5176 CoA\/Disconnect shared secret override for this NAS (defaults to 'cdSecret' when @Nothing@).
   }
   deriving stock (Eq, Show)
 
@@ -561,6 +565,17 @@ instance FromJSON ClientDef where
           | otherwise -> fail "ClientDef requires one of secret, secret_file, or secret_env"
         _ ->
           fail "ClientDef secret, secret_file, and secret_env are mutually exclusive"
+    mCoaSec <- o .:? "coa_secret"
+    mCoaFile <- o .:? "coa_secret_file"
+    mCoaEnv <- o .:? "coa_secret_env"
+    coaSecMaybe <-
+      case (mCoaSec, mCoaFile, mCoaEnv) of
+        (Nothing, Nothing, Nothing) -> pure Nothing
+        (Just s, Nothing, Nothing) -> pure (Just (SharedSecret (TE.encodeUtf8 s)))
+        (Nothing, Just fp, Nothing) -> pure (Just (SharedSecret (TE.encodeUtf8 ("file:" <> fp))))
+        (Nothing, Nothing, Just ev) -> pure (Just (SharedSecret (TE.encodeUtf8 ("env:" <> ev))))
+        _ ->
+          fail "ClientDef coa_secret, coa_secret_file, and coa_secret_env are mutually exclusive"
     addr <-
       if hasCert
         then o .:? "address" .!= "*"
@@ -572,6 +587,8 @@ instance FromJSON ClientDef where
       <*> pure (SharedSecret (TE.encodeUtf8 secTxt))
       <*> pure mCertMatch
       <*> o .:? "reverse_coa" .!= False
+      <*> o .:? "coa_port"
+      <*> pure coaSecMaybe
 
 -- | Configured upstream RADIUS server target (UDP, TCP, or RadSec) with pooling,
 -- health probing, and RFC 5080 retransmission settings.
