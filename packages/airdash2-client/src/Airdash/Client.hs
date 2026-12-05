@@ -14,6 +14,7 @@ module Airdash.Client
     ClientTarget (..)
   , ClientExchangeResult (..)
   , defaultPortFor
+  , isPositiveResponse
 
     -- * Pure Packet Code & Attribute/Value Parsing
   , parsePacketCode
@@ -34,13 +35,15 @@ module Airdash.Client
   , sendClientRequest
   ) where
 
-import Control.Exception (IOException, SomeAsyncException, SomeException, bracket, catch, fromException, mask, onException, throwIO, try)
+import Control.Exception (IOException, bracket, finally, mask, onException, try)
+import Control.Monad (unless, when)
 import Data.Aeson (encode, object, (.=))
-import Data.Bits ((.|.))
+import Data.Bits (shiftL, (.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
 import Data.Char (isHexDigit)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
@@ -53,18 +56,15 @@ import Network.Radius'
 import Network.Socket (Socket)
 import Network.Socket qualified as Sock
 import Network.Socket.ByteString qualified as SB
+import Network.TLS qualified as TLS
 import System.Timeout (timeout)
 import Text.Printf (printf)
 import Text.Read (readMaybe)
+import Airdash.Common.Dial (dialTcpHappyEyeballs, dialUdpHappyEyeballs)
+import Airdash.Common.Net (catchSync, trySync)
+import Airdash.Common.Tls (buildBasicClientTlsParams)
+import Airdash.Common.Types (TlsConfig (..), TransportKind (..))
 import Airdash.Retransmit
-import Airdash.Transport.Dial (dialTcpHappyEyeballs, dialUdpHappyEyeballs)
-import Airdash.Transport.RadSec
-  ( buildClientRadSecContext
-  , connectRadSecWithSessionInfo
-  , radSecProtocolVersion
-  )
-import Airdash.Transport.Stream (ByteStream (..), recvFramedRadiusWithMaxLen, sendFramedRadius, socketToByteStream)
-import Airdash.Types (TlsConfig (..), TransportKind (..))
 
 -- | Remote RADIUS server endpoint, shared secret, transport, and optional TLS configuration.
 data ClientTarget = ClientTarget
@@ -98,6 +98,15 @@ defaultPortFor _ AccountingRequest = 1813
 defaultPortFor _ CoARequest = 3799
 defaultPortFor _ DisconnectRequest = 3799
 defaultPortFor _ _ = 1812
+
+-- | Return @True@ if the response 'PacketCode' represents a positive
+-- acknowledgment ('AccessAccept', 'AccountingResponse', 'DisconnectAck', or 'CoAAck').
+isPositiveResponse :: PacketCode -> Bool
+isPositiveResponse AccessAccept = True
+isPositiveResponse AccountingResponse = True
+isPositiveResponse DisconnectAck = True
+isPositiveResponse CoAAck = True
+isPositiveResponse _ = False
 
 -- | Resolve the RADIUS 't:SharedSecret' for @airdash2-client@ from CLI flags and
 -- environment variables without exposing secrets on the command line:
@@ -524,23 +533,6 @@ sendClientRequest dict target policy mFixedId forceMa code pairs onAttempt = do
             , cerMessageAuthValid = maValid
             }
 
-trySync :: IO a -> IO (Either SomeException a)
-trySync act = do
-  eRes <- try act
-  case eRes of
-    Left ex ->
-      case fromException @SomeAsyncException ex of
-        Just _ -> throwIO ex
-        Nothing -> pure (Left ex)
-    Right x -> pure (Right x)
-
-catchSync :: IO a -> (SomeException -> IO a) -> IO a
-catchSync act handler =
-  act `catch` \ex ->
-    case fromException @SomeAsyncException ex of
-      Just _ -> throwIO ex
-      Nothing -> handler ex
-
 sendUdpClient ::
   Dictionary ->
   ClientTarget ->
@@ -618,48 +610,148 @@ recvMatchingUdp sock secret reqAuth expectedId deadlineNs = go
                       pure (Right (Just pkt))
                 _ -> go
 
-openTcpStream :: ClientTarget -> IO (Either Text ByteStream)
+data ClientStream = ClientStream
+  { csRecv :: !(IO ByteString)
+  , csSendAll :: !(ByteString -> IO ())
+  , csClose :: !(IO ())
+  , csBuf :: !(IORef ByteString)
+  }
+
+recvExact :: ClientStream -> Int -> IO (Either Text ByteString)
+recvExact cs wanted = go
+  where
+    go = do
+      buf <- readIORef (csBuf cs)
+      if BS.length buf >= wanted
+        then do
+          let (chunk, rest) = BS.splitAt wanted buf
+          writeIORef (csBuf cs) rest
+          pure (Right chunk)
+        else do
+          more <- csRecv cs
+          if BS.null more
+            then pure (Left "Unexpected EOF on RADIUS stream")
+            else do
+              writeIORef (csBuf cs) (buf <> more)
+              go
+
+recvFramedClient :: Int -> ClientStream -> IO (Either Text ByteString)
+recvFramedClient maxLen cs = do
+  eHdr <- recvExact cs 4
+  case eHdr of
+    Left err -> pure (Left err)
+    Right hdr ->
+      let pktLen = (fromIntegral (BS.index hdr 2) `shiftL` 8) .|. fromIntegral (BS.index hdr 3) :: Int
+       in if pktLen < 20 || pktLen > maxLen
+            then pure (Left ("Invalid RADIUS stream packet length: " <> T.pack (show pktLen)))
+            else do
+              eBody <- recvExact cs (pktLen - 4)
+              pure $ case eBody of
+                Left err -> Left err
+                Right body -> Right (hdr <> body)
+
+mkSocketClientStream :: Socket -> IO ClientStream
+mkSocketClientStream sock = do
+  closedRef <- newIORef False
+  bufRef <- newIORef BS.empty
+  let closeOnce = do
+        already <- atomicModifyIORef' closedRef (\c -> (True, c))
+        unless already (Sock.close sock `catchSync` (\_ -> pure ()))
+  pure
+    ClientStream
+      { csRecv = SB.recv sock 4096
+      , csSendAll = SB.sendAll sock
+      , csClose = closeOnce
+      , csBuf = bufRef
+      }
+
+mkTlsClientStream :: TLS.Context -> Socket -> IO ClientStream
+mkTlsClientStream ctx sock = do
+  closedRef <- newIORef False
+  bufRef <- newIORef BS.empty
+  let closeOnce = do
+        already <- atomicModifyIORef' closedRef (\c -> (True, c))
+        unless already $
+          ( do
+              _ <- timeout 150_000 (TLS.bye ctx `catchSync` (\_ -> pure ()))
+              pure ()
+          )
+            `finally` ( (TLS.contextClose ctx `catchSync` (\_ -> pure ()))
+                          `finally` (Sock.close sock `catchSync` (\_ -> pure ()))
+                      )
+  pure
+    ClientStream
+      { csRecv = TLS.recvData ctx
+      , csSendAll = \bs -> TLS.sendData ctx (BL.fromStrict bs)
+      , csClose = closeOnce
+      , csBuf = bufRef
+      }
+
+openTcpStream :: ClientTarget -> IO (Either Text ClientStream)
 openTcpStream = openTcpStreamWithTimeout 10000
 
-openTcpStreamWithTimeout :: Int -> ClientTarget -> IO (Either Text ByteStream)
+openTcpStreamWithTimeout :: Int -> ClientTarget -> IO (Either Text ClientStream)
 openTcpStreamWithTimeout connectTimeoutMs target = mask $ \restore -> do
   eDial <- restore (dialTcpHappyEyeballs connectTimeoutMs (ctHost target) (ctPort target))
   case eDial of
     Left err -> pure (Left err)
     Right (sock, _) -> do
       let closeQuietly s = Sock.close s `catchSync` (\_ -> pure ())
-      eBs <- trySync (socketToByteStream sock (T.pack (ctHost target)) `onException` closeQuietly sock)
+      eBs <- trySync (mkSocketClientStream sock `onException` closeQuietly sock)
       pure $ case eBs of
         Left ex -> Left ("TCP stream setup failed: " <> T.pack (show ex))
         Right bs -> Right bs
 
-openRadSecStreamVersioned :: ClientTarget -> IO (Either Text (ByteStream, RadiusProtocolVersion))
+openRadSecStreamVersioned :: ClientTarget -> IO (Either Text (ClientStream, RadiusProtocolVersion))
 openRadSecStreamVersioned = openRadSecStreamVersionedWithTimeout 10000
 
-openRadSecStreamVersionedWithTimeout :: Int -> ClientTarget -> IO (Either Text (ByteStream, RadiusProtocolVersion))
+openRadSecStreamVersionedWithTimeout :: Int -> ClientTarget -> IO (Either Text (ClientStream, RadiusProtocolVersion))
 openRadSecStreamVersionedWithTimeout connectTimeoutMs target = do
-  eCtx <- buildClientRadSecContext (ctHost target) (ctPort target) (ctTls target)
-  case eCtx of
+  eParams <- buildBasicClientTlsParams (ctHost target) (ctPort target) (ctTls target)
+  case eParams of
     Left err -> pure (Left err)
-    Right clientCtx -> mask $ \restore -> do
+    Right (tlsParams, requireAlpn, offeredAlpn) -> mask $ \restore -> do
       eDial <- restore (dialTcpHappyEyeballs connectTimeoutMs (ctHost target) (ctPort target))
       case eDial of
         Left err -> pure (Left err)
         Right (sock, _) -> do
           let closeQuietly s = Sock.close s `catchSync` (\_ -> pure ())
           eRes <- trySync $
-            restore (connectRadSecWithSessionInfo connectTimeoutMs clientCtx sock (T.pack (ctHost target)))
-              `onException` closeQuietly sock
+            ( do
+                ctx <- TLS.contextNew sock tlsParams `onException` closeQuietly sock
+                ( do
+                    mDone <- restore (timeout (connectTimeoutMs * 1000) (TLS.handshake ctx))
+                    case mDone of
+                      Just () -> pure ()
+                      Nothing -> ioError (userError "RadSec client TLS handshake timed out")
+                    mAlpn <- TLS.getNegotiatedProtocol ctx
+                    when (requireAlpn && maybe True (`notElem` offeredAlpn) mAlpn) $
+                      ioError (userError "RadSec peer did not negotiate a required ALPN protocol")
+                    let protoVer =
+                          if mAlpn == Just "radius/1.1"
+                            then Radius11
+                            else Radius10
+                    when (protoVer == Radius11) $ do
+                      mVer <- fmap TLS.infoVersion <$> TLS.contextGetInformation ctx
+                      when (mVer /= Just TLS.TLS13) $
+                        ioError (userError "RFC 9765 §3.4 requires TLS 1.3 or later for radius/1.1")
+                    cs <- mkTlsClientStream ctx sock
+                    pure (cs, protoVer)
+                  )
+                  `onException` ( (TLS.contextClose ctx `catchSync` (\_ -> pure ()))
+                                    `finally` closeQuietly sock
+                                )
+            )
           pure $ case eRes of
             Left ex -> Left ("RadSec connect failed: " <> T.pack (show ex))
-            Right (bs, info) -> Right (bs, radSecProtocolVersion info)
+            Right ok -> Right ok
 
 sendStreamClientVersioned ::
   ClientTarget ->
   RetransmitPolicy ->
   (RadiusProtocolVersion -> Either Text Packet) ->
   (Int -> Int -> IO ()) ->
-  (ClientTarget -> IO (Either Text (ByteStream, RadiusProtocolVersion))) ->
+  (ClientTarget -> IO (Either Text (ClientStream, RadiusProtocolVersion))) ->
   IO (Either Text (RadiusProtocolVersion, Packet, Packet, Int))
 sendStreamClientVersioned target policy buildForVer onAttempt openFn = do
   startNs <- getMonotonicTimeNSec
@@ -687,7 +779,7 @@ sendStreamClientVersioned target policy buildForVer onAttempt openFn = do
       mRes <- timeout (max 50 waitMs * 1000) $
         bracket
           (openFn target)
-          (either (const (pure ())) (\(s, _) -> bsClose s `catchSync` (\_ -> pure ())))
+          (either (const (pure ())) (\(s, _) -> csClose s `catchSync` (\_ -> pure ())))
           $ \eConn ->
             case eConn of
               Left err -> pure (Left err)
@@ -703,8 +795,8 @@ sendStreamClientVersioned target policy buildForVer onAttempt openFn = do
                           Left err -> pure (Left ("Invalid stream request packet: " <> T.pack (show err)))
                           Right wire -> do
                             eIo <- trySync $ do
-                              sendFramedRadius s wire
-                              recvFramedRadiusWithMaxLen maxStreamPacketLength s
+                              csSendAll s wire
+                              recvFramedClient maxStreamPacketLength s
                             case eIo of
                               Left ex -> pure (Left ("Stream I/O failed: " <> T.pack (show ex)))
                               Right (Left err) -> pure (Left err)

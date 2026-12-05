@@ -47,7 +47,7 @@ module Airdash.Ctl
   ) where
 
 import Control.Concurrent (threadDelay)
-import Control.Exception (IOException, SomeAsyncException, SomeException, fromException, throwIO, try)
+import Control.Exception (try)
 import Data.Aeson (Value (..), eitherDecode, encode, object, (.=))
 import Data.Aeson.Key qualified as AKey
 import Data.Aeson.KeyMap qualified as AKM
@@ -75,6 +75,7 @@ import Network.HTTP.Client
 import Network.HTTP.Types (statusCode)
 import Network.URI (URI (..), URIAuth (..), escapeURIString, isUnescapedInURIComponent, parseURI)
 import System.IO (hFlush, hPutStr, stderr, stdout)
+import Airdash.Common.Net (isLoopbackHost, readTrimmedSecretFile, trySync)
 import Airdash.Ctl.Tls
 
 -- | Default Admin API base URL when neither @--url@ nor @AIRDASH_ADMIN_URL@ is set.
@@ -187,19 +188,6 @@ data CtlOutcome = CtlOutcome
   }
   deriving stock (Eq, Show)
 
--- | Return @True@ if @host@ refers to a local loopback address
--- (@\"localhost\"@, @\"::1\"@, @\"[::1]\"@, or @127.x.y.z@).
-isLoopbackHost :: Text -> Bool
-isLoopbackHost raw =
-  let h = T.toLower (T.strip raw)
-      unbracketed =
-        if "[" `T.isPrefixOf` h && "]" `T.isSuffixOf` h
-          then T.drop 1 (T.dropEnd 1 h)
-          else h
-   in unbracketed == "localhost"
-        || unbracketed == "::1"
-        || "127." `T.isPrefixOf` unbracketed
-
 -- | Resolve the optional bearer token from @--token@, @--token-file@, and
 -- @AIRDASH_ADMIN_TOKEN@ (rejecting simultaneous @--token@ and @--token-file@
 -- and trimming trailing CR\/LF from token files).
@@ -215,15 +203,8 @@ resolveBearerToken mCliTok mTokFile mEnvTok =
     (Just tok, Nothing)
       | T.null (T.strip tok) -> pure (Left "--token must not be empty")
       | otherwise -> pure (Right (Just (TE.encodeUtf8 tok)))
-    (Nothing, Just fp) -> do
-      eRaw <- try @IOException (BS.readFile fp)
-      pure $ case eRaw of
-        Left ex -> Left ("Failed to read --token-file " <> T.pack fp <> ": " <> T.pack (show ex))
-        Right bs ->
-          let trimmed = fst (BS.spanEnd (\b -> b == 10 || b == 13) bs)
-           in if BS.null trimmed
-                then Left ("--token-file is empty: " <> T.pack fp)
-                else Right (Just trimmed)
+    (Nothing, Just fp) ->
+      fmap Just <$> readTrimmedSecretFile "--token-file" fp
     (Nothing, Nothing) ->
       case mEnvTok of
         Just tok | not (T.null (T.strip tok)) -> pure (Right (Just (TE.encodeUtf8 (T.strip tok))))
@@ -550,16 +531,6 @@ sendRawUrlRequest mgr urlTxt method mTok mBody = do
       pure $ case eResp of
         Left ex -> Left ("HTTP request failed (" <> urlTxt <> "): " <> T.pack (show ex))
         Right resp -> Right (statusCode (responseStatus resp), BL.toStrict (responseBody resp))
-
-trySync :: IO a -> IO (Either SomeException a)
-trySync act = do
-  e <- try act
-  case e of
-    Left ex ->
-      case fromException @SomeAsyncException ex of
-        Just _ -> throwIO ex
-        Nothing -> pure (Left ex)
-    Right x -> pure (Right x)
 
 encodePathSeg :: Text -> Text
 encodePathSeg = T.pack . escapeURIString isUnescapedInURIComponent . T.unpack

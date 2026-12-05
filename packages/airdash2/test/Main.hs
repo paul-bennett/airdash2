@@ -7657,7 +7657,7 @@ liveIntegrationTests dict =
                 target11 = ClientTarget "127.0.0.1" fipsPort nasSec TransportRadSec (Just cliTls11)
 
             -- 2a. Valid PAP over RADIUS/1.1 + TLS 1.3 succeeds with zero MD5
-            Right papRes <-
+            ePapRes <-
               sendClientRequest
                 dict
                 target11
@@ -7667,6 +7667,7 @@ liveIntegrationTests dict =
                 AccessRequest
                 [("User-Name", "alice@r11.test"), ("User-Password", "r11-secret-pw")]
                 (\_ _ -> pure ())
+            papRes <- either (assertFailure . ("Expected RADIUS/1.1 PAP to succeed, got: " <>) . T.unpack) pure ePapRes
             let papResp = cerResponse papRes
                 papReq = cerRequest papRes
             pktCode papResp @?= AccessAccept

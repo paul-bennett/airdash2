@@ -50,7 +50,7 @@ module Airdash.Transport.RadSec
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, async)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, writeTVar)
-import Control.Exception (IOException, SomeAsyncException, SomeException, bracketOnError, catch, finally, fromException, mask, onException, throwIO, try)
+import Control.Exception (IOException, SomeException, bracketOnError, finally, mask, onException, throwIO, try)
 import Control.Monad (unless, when)
 import Data.Bits (shiftR)
 import Data.ByteString (ByteString)
@@ -63,9 +63,8 @@ import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Text.Encoding qualified as TE
 import Data.X509 qualified as X509
-import Data.X509.CertificateStore (CertificateStore, readCertificateStore)
+import Data.X509.CertificateStore (CertificateStore)
 import Data.X509.Validation qualified as X509V
 import Network.HTTP.Client (Manager, ManagerSettings (..), defaultManagerSettings, newManager)
 import Network.HTTP.Client.Internal (makeConnection)
@@ -84,11 +83,17 @@ import Network.Radius'.Wire (encodeRadius11PacketWithMaxLen, maxStreamPacketLeng
 import Network.Socket (AddrInfo (..), Socket, SocketType (..))
 import Network.Socket qualified as Sock
 import Network.TLS qualified as TLS
-import Network.TLS.Extra.Cipher qualified as TLSCipher
-import System.Environment (lookupEnv)
 import System.IO.Error (ioeGetErrorType, isEOFError, isIllegalOperation)
 import System.Timeout (timeout)
 import Time.System (dateCurrent)
+import Airdash.Common.Net (catchSync, trySync)
+import Airdash.Common.Tls
+  ( loadOptionalCaStore
+  , loadSystemCaStore
+  , normalizeAlpnProtocols
+  , rfc9325Ciphers
+  , supportedTlsVersionsFor
+  )
 import Airdash.Transport.Dial (dialTcpHappyEyeballs)
 import Airdash.Transport.Revocation
   ( OcspCache
@@ -101,60 +106,11 @@ import Airdash.Transport.Stream
 import Airdash.Transport.UDP (sockAddrToPeer)
 import Airdash.Types (PeerAddr (..), TlsConfig (..), TlsMinVersion (..), defaultTlsConfig)
 
-trySync :: IO a -> IO (Either SomeException a)
-trySync act = do
-  eRes <- try act
-  case eRes of
-    Left ex ->
-      case fromException @SomeAsyncException ex of
-        Just _ -> throwIO ex
-        Nothing -> pure (Left ex)
-    Right x -> pure (Right x)
-
-catchSync :: IO a -> (SomeException -> IO a) -> IO a
-catchSync act handler =
-  act `catch` \ex ->
-    case fromException @SomeAsyncException ex of
-      Just _ -> throwIO ex
-      Nothing -> handler ex
-
 isFatalAcceptErr :: IOException -> Bool
 isFatalAcceptErr ex =
   isIllegalOperation ex
     || isEOFError ex
     || show (ioeGetErrorType ex) `elem` ["invalid argument", "hardware fault", "does not exist"]
-
--- | Load the host operating system's CA trust store by checking @SSL_CERT_FILE@
--- followed by standard Linux/BSD/macOS PEM bundle paths, falling back to an
--- empty 'CertificateStore' if no bundle is readable.
-loadSystemCaStore :: IO CertificateStore
-loadSystemCaStore = do
-  mEnv <- lookupEnv "SSL_CERT_FILE"
-  let candidates =
-        maybe [] (: []) mEnv
-          <> [ "/etc/ssl/certs/ca-certificates.crt"
-             , "/etc/pki/tls/certs/ca-bundle.crt"
-             , "/etc/ssl/ca-bundle.pem"
-             , "/etc/ssl/cert.pem"
-             , "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"
-             ]
-  go candidates
-  where
-    go [] = pure mempty
-    go (p : ps) = do
-      eStore <- try @SomeException (readCertificateStore p)
-      case eStore of
-        Right (Just store) -> pure store
-        _ -> go ps
-
-loadOptionalCaStore :: Maybe FilePath -> IO (Either Text (Maybe CertificateStore))
-loadOptionalCaStore Nothing = pure (Right Nothing)
-loadOptionalCaStore (Just caPath) = do
-  eStore <- try (readCertificateStore caPath)
-  case eStore of
-    Left (ex :: SomeException) -> pure (Left ("Failed to read CA file " <> T.pack caPath <> ": " <> T.pack (show ex)))
-    Right Nothing -> pure (Left ("Failed to parse CA certificate store: " <> T.pack caPath))
-    Right (Just store) -> pure (Right (Just store))
 
 -- | Server-side RadSec TLS parameters bundled with ALPN enforcement settings.
 data RadSecServerContext = RadSecServerContext
@@ -179,20 +135,6 @@ data RadSecSessionInfo = RadSecSessionInfo
   , rsiTlsVersion :: !(Maybe TLS.Version)
   }
   deriving stock (Eq, Show)
-
--- | RFC 9325 (BCP 195) & @draft-ietf-radext-radiusdtls-bis@ audited AEAD + PFS
--- cipher suites for TLS 1.3 and TLS 1.2 (zero CBC, zero static-RSA, zero RC4,
--- zero 3DES, zero NULL, zero SHA-1).
-rfc9325Ciphers :: [TLS.Cipher]
-rfc9325Ciphers = TLSCipher.ciphersuite_strong
-
--- | Supported 'TLS.Version' list derived from 't:TlsMinVersion' per RFC 9325.
-supportedTlsVersionsFor :: TlsMinVersion -> [TLS.Version]
-supportedTlsVersionsFor TlsMin12 = [TLS.TLS13, TLS.TLS12]
-supportedTlsVersionsFor TlsMin13 = [TLS.TLS13]
-
-normalizeAlpnProtocols :: [Text] -> [ByteString]
-normalizeAlpnProtocols = filter (not . BS.null) . map (TE.encodeUtf8 . T.strip)
 
 loadOptionalCrls :: CertificateStore -> Maybe FilePath -> IO (Either Text [X509.SignedCRL])
 loadOptionalCrls _ Nothing = pure (Right [])

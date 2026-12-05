@@ -17,15 +17,14 @@ import System.Exit (ExitCode (..), exitWith)
 import System.IO (hFlush, stderr)
 import Text.Printf (printf)
 import Airdash.Client
-import Airdash.Retransmit
-import Airdash.Types
+import Airdash.Common.Types
   ( TlsConfig (..)
   , TlsMinVersion (..)
   , TransportKind (..)
   , defaultRadSecAlpn
   , defaultTlsConfig
-  , isPositiveResponse
   )
+import Airdash.Retransmit
 
 data ClientOpts = ClientOpts
   { coHost :: !String

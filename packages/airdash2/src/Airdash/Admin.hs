@@ -52,6 +52,7 @@ import Network.TLS qualified as TLS
 import System.IO.Error (ioeGetErrorType, isEOFError, isIllegalOperation)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
+import Airdash.Common.Net (isLoopbackHost, readTrimmedSecretFile)
 import Airdash.Telemetry.Prometheus (parseListenHostPort)
 import Airdash.Transport.RadSec (RadSecServerContext (..), buildServerRadSecContext)
 import Airdash.Transport.Stream (ConnRegistry, applyIpv6OnlyOption, closeAllTrackedConns, newConnRegistry, spawnTrackedConnWithUnmask)
@@ -104,19 +105,6 @@ maxAdminHeaderBytes = 16384
 maxAdminBodyBytes :: Int
 maxAdminBodyBytes = 65536
 
--- | Return @True@ if @host@ refers to a local loopback address
--- (@\"127.0.0.1\"@, @\"::1\"@, @\"[::1]\"@, @\"localhost\"@, or @127.x.y.z@).
-isLoopbackHost :: Text -> Bool
-isLoopbackHost raw =
-  let h = T.toLower (T.strip raw)
-      unbracketed =
-        if "[" `T.isPrefixOf` h && "]" `T.isSuffixOf` h
-          then T.drop 1 (T.dropEnd 1 h)
-          else h
-   in unbracketed == "localhost"
-        || unbracketed == "::1"
-        || "127." `T.isPrefixOf` unbracketed
-
 -- | Resolve the optional bearer token from 'acBearerToken' or 'acBearerTokenFile'
 -- (trimming trailing CR\/LF from file contents).
 resolveAdminBearerToken :: AdminConfig -> IO (Either Text (Maybe ByteString))
@@ -127,15 +115,8 @@ resolveAdminBearerToken cfg =
     (Just tok, Nothing)
       | T.null (T.strip tok) -> pure (Left "admin.bearer_token must not be empty")
       | otherwise -> pure (Right (Just (TE.encodeUtf8 tok)))
-    (Nothing, Just fp) -> do
-      eRaw <- try @IOException (BS.readFile fp)
-      pure $ case eRaw of
-        Left ex -> Left ("Failed to read admin.bearer_token_file " <> T.pack fp <> ": " <> T.pack (show ex))
-        Right bs ->
-          let trimmed = fst (BS.spanEnd (\b -> b == 10 || b == 13) bs)
-           in if BS.null trimmed
-                then Left ("admin.bearer_token_file is empty: " <> T.pack fp)
-                else Right (Just trimmed)
+    (Nothing, Just fp) ->
+      fmap Just <$> readTrimmedSecretFile "admin.bearer_token_file" fp
     (Nothing, Nothing) -> pure (Right Nothing)
 
 -- | Start the bounded Admin HTTP(S) server on the configured 'acListen' address.
