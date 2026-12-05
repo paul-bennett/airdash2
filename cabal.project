@@ -4,7 +4,7 @@ packages:
   packages/airdash-common/airdash-common.cabal
   packages/airdash-client/airdash-client.cabal
   packages/airdash-ctl/airdash-ctl.cabal
-  packages/airdash/airdash.cabal
+  packages/airdash-server/airdash-server.cabal
 
 tests: True
 benchmarks: True
@@ -24,5 +24,5 @@ package airdash-client
 package airdash-ctl
   ghc-options: -Wall -Wcompat -Widentities -Wincomplete-record-updates -Wincomplete-uni-patterns -Wpartial-fields -Wredundant-constraints -O2
 
-package airdash
+package airdash-server
   ghc-options: -Wall -Wcompat -Widentities -Wincomplete-record-updates -Wincomplete-uni-patterns -Wpartial-fields -Wredundant-constraints -O2

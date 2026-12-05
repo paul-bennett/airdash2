@@ -4,18 +4,18 @@ This guide covers day-to-day operation of the three Airdash runtime applications
 
 | Application | Executable | Package | Purpose |
 | :--- | :--- | :--- | :--- |
-| **Airdash Server** | `airdash` | `packages/airdash` | High-performance multiplexing RADIUS server & proxy (UDP, TCP, RadSec/TLS 1.3, RADIUS/1.1, Reverse-CoA, Admin HTTP/HTTPS API, Prometheus `/metrics`) |
+| **Airdash Server** | `airdash-server` | `packages/airdash-server` | High-performance multiplexing RADIUS server & proxy (UDP, TCP, RadSec/TLS 1.3, RADIUS/1.1, Reverse-CoA, Admin HTTP/HTTPS API, Prometheus `/metrics`) |
 | **Airdash Client** | `airdash-client` | `packages/airdash-client` | Standalone interactive & scriptable RADIUS client (UDP, TCP, RadSec, RADIUS/1.1, RFC 5080 retransmissions, batch stdin/file mode, JSON output) |
 | **Airdash Control CLI** | `airdash-ctl` | `packages/airdash-ctl` | Standalone remote HTTP/HTTPS(mTLS) + Bearer operator CLI for controlling and querying Airdash over its Admin API |
 
-> **Package isolation:** `airdash-client` and `airdash-ctl` have **zero dependency** on the `airdash` server package or its YAML configuration files. `airdash-ctl` has **zero dependency** on RADIUS wire codecs or dictionaries, making it lightweight and safe to deploy on remote bastion hosts, CI runners, or operator workstations.
+> **Package isolation:** `airdash-client` and `airdash-ctl` have **zero dependency** on `airdash-server` or its YAML configuration files. `airdash-ctl` has **zero dependency** on RADIUS wire codecs or dictionaries, making it lightweight and safe to deploy on remote bastion hosts, CI runners, or operator workstations.
 
 ---
 
 ## Table of Contents
 
 1. [Building & Installing Binaries](#1-building--installing-binaries)
-2. [Operating the `airdash` Server](#2-operating-the-airdash-server)
+2. [Operating `airdash-server`](#2-operating-airdash-server)
    - [2.1 Command-Line Interface](#21-command-line-interface)
    - [2.2 Configuration Validation & Security Audits](#22-configuration-validation--security-audits)
    - [2.3 Running Under `systemd` (`sd_notify`)](#23-running-under-systemd-sd_notify)
@@ -50,7 +50,7 @@ This guide covers day-to-day operation of the three Airdash runtime applications
 Build all three executables from the repository root with Cabal:
 
 ```bash
-cabal build exe:airdash exe:airdash-client exe:airdash-ctl
+cabal build exe:airdash-server exe:airdash-client exe:airdash-ctl
 ```
 
 Or build each executable independently (for example, to build `airdash-ctl` on an operator jump host without compiling the server or RADIUS libraries):
@@ -58,24 +58,24 @@ Or build each executable independently (for example, to build `airdash-ctl` on a
 ```bash
 cabal build exe:airdash-ctl
 cabal build exe:airdash-client
-cabal build exe:airdash
+cabal build exe:airdash-server
 ```
 
 Install binaries to `~/.local/bin` (or another directory via `--installdir`):
 
 ```bash
-cabal install exe:airdash exe:airdash-client exe:airdash-ctl \
+cabal install exe:airdash-server exe:airdash-client exe:airdash-ctl \
   --install-method=copy --overwrite-policy=always
 ```
 
 ---
 
-## 2. Operating the `airdash` Server
+## 2. Operating `airdash-server`
 
 ### 2.1 Command-Line Interface
 
 ```text
-airdash [OPTIONS]
+airdash-server [OPTIONS]
 ```
 
 | Flag | Short | Argument | Description |
@@ -83,25 +83,25 @@ airdash [OPTIONS]
 | `--config` | `-c` | `FILE` | Start the Airdash server with the given YAML configuration file. |
 | `--check-config` | — | `FILE` | Parse and validate the YAML configuration and all referenced dictionaries, print a summary and security/audit warnings to `stderr`, and exit (`0` valid, non-zero invalid). |
 | `--dump-dictionary` | — | `FILE` | Load all dictionaries referenced by `FILE` and print all compiled attributes (`Name`, `OID`, `Type`, `Encryption`) sorted by OID. |
-| `--version` | `-v` | — | Print the Airdash version (`airdash 0.1.0.0`) and exit. |
+| `--version` | `-v` | — | Print the Airdash server version (`airdash-server 0.1.0.0`) and exit. |
 | `--help` | `-h` | — | Print usage information and exit. |
 
 Examples:
 
 ```bash
 # Validate configuration before starting or reloading
-airdash --check-config /etc/airdash/config.yaml
+airdash-server --check-config /etc/airdash/config.yaml
 
 # Inspect compiled dictionary attributes (including custom vendor dictionaries)
-airdash --dump-dictionary /etc/airdash/config.yaml | head -n 30
+airdash-server --dump-dictionary /etc/airdash/config.yaml | head -n 30
 
 # Run the server in the foreground
-airdash --config /etc/airdash/config.yaml
+airdash-server --config /etc/airdash/config.yaml
 ```
 
 ### 2.2 Configuration Validation & Security Audits
 
-Always run `airdash --check-config` in CI/CD pipelines and before triggering a live reload. In addition to YAML schema validation and dictionary compilation, `--check-config` runs `auditConfigWarnings` and prints security/operational warnings to `stderr`, including:
+Always run `airdash-server --check-config` in CI/CD pipelines and before triggering a live reload. In addition to YAML schema validation and dictionary compilation, `--check-config` runs `auditConfigWarnings` and prints security/operational warnings to `stderr`, including:
 
 - Plaintext UDP/TCP listeners missing `require_message_authenticator: true` (Blast-RADIUS / RFC 9868).
 - Short or weak shared secrets (`< 16` octets) on non-RadSec clients or upstreams.
@@ -110,14 +110,14 @@ Always run `airdash --check-config` in CI/CD pipelines and before triggering a l
 
 ### 2.3 Running Under `systemd` (`sd_notify`)
 
-`airdash` natively implements the `systemd` `NOTIFY_SOCKET` protocol:
+`airdash-server` natively implements the `systemd` `NOTIFY_SOCKET` protocol:
 
 1. Installs `SIGINT`, `SIGTERM`, `SIGHUP`, and `SIGUSR1` handlers **before** advertising readiness.
 2. Sends `READY=1` once all listeners, upstreams, telemetry, and Admin API sockets are bound and accepting traffic.
 3. Sends `RELOADING=1` during a `SIGHUP` hot-reload and `READY=1` once the reload completes.
 4. Sends `STOPPING=1` when graceful shutdown begins.
 
-Recommended `/etc/systemd/system/airdash.service`:
+Recommended `/etc/systemd/system/airdash-server.service`:
 
 ```ini
 [Unit]
@@ -129,9 +129,9 @@ Wants=network-online.target
 Type=notify
 User=airdash
 Group=airdash
-ExecStartPre=/usr/local/bin/airdash --check-config /etc/airdash/config.yaml
-ExecStart=/usr/local/bin/airdash --config /etc/airdash/config.yaml
-ExecReload=/usr/local/bin/airdash --check-config /etc/airdash/config.yaml
+ExecStartPre=/usr/local/bin/airdash-server --check-config /etc/airdash/config.yaml
+ExecStart=/usr/local/bin/airdash-server --config /etc/airdash/config.yaml
+ExecReload=/usr/local/bin/airdash-server --check-config /etc/airdash/config.yaml
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2s
@@ -596,7 +596,7 @@ When ACME / Certbot / Vault Agent writes renewed PEM files to disk, trigger a TL
 
 - **Local host (deploy hook):**
   ```bash
-  systemctl kill -s USR1 airdash.service
+  systemctl kill -s USR1 airdash-server.service
   ```
 - **Remote automation (`airdash-ctl`):**
   ```bash

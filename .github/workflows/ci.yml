@@ -42,7 +42,7 @@ jobs:
 
       - name: Check cabal package manifests
         run: |
-          for pkg in proto-dict radius-prime airdash-common airdash-client airdash-ctl airdash; do
+          for pkg in proto-dict radius-prime airdash-common airdash-client airdash-ctl airdash-server; do
             (cd "packages/$pkg" && cabal check)
           done
 

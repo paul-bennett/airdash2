@@ -46,7 +46,7 @@ main = do
       )
   case opts of
     OptVersion ->
-      putStrLn "airdash 0.1.0.0"
+      putStrLn "airdash-server 0.1.0.0"
     OptCheckConfig cfgPath -> do
       eCfg <- loadConfigFile cfgPath
       case eCfg of

@@ -131,9 +131,9 @@ fi
 
 # 3. Build Airdash server & client binaries
 echo "==> Building airdash and airdash-client (incremental if already built)..."
-cabal build exe:airdash exe:airdash-client
+cabal build exe:airdash-server exe:airdash-client
 
-SERVER_BIN="$(cabal list-bin exe:airdash)"
+SERVER_BIN="$(cabal list-bin exe:airdash-server)"
 # Cabal's Paths_proto_dict reads proto_dict_datadir when running binaries directly from dist-newstyle
 export proto_dict_datadir="$REPO_ROOT/packages/proto-dict"
 

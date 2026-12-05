@@ -1,6 +1,6 @@
 # Airdash — User Guide
 
-This guide covers installing, configuring, operating, benchmarking, and programming with **Airdash** and its Haskell packages (`proto-dict`, `radius-prime`, `airdash-common`, `airdash-client`, `airdash-ctl`, and `airdash`).
+This guide covers installing, configuring, operating, benchmarking, and programming with **Airdash** and its Haskell packages (`proto-dict`, `radius-prime`, `airdash-common`, `airdash-client`, `airdash-ctl`, and `airdash-server`).
 
 > **Looking for production operational reference?** See the dedicated [Operations Guide](operations-guide.md) for complete CLI flag references, `systemd` integration, Admin HTTP/HTTPS API endpoints, `airdash-client`, `airdash-ctl`, and day-2 operational runbooks.
 
@@ -12,7 +12,7 @@ This guide covers installing, configuring, operating, benchmarking, and programm
 Airdash uses a multi-package Cabal project (`cabal.project`) targeting GHC 9.10–9.12 and Cabal 3.10+.
 
 ```bash
-# Build all libraries, CLIs (airdash, airdash-client, airdash-ctl), benchmark, and test suites
+# Build all libraries, CLIs (airdash-server, airdash-client, airdash-ctl), benchmark, and test suites
 cabal build all
 
 # Run the full test suite (unit, RFC vectors, Hedgehog properties, TH, and live UDP/TCP/RadSec/OTLP tests)
@@ -24,9 +24,9 @@ cabal test all --enable-coverage --test-show-details=direct
 
 ---
 
-## 2. Running the `airdash` Server, `airdash-client`, and `airdash-ctl`
+## 2. Running `airdash-server`, `airdash-client`, and `airdash-ctl`
 
-Because the `airdash` package defines both the server (`exe:airdash`) and benchmark (`exe:airdash-bench`) executables, invoke the CLI via `cabal run exe:airdash -- ...` (or run the installed `airdash` binary directly). For full production details, `systemd` units, and runbooks, see the [Operations Guide](operations-guide.md).
+Because the `airdash-server` package defines both the server (`exe:airdash-server`) and benchmark (`exe:airdash-bench`) executables, invoke the CLI via `cabal run exe:airdash-server -- ...` (or run the installed `airdash-server` binary directly). For full production details, `systemd` units, and runbooks, see the [Operations Guide](operations-guide.md).
 
 ### CLI Commands
 
@@ -42,13 +42,13 @@ Because the `airdash` package defines both the server (`exe:airdash`) and benchm
 
 ```bash
 # 1. Validate the example configuration
-cabal run exe:airdash -- --check-config examples/airdash.yaml
+cabal run exe:airdash-server -- --check-config examples/airdash.yaml
 
 # 2. Inspect compiled dictionary attributes
-cabal run exe:airdash -- --dump-dictionary examples/airdash.yaml | head -n 40
+cabal run exe:airdash-server -- --dump-dictionary examples/airdash.yaml | head -n 40
 
 # 3. Start the server
-cabal run exe:airdash -- --config examples/airdash.yaml
+cabal run exe:airdash-server -- --config examples/airdash.yaml
 ```
 
 ### Hot-Reloading, Dynamic TLS Certificate Rotation & Graceful Shutdown

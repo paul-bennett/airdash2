@@ -4,7 +4,7 @@ This document describes the internal design, invariants, concurrency model, and 
 
 1. **`proto-dict`** (`Network.ProtoDict.*`) — Protocol-agnostic FreeRADIUS-style dictionary parser, loader, compiler, and Template Haskell `Lift` layer.
 2. **`radius-prime`** (`Network.Radius'.*`) — Pure, dictionary-driven RADIUS wire codec, RFC 6929 extended/TLV framing, RFC 7542 NAI engine, cryptography, and Template Haskell accessor codegen.
-3. **`airdash`** (`Airdash.*`, `airdash` CLI, `airdash-bench`) — Library-first multiplexing RADIUS server with a pure operational policy monad, UDP/TCP/RadSec transports, RFC 5997 `Status-Server` health probing, sharded caches, and native OpenTelemetry OTLP/HTTP instrumentation.
+3. **`airdash-server`** (`Airdash.*`, `airdash-server` CLI, `airdash-bench`) — Library-first multiplexing RADIUS server with a pure operational policy monad, UDP/TCP/RadSec transports, RFC 5997 `Status-Server` health probing, sharded caches, and native OpenTelemetry OTLP/HTTP instrumentation.
 
 ---
 
@@ -130,7 +130,7 @@ Proxying a packet from a client with `(clientSecret, clientReqAuth)` to an upstr
 
 ---
 
-## 4. Package 3: `airdash` (`Airdash.*`)
+## 4. Package 3: `airdash-server` (`Airdash.*`)
 
 ### Pure Operational Policy Monad, End-Server Auth & Open Effects (`Airdash.Policy`, `Airdash.Pipeline`, `Airdash.Auth.Backend`)
 Packet routing and local end-server authentication are unified behind an extensible pure operational monad parameterized by an open custom effect GADT `ext`:
@@ -235,7 +235,7 @@ Key invariants enforced in `executeMux`:
 |---|---|---|
 | `proto-dict` | Bundled 18-file RFC/Microsoft load, TH `Lift`, `$INCLUDE` cycle & optional `$INCLUDE-`, custom `format=2,1`, fixed lengths `[N]`, EVS/TLV nesting, `mergeDictionaries`, Hedgehog round-trip & encrypted-OID invariants | **9/9 PASS** |
 | `radius-prime` | RFC 2865 §7.1 vectors, RFC 2866/5176 authenticators, RFC 3579 EAP `concat` + MA, RFC 5997 MA, Blast-RADIUS (CVE-2024-3596) first-AVP MA & `validateBlastRadius`, RFC 4291 `parseIPv6`, RFC 2868/2548 `encrypt=2`, pure PAP/CHAP/salted-SHA256 verification (`Network.Radius'.Auth`), cross-secret `rekeyRequestPure`/`rekeyResponsePure`, RFC 6929 fragmentation/EVS/nested TLV (including 16-level recursion cap), RFC 7542 NAI, RFC 8044 codecs, bundled + custom vendor TH codegen, Hedgehog round-trips | **20/20 PASS** |
-| `airdash` | Pure `RadiusM`/`runPolicyPure`/`runPolicyPureWith`, `authenticateLocally` + custom GADT `PolicyExt`, pure RFC 5080 `RetransmitPolicy` & `Airdash.Client` parser/crafter, pure & live RFC hardening (Blast-RADIUS, end-server `Proxy-State` echo, role/code validation, CoA `Event-Timestamp` replay NAK, proxy loop detection, `Access-Reject` delay, `Acct-Delay-Time` retries, IPv6 CIDR, 4096B outbound guard), all 10 security & DoS regression tests, zero-downtime dynamic RadSec server & upstream mTLS client certificate rotation (`reloadServer` & `reloadTlsCertificates` + atomic corrupt-PEM rejection), RadSec mTLS CA chain validation & live CA rotation (`#1`), all 7 `ResponsePolicy` modes, YAML config compilation & atomic `TVar` hot-reload, sharded RFC 5080 5-tuple Dedup (+ `onException` cleanup) & ChallengePin, Hedgehog properties, live UDP + TCP + RadSec mixed fan-out, CoA fan-out, live `Access-Challenge` pinning, live File & REST end-server auth + `runServerWithPolicyExt`, live server & client RFC 5080 UDP retransmission, 300-concurrent >256-ID pool auto-scaling, RFC 5997 health death/revival, Telemetry non-blocking drop queue & live mock OTLP collector | **33/33 PASS** |
+| `airdash-server` | Pure `RadiusM`/`runPolicyPure`/`runPolicyPureWith`, `authenticateLocally` + custom GADT `PolicyExt`, pure RFC 5080 `RetransmitPolicy` & `Airdash.Client` parser/crafter, pure & live RFC hardening (Blast-RADIUS, end-server `Proxy-State` echo, role/code validation, CoA `Event-Timestamp` replay NAK, proxy loop detection, `Access-Reject` delay, `Acct-Delay-Time` retries, IPv6 CIDR, 4096B outbound guard), all 10 security & DoS regression tests, zero-downtime dynamic RadSec server & upstream mTLS client certificate rotation (`reloadServer` & `reloadTlsCertificates` + atomic corrupt-PEM rejection), RadSec mTLS CA chain validation & live CA rotation (`#1`), all 7 `ResponsePolicy` modes, YAML config compilation & atomic `TVar` hot-reload, sharded RFC 5080 5-tuple Dedup (+ `onException` cleanup) & ChallengePin, Hedgehog properties, live UDP + TCP + RadSec mixed fan-out, CoA fan-out, live `Access-Challenge` pinning, live File & REST end-server auth + `runServerWithPolicyExt`, live server & client RFC 5080 UDP retransmission, 300-concurrent >256-ID pool auto-scaling, RFC 5997 health death/revival, Telemetry non-blocking drop queue & live mock OTLP collector | **33/33 PASS** |
 
 ---
 

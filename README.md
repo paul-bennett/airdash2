@@ -30,7 +30,7 @@ Airdash is structured as a multi-package Cabal project (`cabal.project`) consist
 - Standalone remote HTTP/HTTPS(mTLS) + Bearer operator CLI for controlling and querying Airdash over its Admin API, with zero dependency on server config files or RADIUS wire libraries.
 - Supports `health`, `ready`, `status [--watch N]`, `reload`, `reload-tls`, `upstream drain|undrain`, `session list|get`, `coa disconnect|change|authorize-only`, `metrics`, and `raw`, with non-loopback plaintext bearer guardrails, aligned table or `--json` output, and semantic exit codes (`0`/`1`/`2`).
 
-### 6. `airdash` (`packages/airdash/`, `Airdash.*`, `airdash` server CLI, `airdash-bench`)
+### 6. `airdash-server` (`packages/airdash-server/`, `Airdash.*`, `airdash-server` CLI, `airdash-bench`)
 - **Pure Functional Core & Extensible Effects** (`Airdash.Policy`, `Airdash.Pipeline`): Packet handling via the pure extensible `RadiusM ext` operational monad (`type PolicyExt ext = Packet -> RadiusM ext PacketDecision`, `type Policy = PolicyExt NoExt`, zero `IO`) with pure deterministic interpreters (`runPolicyPure`, `runPolicyPureWith`), plus declarative routing combinators & YAML config compiler (`Airdash.Config`) with atomic `TVar` hot-reload (`SIGHUP` / `SIGUSR1`) and `systemd` `sd_notify`.
 - **End-Server Authentication & Pluggable Backends** (`Airdash.Auth.Backend`): Supports acting as an end authentication server (`Access-Accept`, `Access-Reject`, `Access-Challenge`) as well as a proxy via pure `lookupUser`, `verifyExternal`, `queryAttrs`, and `authenticateLocally` instructions. Ships with in-memory, YAML/JSON file, and HTTP/REST JSON drivers, an open `AuthBackendDriver` interface for SQL/LDAP/Redis, and open custom domain GADT effects (`liftExt` + `runServerWithPolicyExt`).
 - **Concurrent Fan-Out Multiplexing & RFC 5080 Retransmission** (`Airdash.Mux`): Simultaneously fans out across multiple next-hop servers mixing UDP (`Airdash.Transport.UDP`), RADIUS-over-TCP RFC 6613 (`Airdash.Transport.TCP`), and RadSec TLS/TCP RFC 6614 / RFC 9765 (`Airdash.Transport.RadSec`) via a shared `Airdash.Transport.Stream` core, with configurable RFC 5080 §2.2.1 exponential backoff + jitter, streaming `ResponsePolicy`, `AttrMergePolicy`, `PostDecisionMode`, and `Proxy-State` tagging/stripping.
@@ -43,7 +43,7 @@ Airdash is structured as a multi-package Cabal project (`cabal.project`) consist
 
 ### Requirements
 - **GHC 9.10–9.12** (`base` `4.20`–`4.21`, `GHC2021` + `DerivingStrategies`) — recommended via [GHCup](https://www.haskell.org/ghcup/) (e.g. `ghcup install ghc 9.10 && ghcup set ghc 9.10`).
-  - *Lower bound:* Although the `.cabal` files declare `base >= 4.17 && < 5`, the `airdash` package relies on `Prelude.foldl'` (added in `base-4.20` / GHC 9.10), so GHC 9.4–9.8 require explicit `Data.Foldable (foldl')` imports.
+  - *Lower bound:* Although the `.cabal` files declare `base >= 4.17 && < 5`, the `airdash-server` package relies on `Prelude.foldl'` (added in `base-4.20` / GHC 9.10), so GHC 9.4–9.8 require explicit `Data.Foldable (foldl')` imports.
   - *Upper bound (why GHC 9.14 is off-limits for now):* Transitive dependencies `cborg-0.2.10.0` (`base < 4.22`, `containers < 0.8`) and `serialise-0.2.6.1` (`base < 4.22`, `containers < 0.8`, `time < 1.15`) — pulled in by `tls` — have not yet published GHC 9.14 (`base-4.22`) bounds to Hackage ([well-typed/cborg#373](https://github.com/well-typed/cborg/issues/373)), so `cabal build all` without `--allow-newer` is currently capped at GHC 9.12.
 - **Cabal 3.10+** (`cabal-version: 3.0`).
 - **System dependencies:** `openssl` CLI (used by RadSec integration tests and `demo/` cert generation) plus standard GHC/Cabal C libraries (`gmp`, `ffi`, `zlib`).
@@ -59,16 +59,16 @@ cabal test all --enable-coverage --test-show-details=direct
 cabal run airdash-bench -- --packets 5000 --concurrency 128 --fanout 2
 
 # Validate a configuration, dump compiled dictionary, run the server, send test requests, or query the Admin API
-cabal run exe:airdash -- --check-config examples/airdash.yaml
-cabal run exe:airdash -- --dump-dictionary examples/airdash.yaml | head -n 40
-cabal run exe:airdash -- --config examples/airdash.yaml
+cabal run exe:airdash-server -- --check-config examples/airdash.yaml
+cabal run exe:airdash-server -- --dump-dictionary examples/airdash.yaml | head -n 40
+cabal run exe:airdash-server -- --config examples/airdash.yaml
 cabal run exe:airdash-client -- -H 127.0.0.1 -P 1812 -s testing123 -m -a 'User-Name = "alice@example.com", User-Password = "secret"'
 cabal run exe:airdash-ctl -- -u http://127.0.0.1:9091 status
 ```
 
 ## Documentation
 
-- [Operations Guide](docs/operations-guide.md) — Production operation of `airdash` server (`systemd`, signals, Admin API, sessions/CoA, Prometheus), `airdash-client`, and `airdash-ctl`, plus day-2 runbooks.
+- [Operations Guide](docs/operations-guide.md) — Production operation of `airdash-server` (`systemd`, signals, Admin API, sessions/CoA, Prometheus), `airdash-client`, and `airdash-ctl`, plus day-2 runbooks.
 - [Local Full-Feature Demo](demo/README.md) — One-command macOS/Linux demo with UDP/TCP/RadSec fan-out, local auth, client walkthrough, and pre-built Grafana metrics/logs/traces dashboard.
 - [User Guide](docs/user-guide.md) — CLI usage, YAML configuration reference (including `backends:` and `type: authenticate`), library usage, benchmarking, and troubleshooting.
 - [Developer's Guide](docs/developers-guide.md) — Eight approaches to writing RADIUS policies (YAML, Pipeline combinators, TH bindings, multi-step `RadiusM`, built-in `AuthBackend` end-server auth, custom SQL/LDAP drivers, open `PolicyExt ext` GADTs, custom streaming reducers, and pure/Hedgehog testing).

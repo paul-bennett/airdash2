@@ -1,13 +1,15 @@
 cabal-version:      3.0
-name:               airdash
+name:               airdash-server
 version:            0.1.0.0
 synopsis:           High-performance instrumented multiplexing RADIUS server (UDP, TCP, RadSec)
 description:
-    High-performance, OpenTelemetry-instrumented multiplexing RADIUS server,
-    library, and CLI client supporting UDP, RADIUS-over-TCP (RFC 6613), and
-    RadSec TLS/TCP (RFC 6614), with a pure extensible policy engine, pluggable
-    local authentication backends, RFC 5080 deduplication and retransmission,
-    RFC 5997 Status-Server health probing, and zero-downtime hot reload.
+    High-performance, OpenTelemetry-instrumented multiplexing RADIUS server
+    and library supporting UDP, RADIUS-over-TCP (RFC 6613), and RadSec
+    TLS/TCP (RFC 6614 / RFC 9765), with a pure extensible policy engine,
+    pluggable local authentication backends, RFC 5080 deduplication and
+    retransmission, RFC 5997 Status-Server health probing, live session
+    tracking and CoA/Disconnect origination, an HTTP/HTTPS Admin API, and
+    zero-downtime hot reload.
 license:            Apache-2.0
 author:             Paul Bennett
 maintainer:         paul-bennett
@@ -82,14 +84,14 @@ library
         vector >= 0.13 && < 0.14,
         yaml >= 0.11 && < 0.12
 
-executable airdash
+executable airdash-server
     import:             shared-options
     hs-source-dirs:     app
     main-is:            Main.hs
     ghc-options:        -threaded -rtsopts "-with-rtsopts=-N -qb0"
     build-depends:
         base >= 4.17 && < 5,
-        airdash,
+        airdash-server,
         containers >= 0.6 && < 0.9,
         optparse-applicative >= 0.17 && < 0.20,
         proto-dict >= 0.1 && < 0.2,
@@ -103,7 +105,7 @@ executable airdash-bench
     ghc-options:        -threaded -rtsopts "-with-rtsopts=-N -qb0"
     build-depends:
         base >= 4.17 && < 5,
-        airdash,
+        airdash-server,
         async >= 2.2 && < 2.3,
         bytestring >= 0.11 && < 0.13,
         containers >= 0.6 && < 0.9,
@@ -113,7 +115,7 @@ executable airdash-bench
         radius-prime >= 0.1 && < 0.2,
         text >= 2.0 && < 2.2
 
-test-suite airdash-test
+test-suite airdash-server-test
     import:             shared-options
     type:               exitcode-stdio-1.0
     hs-source-dirs:     test
@@ -125,7 +127,7 @@ test-suite airdash-test
     build-depends:
         base >= 4.17 && < 5,
         aeson >= 2.1 && < 2.4,
-        airdash,
+        airdash-server,
         airdash-client >= 0.1 && < 0.2,
         airdash-common >= 0.1 && < 0.2,
         async >= 2.2 && < 2.3,

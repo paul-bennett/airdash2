@@ -66,7 +66,7 @@ From the repository root:
 
 On the first run this will:
 1. Generate a local self-signed RadSec TLS certificate in `demo/certs/`.
-2. Build `airdash` and `airdash-client` via `cabal build` and validate all three YAML configs.
+2. Build `airdash-server` and `airdash-client` via `cabal build` and validate all three YAML configs.
 3. Start `grafana/otel-lgtm` with `--enable-feature=otlp-deltatocumulative` (required so Prometheus ingests Airdash's Delta-temporality OTLP counters & histograms) and auto-load the **Airdash Demo Overview** dashboard as the Grafana home page.
 4. Start both upstream IdPs and the front-end edge multiplexer.
 
@@ -121,7 +121,7 @@ While `./demo/start-demo.sh` and `./demo/send-traffic.sh --loop` are running, tr
   ```bash
   kill <idp-radsec-pid>
   ```
-  Watch `airdash_upstream_health` for `idp-radsec` step down from `1` → `0.5` → `0` on the dashboard while auth traffic continues succeeding via `idp-udp-auth`. Restart `idp-radsec` (`cabal run exe:airdash -- -c demo/upstream-radsec.yaml &`) and watch it revive back to `1`.
+  Watch `airdash_upstream_health` for `idp-radsec` step down from `1` → `0.5` → `0` on the dashboard while auth traffic continues succeeding via `idp-udp-auth`. Restart `idp-radsec` (`cabal run exe:airdash-server -- -c demo/upstream-radsec.yaml &`) and watch it revive back to `1`.
 - **Zero-downtime config hot-reload:**
   Edit `demo/edge.yaml` (for example, add a reply attribute or tweak `max_client_pps`) and send:
   ```bash
