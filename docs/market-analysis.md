@@ -1,12 +1,12 @@
-# RADIUS Server Market Analysis: Airdash2 vs. FreeRADIUS, Nokia AAA & Major Vendors
+# RADIUS Server Market Analysis: Airdash vs. FreeRADIUS, Nokia AAA & Major Vendors
 
-> **Living Document:** This analysis tracks how **Airdash2** compares against major open-source, carrier/telco, and enterprise RADIUS/AAA platforms (**FreeRADIUS 3.2 & 4.0**, **Nokia AAA**, **Radiator AAA**, **Cisco ISE**, **HPE Aruba ClearPass**, **Microsoft NPS**, and **radsecproxy**). Keep it updated as milestones on the [Development Roadmap](roadmap.md) ship.
+> **Living Document:** This analysis tracks how **Airdash** compares against major open-source, carrier/telco, and enterprise RADIUS/AAA platforms (**FreeRADIUS 3.2 & 4.0**, **Nokia AAA**, **Radiator AAA**, **Cisco ISE**, **HPE Aruba ClearPass**, **Microsoft NPS**, and **radsecproxy**). Keep it updated as milestones on the [Development Roadmap](roadmap.md) ship.
 
 ---
 
 ## 1. Market Positioning & Architectural Archetypes
 
-RADIUS software clusters into four distinct archetypes—understanding where **Airdash2** sits is essential for a fair comparison:
+RADIUS software clusters into four distinct archetypes—understanding where **Airdash** sits is essential for a fair comparison:
 
 ```mermaid
 flowchart TB
@@ -27,19 +27,19 @@ flowchart TB
     end
 
     subgraph ProxyGateway["High-Concurrency Proxy, Mux & RadSec Gateways"]
-        Airdash2["Airdash2<br/>Haskell, Pure RadiusM, Fan-Out Mux,<br/>UDP/TCP/RadSec, Native OTel"]
+        Airdash["Airdash<br/>Haskell, Pure RadiusM, Fan-Out Mux,<br/>UDP/TCP/RadSec, Native OTel"]
         Radsecproxy["radsecproxy<br/>C, Lightweight RadSec/DTLS Proxy"]
     end
 ```
 
-- **Airdash2's sweet spot** is **modern RADIUS proxying, concurrent multi-upstream fan-out multiplexing, UDP ↔ TCP ↔ RadSec bridging, programmable policy pipelines, and cloud-native observability**—plus lightweight PAP/CHAP/REST end-server authentication.
+- **Airdash's sweet spot** is **modern RADIUS proxying, concurrent multi-upstream fan-out multiplexing, UDP ↔ TCP ↔ RadSec bridging, programmable policy pipelines, and cloud-native observability**—plus lightweight PAP/CHAP/REST end-server authentication.
 - It is **not** intended to be an enterprise campus NAC appliance (like Cisco ISE or ClearPass) or a 3GPP/5G/Diameter telco core (like Nokia AAA).
 
 ---
 
 ## 2. Master Feature & Architecture Comparison Matrix
 
-| Dimension | **Airdash2** | **FreeRADIUS (3.2 / 4.0)** | **Nokia AAA (CNF)** | **Radiator AAA** | **Cisco ISE / Aruba ClearPass** | **Microsoft NPS** | **radsecproxy** |
+| Dimension | **Airdash** | **FreeRADIUS (3.2 / 4.0)** | **Nokia AAA (CNF)** | **Radiator AAA** | **Cisco ISE / Aruba ClearPass** | **Microsoft NPS** | **radsecproxy** |
 |---|---|---|---|---|---|---|---|
 | **Primary Archetype** | Programmable Mux Proxy & RadSec Gateway (+ local PAP/CHAP/REST) | General-purpose modular AAA & EAP IdP | Carrier-grade converged Telco AAA | Extensible carrier/enterprise AAA ("Swiss Army knife") | Enterprise NAC & Policy Appliance | Basic Windows/AD RADIUS Server | Lightweight RadSec/RADIUS Proxy |
 | **Language & Runtime** | Haskell (GHC 9.10–9.12), STM green threads, memory-safe | C (v3 multithreaded; v4 async event-loop) | Commercial C++/Java, multithreaded CNF/VM | Perl (full source delivered to customers) | Proprietary Linux appliance / VM | Windows Server C/C++ service | C, lightweight daemon |
@@ -61,57 +61,57 @@ flowchart TB
 
 ## 3. Deep-Dive Head-to-Head Comparisons
 
-### Airdash2 vs. FreeRADIUS
+### Airdash vs. FreeRADIUS
 **FreeRADIUS** is the industry baseline for open-source RADIUS, powering hundreds of millions of daily authentications across ISPs, enterprises, and eduroam.
 
 - **Where FreeRADIUS wins:**
-  - **Complete EAP & Authentication Breadth:** Terminates virtually every EAP method (EAP-TLS, PEAP, TTLS, MS-CHAPv2, EAP-SIM/AKA, PWD) and integrates out of the box with Active Directory (`ntlm_auth`/`winbind`), OpenLDAP, PostgreSQL, MySQL, Oracle, Redis, and REST. Airdash2 currently terminates PAP/CHAP/REST locally and proxies EAP.
+  - **Complete EAP & Authentication Breadth:** Terminates virtually every EAP method (EAP-TLS, PEAP, TTLS, MS-CHAPv2, EAP-SIM/AKA, PWD) and integrates out of the box with Active Directory (`ntlm_auth`/`winbind`), OpenLDAP, PostgreSQL, MySQL, Oracle, Redis, and REST. Airdash currently terminates PAP/CHAP/REST locally and proxies EAP.
   - **Multi-Protocol Reach (v4):** FreeRADIUS 4.0 expands into TACACS+, high-performance DHCPv4/v6, BFD, and ARP on a new async event-loop engine.
   - **Battle-Tested Ecosystem:** 25+ years of real-world NAS quirk workarounds, vast vendor dictionaries, and commercial support (InkBridge Networks).
-- **Where Airdash2 wins:**
-  - **First-Class Fan-Out Multiplexing:** FreeRADIUS v3's proxy model is geared toward single-target proxying and fire-and-forget `replicate`. Airdash2 is built around concurrent multi-upstream fan-out across mixed transports (UDP + TCP + RadSec in one request) with streaming reducers (`first_accept`, `all_accept`, `quorum`), deterministic attribute merging, and bounded `drain_in_background` shadow traffic—ideal for migrations, canarying, and multi-system authorization.
-  - **Memory Safety & Pure Policy Testability:** Written in Haskell (`GHC2021`), Airdash2 eliminates C memory-corruption classes on untrusted wire bytes. Its pure [`RadiusM`](design-notes.md#pure-operational-policy-monad-end-server-auth--open-effects-airdashpolicy-airdashpipeline-airdashauthbackend) operational monad lets engineers unit-test and property-test (Hedgehog) complex policies deterministically without sockets or databases.
+- **Where Airdash wins:**
+  - **First-Class Fan-Out Multiplexing:** FreeRADIUS v3's proxy model is geared toward single-target proxying and fire-and-forget `replicate`. Airdash is built around concurrent multi-upstream fan-out across mixed transports (UDP + TCP + RadSec in one request) with streaming reducers (`first_accept`, `all_accept`, `quorum`), deterministic attribute merging, and bounded `drain_in_background` shadow traffic—ideal for migrations, canarying, and multi-system authorization.
+  - **Memory Safety & Pure Policy Testability:** Written in Haskell (`GHC2021`), Airdash eliminates C memory-corruption classes on untrusted wire bytes. Its pure [`RadiusM`](design-notes.md#pure-operational-policy-monad-end-server-auth--open-effects-airdashpolicy-airdashpipeline-airdashauthbackend) operational monad lets engineers unit-test and property-test (Hedgehog) complex policies deterministically without sockets or databases.
   - **Cloud-Native Observability Out of the Box:** Native OTLP/HTTP, OTLP/gRPC, and Prometheus `/metrics` with distributed traces, trace-correlated structured logs, PII redaction, and full RFC 4668–4673 metric parity.
   - **Permissive Licensing:** Apache-2.0 (vs. FreeRADIUS's GPLv2), allowing [`proto-dict`](../packages/proto-dict/proto-dict.cabal) and [`radius-prime`](../packages/radius-prime/radius-prime.cabal) to be embedded cleanly inside commercial products.
 
 ---
 
-### Airdash2 vs. Nokia AAA
+### Airdash vs. Nokia AAA
 **Nokia AAA** (evolving from the Alcatel-Lucent 8950 AAA into a Cloud-Native Function / CNF) is a carrier-grade telecom platform built for Tier-1 MNOs, ISPs, and converged fixed/mobile operators.
 
 - **Where Nokia AAA wins:**
   - **Converged Telco & 5G Core:** Supports 3G/4G LTE/5G (including **5G AUSF** over HTTP/2), Wi-Fi offloading/VoWiFi, FTTx/DSL/GPON, and full **RADIUS ↔ Diameter** protocol interworking and translation.
   - **Carrier Subscriber & Session Ecosystem:** Native integration with 3GPP HSS/UDM/HLR, Nokia One-NDS, OSS/BSS billing pipelines, in-memory subscriber session stores, and geo-redundant CNF deployments on OpenShift/Kubernetes.
   - **Turnkey Carrier SLA & OAM:** Centralized OAM management, commercial carrier support, and PolicyFlow scripting without custom software development.
-- **Where Airdash2 wins:**
+- **Where Airdash wins:**
   - **Cost, Footprint & Agility:** Zero licensing fees (Apache-2.0), compact single-binary deployment, YAML/GitOps configuration with atomic `SIGHUP`/`SIGUSR1` hot-reload and `sd_notify` support.
-  - **Modern Telemetry & Programmable Edge Logic:** Native OpenTelemetry traces/metrics/logs vs. traditional SNMP/Syslog/OAM. Airdash2 also complements Nokia AAA well as a lightweight RadSec edge proxy or traffic-shadowing migration gateway (`primary_only` + `drain_in_background`).
+  - **Modern Telemetry & Programmable Edge Logic:** Native OpenTelemetry traces/metrics/logs vs. traditional SNMP/Syslog/OAM. Airdash also complements Nokia AAA well as a lightweight RadSec edge proxy or traffic-shadowing migration gateway (`primary_only` + `drain_in_background`).
 
 ---
 
-### Airdash2 vs. Radiator AAA & `radsecproxy`
-These two are Airdash2's closest conceptual neighbors:
+### Airdash vs. Radiator AAA & `radsecproxy`
+These two are Airdash's closest conceptual neighbors:
 
 - **Radiator AAA** (commercial, Perl, full source code):
   - **Radiator advantages:** 60+ authentication methods (full EAP, SIM/AKA, TOTP/Duo/YubiKey MFA), RADIUS/Diameter/TACACS+ in one product, extensive database/directory/billing/PMS connectors, and commercial engineering support.
-  - **Airdash2 advantages:** Compiled native multi-core concurrency (GHC RTS + STM vs. Perl's single-threaded event loop requiring `FarmSize` multi-process workers), strong static typing (including compile-time Template Haskell dictionary bindings in `Network.Radius'.TH`), native concurrent fan-out multiplexing with streaming reducers, native OTel, and Apache-2.0 licensing.
+  - **Airdash advantages:** Compiled native multi-core concurrency (GHC RTS + STM vs. Perl's single-threaded event loop requiring `FarmSize` multi-process workers), strong static typing (including compile-time Template Haskell dictionary bindings in `Network.Radius'.TH`), native concurrent fan-out multiplexing with streaming reducers, native OTel, and Apache-2.0 licensing.
 - **`radsecproxy`** (open-source, C, BSD):
-  - **`radsecproxy` advantages:** Tiny C footprint, battle-tested in eduroam, already supports **RFC 7585 Dynamic Peer Discovery (DNS NAPTR/SRV)** and **DTLS (RFC 7360)** (tracked on Airdash2's [Phase 4 roadmap](roadmap.md#phase-4--roaming-federations)).
-  - **Airdash2 advantages:** Richer policy engine (declarative YAML + pure Haskell `RadiusM`), concurrent multi-target fan-out & AVP merging, local end-server auth (File/REST), auto-scaling >256-ID pools, zero-downtime dynamic TLS cert rotation (`SIGUSR1`), passive circuit breakers, per-client rate limiting, and full OpenTelemetry/Prometheus instrumentation.
+  - **`radsecproxy` advantages:** Tiny C footprint, battle-tested in eduroam, already supports **RFC 7585 Dynamic Peer Discovery (DNS NAPTR/SRV)** and **DTLS (RFC 7360)** (tracked on Airdash's [Phase 4 roadmap](roadmap.md#phase-4--roaming-federations)).
+  - **Airdash advantages:** Richer policy engine (declarative YAML + pure Haskell `RadiusM`), concurrent multi-target fan-out & AVP merging, local end-server auth (File/REST), auto-scaling >256-ID pools, zero-downtime dynamic TLS cert rotation (`SIGUSR1`), passive circuit breakers, per-client rate limiting, and full OpenTelemetry/Prometheus instrumentation.
 
 ---
 
-### Airdash2 vs. Enterprise NAC (Cisco ISE, HPE Aruba ClearPass, Microsoft NPS)
+### Airdash vs. Enterprise NAC (Cisco ISE, HPE Aruba ClearPass, Microsoft NPS)
 - **Cisco ISE & HPE Aruba ClearPass** are full **Network Access Control (NAC)** suites providing web GUIs, endpoint profiling, posture assessment, guest/captive portals, BYOD certificate onboarding, TACACS+ device admin, and vendor segmentation (Cisco TrustSec/pxGrid; Aruba roles) at high commercial appliance/subscription cost.
 - **Microsoft NPS** is bundled with Windows Server for basic Active Directory 802.1X/VPN auth, but lacks native RadSec, has rigid policy logic, limited observability, and scales poorly.
-- **Airdash2** does not replace ISE or ClearPass for campus NAC, but excels as a **front-end RadSec gateway, load-balancing/migration proxy, or API-driven RADIUS server** bridging cloud/edge NAS fleets over RadSec to backend ISE/ClearPass/FreeRADIUS clusters or modern REST microservices.
+- **Airdash** does not replace ISE or ClearPass for campus NAC, but excels as a **front-end RadSec gateway, load-balancing/migration proxy, or API-driven RADIUS server** bridging cloud/edge NAS fleets over RadSec to backend ISE/ClearPass/FreeRADIUS clusters or modern REST microservices.
 
 ---
 
-## 4. Where Airdash2 Stands Out (Key Strengths)
+## 4. Where Airdash Stands Out (Key Strengths)
 
 1. **Purpose-Built Concurrent Fan-Out Multiplexing (`Airdash.Mux`):** Simultaneously fans out a single request across mixed UDP, TCP, and RadSec upstreams with per-leg cross-secret re-keying, 6 streaming `ResponsePolicy` modes (`primary_only`, `first_response`, `first_accept`, `all_accept`, `all_ack`, `quorum`), deterministic AVP merging, and bounded `drain_in_background` shadow traffic.
-2. **Pure Functional Core + Reusable Libraries:** Cleanly split into `proto-dict`, `radius-prime`, and `airdash2` ([README.md](../README.md)). Lossless wire pass-through, RFC 6929 extended/TLV codecs, RFC 7542 NAI normalization, compile-time Template Haskell dictionary accessors, and deterministic zero-IO policy testing (`runPolicyPure`).
+2. **Pure Functional Core + Reusable Libraries:** Cleanly split into `proto-dict`, `radius-prime`, and `airdash` ([README.md](../README.md)). Lossless wire pass-through, RFC 6929 extended/TLV codecs, RFC 7542 NAI normalization, compile-time Template Haskell dictionary accessors, and deterministic zero-IO policy testing (`runPolicyPure`).
 3. **Modern Security & Operational Hardening:** Built-in Blast-RADIUS (CVE-2024-3596) controls, zero-downtime RadSec TLS cert/CA rotation (`SIGHUP`/`SIGUSR1`) with atomic corrupt-PEM rejection, X.509 IP SAN validation, Slowloris/TLS handshake timeouts, AVP-bomb & TLV recursion caps, per-client token-bucket rate limiting, passive circuit breakers, salted `O(log N)` sharded dedup & challenge-pinning caches, RFC 8305 Happy Eyeballs IPv6/IPv4 dialing, and `sd_notify` graceful draining.
 4. **Cloud-Native Observability:** Native zero-FFI OTLP/HTTP, OTLP/gRPC, and Prometheus `/metrics` with RFC 4668–4673 counter parity, bounded-cardinality labels, non-blocking backpressure-isolated queues, and configurable PII redaction/hashing.
 5. **Verified Baseline Performance:** Benchmarked at **2,624.4 pps sustained client throughput** (**5,248.9 pps effective upstream fan-out**) on a 2-vCPU VM with full cross-secret re-keying, `Message-Authenticator` signing/verification, and RFC 5080 dedup ([design-notes.md](design-notes.md#5-performance--concurrency-profile)).
@@ -122,14 +122,14 @@ These two are Airdash2's closest conceptual neighbors:
 
 | Gap / Limitation | Impact | Roadmap Status |
 |---|---|---|
-| **RADIUS/1.1 (RFC 9765) & Reverse CoA** | Flagship differentiator for MD5-free FIPS-140 TLS 1.3 transport, 32-bit Token concurrency, and NAT-friendly CoA. *(RFC 7930 dictionary & >4096B codecs landed in `#108`; server framing remains in `#8`.)* | Phase 2 ([`#7`](https://github.com/paul-bennett/airdash2/issues/7), [`#8`](https://github.com/paul-bennett/airdash2/issues/8), [`#18`](https://github.com/paul-bennett/airdash2/issues/18), [`#19`](https://github.com/paul-bennett/airdash2/issues/19), [`#20`](https://github.com/paul-bennett/airdash2/issues/20)) |
-| **Durable disk-backed accounting queue & CoA origination** | Cannot buffer accounting records across prolonged outages or originate session-tracked CoA/Disconnect autonomously yet. | Phase 3 ([`#13`](https://github.com/paul-bennett/airdash2/issues/13), [`#14`](https://github.com/paul-bennett/airdash2/issues/14), [`#21`](https://github.com/paul-bennett/airdash2/issues/21), [`#23`](https://github.com/paul-bennett/airdash2/issues/23)) |
-| **Dynamic control plane (runtime NAS clients & policies)** | NAS `clients:` currently require YAML edits + `SIGHUP` rather than dynamic DB/REST/API provisioning. | Phase 3 ([`#168`](https://github.com/paul-bennett/airdash2/issues/168)) |
-| **Multi-node clustering & shared state** | Dedup, `Access-Challenge` pinning, rate limits, and session tables are currently node-local STM structures. | Phase 3 ([`#169`](https://github.com/paul-bennett/airdash2/issues/169)) |
-| **Carrier-scale single-node throughput (50k+ pps)** | Needs multi-core `SO_REUSEPORT` sharding, allocation profiling, and high-throughput benchmarks to rival FreeRADIUS v4 / Nokia AAA density. | Phase 3 ([`#170`](https://github.com/paul-bennett/airdash2/issues/170)) |
-| **RFC 7585 Dynamic Peer Discovery (NAPTR/SRV) & DTLS** | Static RadSec peering works today; dynamic eduroam/OpenRoaming discovery and DTLS are pending. | Phase 4 ([`#5`](https://github.com/paul-bennett/airdash2/issues/5), [`#6`](https://github.com/paul-bennett/airdash2/issues/6), [`#24`](https://github.com/paul-bennett/airdash2/issues/24), [`#25`](https://github.com/paul-bennett/airdash2/issues/25)) |
-| **Local EAP termination & native SQL/LDAP drivers** | Standalone 802.1X EAP IdP and built-in LDAP/SQL backends + Argon2id/scrypt/bcrypt KDFs. | Optional Phase 5 ([`#9`](https://github.com/paul-bennett/airdash2/issues/9), [`#10`](https://github.com/paul-bennett/airdash2/issues/10), [`#140`](https://github.com/paul-bennett/airdash2/issues/140)) |
-| **Non-RADIUS protocols & Enterprise NAC GUI** | No Diameter, 5G AUSF, TACACS+, DHCP server, profiling, posture, or web NAC UI. | Intentionally out of scope ([`#4`](https://github.com/paul-bennett/airdash2/issues/4) `wontfix`) |
+| **RADIUS/1.1 (RFC 9765) & Reverse CoA** | Flagship differentiator for MD5-free FIPS-140 TLS 1.3 transport, 32-bit Token concurrency, and NAT-friendly CoA. *(RFC 7930 dictionary & >4096B codecs landed in `#108`; server framing remains in `#8`.)* | Phase 2 ([`#7`](https://__KEEP_GH_REPO_AIRDASH__/issues/7), [`#8`](https://__KEEP_GH_REPO_AIRDASH__/issues/8), [`#18`](https://__KEEP_GH_REPO_AIRDASH__/issues/18), [`#19`](https://__KEEP_GH_REPO_AIRDASH__/issues/19), [`#20`](https://__KEEP_GH_REPO_AIRDASH__/issues/20)) |
+| **Durable disk-backed accounting queue & CoA origination** | Cannot buffer accounting records across prolonged outages or originate session-tracked CoA/Disconnect autonomously yet. | Phase 3 ([`#13`](https://__KEEP_GH_REPO_AIRDASH__/issues/13), [`#14`](https://__KEEP_GH_REPO_AIRDASH__/issues/14), [`#21`](https://__KEEP_GH_REPO_AIRDASH__/issues/21), [`#23`](https://__KEEP_GH_REPO_AIRDASH__/issues/23)) |
+| **Dynamic control plane (runtime NAS clients & policies)** | NAS `clients:` currently require YAML edits + `SIGHUP` rather than dynamic DB/REST/API provisioning. | Phase 3 ([`#168`](https://__KEEP_GH_REPO_AIRDASH__/issues/168)) |
+| **Multi-node clustering & shared state** | Dedup, `Access-Challenge` pinning, rate limits, and session tables are currently node-local STM structures. | Phase 3 ([`#169`](https://__KEEP_GH_REPO_AIRDASH__/issues/169)) |
+| **Carrier-scale single-node throughput (50k+ pps)** | Needs multi-core `SO_REUSEPORT` sharding, allocation profiling, and high-throughput benchmarks to rival FreeRADIUS v4 / Nokia AAA density. | Phase 3 ([`#170`](https://__KEEP_GH_REPO_AIRDASH__/issues/170)) |
+| **RFC 7585 Dynamic Peer Discovery (NAPTR/SRV) & DTLS** | Static RadSec peering works today; dynamic eduroam/OpenRoaming discovery and DTLS are pending. | Phase 4 ([`#5`](https://__KEEP_GH_REPO_AIRDASH__/issues/5), [`#6`](https://__KEEP_GH_REPO_AIRDASH__/issues/6), [`#24`](https://__KEEP_GH_REPO_AIRDASH__/issues/24), [`#25`](https://__KEEP_GH_REPO_AIRDASH__/issues/25)) |
+| **Local EAP termination & native SQL/LDAP drivers** | Standalone 802.1X EAP IdP and built-in LDAP/SQL backends + Argon2id/scrypt/bcrypt KDFs. | Optional Phase 5 ([`#9`](https://__KEEP_GH_REPO_AIRDASH__/issues/9), [`#10`](https://__KEEP_GH_REPO_AIRDASH__/issues/10), [`#140`](https://__KEEP_GH_REPO_AIRDASH__/issues/140)) |
+| **Non-RADIUS protocols & Enterprise NAC GUI** | No Diameter, 5G AUSF, TACACS+, DHCP server, profiling, posture, or web NAC UI. | Intentionally out of scope ([`#4`](https://__KEEP_GH_REPO_AIRDASH__/issues/4) `wontfix`) |
 
 ---
 
@@ -137,10 +137,10 @@ These two are Airdash2's closest conceptual neighbors:
 
 | Use Case | Best Fit | Why |
 |---|---|---|
-| **High-concurrency RADIUS proxy, RadSec gateway, traffic shadowing, or multi-upstream migration/mux** | **Airdash2** (or `radsecproxy` for simple static/NAPTR RadSec forwarding) | First-class fan-out multiplexing, mixed UDP/TCP/RadSec bridging, zero-downtime TLS reload, memory safety, and native OTel. |
-| **Custom programmable RADIUS service backed by HTTP/REST microservices or Haskell domain logic** | **Airdash2** | Pure `RadiusM` / `PolicyExt` monad, built-in REST driver, Template Haskell dictionaries, and deterministic pure testing. |
+| **High-concurrency RADIUS proxy, RadSec gateway, traffic shadowing, or multi-upstream migration/mux** | **Airdash** (or `radsecproxy` for simple static/NAPTR RadSec forwarding) | First-class fan-out multiplexing, mixed UDP/TCP/RadSec bridging, zero-downtime TLS reload, memory safety, and native OTel. |
+| **Custom programmable RADIUS service backed by HTTP/REST microservices or Haskell domain logic** | **Airdash** | Pure `RadiusM` / `PolicyExt` monad, built-in REST driver, Template Haskell dictionaries, and deterministic pure testing. |
 | **General-purpose open-source EAP IdP, ISP broadband AAA, or multi-protocol (SQL/LDAP/AD/DHCP/TACACS+)** | **FreeRADIUS (3.2 / 4.0)** | Unmatched EAP/backend breadth, proven scale, and massive community. |
 | **Tier-1 Telco / MNO converged 4G/5G, Diameter/RADIUS interworking, 3GPP HSS/UDM/AUSF** | **Nokia AAA** (or **Radiator** for smaller/agile carriers) | Built specifically for 3GPP/5G standards, Diameter interworking, and carrier geo-redundant SLAs. |
 | **Enterprise campus 802.1X NAC, device profiling, posture checks, guest portals, TACACS+** | **Cisco ISE** (Cisco-heavy) or **HPE Aruba ClearPass** (multi-vendor) — or **PacketFence** (open-source) | Full NAC lifecycle and GUI workflows beyond raw RADIUS. |
 | **Small Windows/AD-only shop with basic Wi-Fi/VPN auth** | **Microsoft NPS** | Zero extra cost and native AD integration (though migrating to FreeRADIUS or Cloud RADIUS is common as needs grow). |
-| **Eduroam / OpenRoaming dynamic RadSec edge proxy today** | **`radsecproxy`** or **FreeRADIUS / Radiator** | Mature RFC 7585 NAPTR/SRV discovery and DTLS support today (until Airdash2 Phase 4 lands). |
+| **Eduroam / OpenRoaming dynamic RadSec edge proxy today** | **`radsecproxy`** or **FreeRADIUS / Radiator** | Mature RFC 7585 NAPTR/SRV discovery and DTLS support today (until Airdash Phase 4 lands). |

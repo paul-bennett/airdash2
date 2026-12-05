@@ -1,17 +1,17 @@
-# Airdash2 Local Full-Feature Demo (macOS & Linux Quickstart)
+# Airdash Local Full-Feature Demo (macOS & Linux Quickstart)
 
-This directory contains a self-contained local demo that exercises **all** major Airdash2 features on macOS or Linux—with minimal moving parts and a pre-built Grafana dashboard for packet rates, latency, upstream health, trace-correlated logs, and distributed traces.
+This directory contains a self-contained local demo that exercises **all** major Airdash features on macOS or Linux—with minimal moving parts and a pre-built Grafana dashboard for packet rates, latency, upstream health, trace-correlated logs, and distributed traces.
 
 ## What’s Included
 
-- **3 local Airdash2 instances** (no FreeRADIUS or other RADIUS servers needed):
-  - `edge.yaml` (`airdash2-edge`): Front-end multiplexer listening on UDP (`1812` auth, `1813` acct, `3799` CoA), TCP (`2082`, RFC 6613), and RadSec TLS (`2083`, RFC 6614).
-  - `upstream-udp.yaml` (`airdash2-idp-udp`): Local UDP upstream IdP (`11812` / `11813` / `13799`).
-  - `upstream-radsec.yaml` (`airdash2-idp-radsec`): Local RadSec TLS upstream IdP (`12083`).
+- **3 local Airdash instances** (no FreeRADIUS or other RADIUS servers needed):
+  - `edge.yaml` (`airdash-edge`): Front-end multiplexer listening on UDP (`1812` auth, `1813` acct, `3799` CoA), TCP (`2082`, RFC 6613), and RadSec TLS (`2083`, RFC 6614).
+  - `upstream-udp.yaml` (`airdash-idp-udp`): Local UDP upstream IdP (`11812` / `11813` / `13799`).
+  - `upstream-radsec.yaml` (`airdash-idp-radsec`): Local RadSec TLS upstream IdP (`12083`).
 - **`users.yaml`**: Local user database for PAP/CHAP end-server authentication (`alice@local.demo`, `alice@corp.demo`, `disabled@local.demo`).
-- **`grafana/`**: Pre-provisioned Grafana dashboard (**Airdash2 Demo Overview**) mounted into the all-in-one [`grafana/otel-lgtm`](https://github.com/grafana/docker-otel-lgtm) container (OpenTelemetry Collector + Prometheus + Loki + Tempo + Grafana).
-- **`start-demo.sh`**: One-command launcher that generates a self-signed TLS cert (`demo/certs/`), builds & validates Airdash2, starts Grafana LGTM (auto-detecting `docker` or `podman`, and handling SELinux bind mounts automatically), and launches all 3 Airdash2 instances.
-- **`send-traffic.sh`**: Walks through every feature with `airdash2-client` and generates sustained mixed traffic so Grafana graphs light up immediately.
+- **`grafana/`**: Pre-provisioned Grafana dashboard (**Airdash Demo Overview**) mounted into the all-in-one [`grafana/otel-lgtm`](https://github.com/grafana/docker-otel-lgtm) container (OpenTelemetry Collector + Prometheus + Loki + Tempo + Grafana).
+- **`start-demo.sh`**: One-command launcher that generates a self-signed TLS cert (`demo/certs/`), builds & validates Airdash, starts Grafana LGTM (auto-detecting `docker` or `podman`, and handling SELinux bind mounts automatically), and launches all 3 Airdash instances.
+- **`send-traffic.sh`**: Walks through every feature with `airdash-client` and generates sustained mixed traffic so Grafana graphs light up immediately.
 
 ---
 
@@ -66,11 +66,11 @@ From the repository root:
 
 On the first run this will:
 1. Generate a local self-signed RadSec TLS certificate in `demo/certs/`.
-2. Build `airdash2` and `airdash2-client` via `cabal build` and validate all three YAML configs.
-3. Start `grafana/otel-lgtm` with `--enable-feature=otlp-deltatocumulative` (required so Prometheus ingests Airdash2's Delta-temporality OTLP counters & histograms) and auto-load the **Airdash2 Demo Overview** dashboard as the Grafana home page.
+2. Build `airdash` and `airdash-client` via `cabal build` and validate all three YAML configs.
+3. Start `grafana/otel-lgtm` with `--enable-feature=otlp-deltatocumulative` (required so Prometheus ingests Airdash's Delta-temporality OTLP counters & histograms) and auto-load the **Airdash Demo Overview** dashboard as the Grafana home page.
 4. Start both upstream IdPs and the front-end edge multiplexer.
 
-Press **`Ctrl-C`** in this terminal at any time to cleanly shut down all 3 Airdash2 instances and the Grafana container.
+Press **`Ctrl-C`** in this terminal at any time to cleanly shut down all 3 Airdash instances and the Grafana container.
 
 ---
 
@@ -101,7 +101,7 @@ Followed by a 20-second mixed traffic burst (~12 pps). Options:
 
 ## 4. View Graphs, Logs, and Traces
 
-Open **[http://localhost:3000](http://localhost:3000)** in your browser. It opens directly onto the **Airdash2 Demo Overview** dashboard showing:
+Open **[http://localhost:3000](http://localhost:3000)** in your browser. It opens directly onto the **Airdash Demo Overview** dashboard showing:
 - **Inbound & outbound packet rates (pps)** broken down by RADIUS packet code
 - **Edge p50 / p95 request latency (ms)** and **upstream fan-out p95 latency by target**
 - **Route matches & auth rejections (pps)**
@@ -109,7 +109,7 @@ Open **[http://localhost:3000](http://localhost:3000)** in your browser. It open
 - **Live OTLP logs (Loki)** — expand any log entry and click **`trace_id`** to jump straight to its distributed trace in **Tempo**
 
 To inspect all per-packet distributed traces (including successful ones):
-- In Grafana, open **Explore** → select **Tempo** → **Search** → **Service Name: `airdash2-edge`** → **Run query**.
+- In Grafana, open **Explore** → select **Tempo** → **Search** → **Service Name: `airdash-edge`** → **Run query**.
 
 ---
 
@@ -121,7 +121,7 @@ While `./demo/start-demo.sh` and `./demo/send-traffic.sh --loop` are running, tr
   ```bash
   kill <idp-radsec-pid>
   ```
-  Watch `airdash_upstream_health` for `idp-radsec` step down from `1` → `0.5` → `0` on the dashboard while auth traffic continues succeeding via `idp-udp-auth`. Restart `idp-radsec` (`cabal run exe:airdash2 -- -c demo/upstream-radsec.yaml &`) and watch it revive back to `1`.
+  Watch `airdash_upstream_health` for `idp-radsec` step down from `1` → `0.5` → `0` on the dashboard while auth traffic continues succeeding via `idp-udp-auth`. Restart `idp-radsec` (`cabal run exe:airdash -- -c demo/upstream-radsec.yaml &`) and watch it revive back to `1`.
 - **Zero-downtime config hot-reload:**
   Edit `demo/edge.yaml` (for example, add a reply attribute or tweak `max_client_pps`) and send:
   ```bash
@@ -134,5 +134,5 @@ While `./demo/start-demo.sh` and `./demo/send-traffic.sh --loop` are running, tr
   ```
 - **High-throughput stress benchmark:**
   ```bash
-  cabal run airdash2-bench -- --packets 5000 --concurrency 128 --fanout 2
+  cabal run airdash-bench -- --packets 5000 --concurrency 128 --fanout 2
   ```

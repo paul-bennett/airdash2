@@ -1,6 +1,6 @@
-# Airdash2 Developer's Guide: Writing RADIUS Policies
+# Airdash Developer's Guide: Writing RADIUS Policies
 
-Airdash2 is built around a **pure functional core and imperative shell**. Every packet-handling policy — whether compiled from YAML or hand-written in Haskell — is a pure function returning a program in the operational monad `RadiusM ext PacketDecision`.
+Airdash is built around a **pure functional core and imperative shell**. Every packet-handling policy — whether compiled from YAML or hand-written in Haskell — is a pure function returning a program in the operational monad `RadiusM ext PacketDecision`.
 
 Because policies never perform raw `IO`, they can:
 
@@ -102,7 +102,7 @@ backends:
   # Local YAML/JSON user file (supports PAP plain/sha256/salted-sha256 and CHAP)
   - id: staff-file
     type: file
-    path: /etc/airdash2/users.yaml
+    path: /etc/airdash/users.yaml
 
   # External REST JSON auth & authorization service
   - id: corp-idp
@@ -387,7 +387,7 @@ mfaPolicy pkt = do
         other -> pure other
 ```
 
-> **Note:** When you return `DecisionRespond` (or `DecisionAccept` / `DecisionReject`), the Airdash2 server runtime automatically copies the request's `PacketId`, echoes any inbound `Proxy-State` attributes, computes the Response Authenticator, and signs `Message-Authenticator` if required.
+> **Note:** When you return `DecisionRespond` (or `DecisionAccept` / `DecisionReject`), the Airdash server runtime automatically copies the request's `PacketId`, echoes any inbound `Proxy-State` attributes, computes the Response Authenticator, and signs `Message-Authenticator` if required.
 
 ---
 
@@ -475,7 +475,7 @@ Every `lookupUser`, `verifyExternal`, and `queryAttrs` call executed in IO is au
 
 ## 8. Approach 6: Writing Custom `AuthBackendDriver` Implementations (SQL, LDAP, Redis)
 
-Airdash2 ships with three drivers in `Airdash.Auth.Backend`:
+Airdash ships with three drivers in `Airdash.Auth.Backend`:
 
 - `newInMemoryAuthBackend :: Map Text UserRecord -> AuthBackendDriver`
 - `newFileAuthBackend :: FilePath -> IO (Either Text AuthBackendDriver)`
@@ -769,7 +769,7 @@ prop_disabledUsersNeverAccepted dict = property $ do
 
 ## 12. Embedding and Running Custom Policies in Production
 
-Airdash2 provides three entry points in `Airdash.Server`:
+Airdash provides three entry points in `Airdash.Server`:
 
 1. **`runServerFromConfig :: AirdashConfig -> IO (Either Text AirdashServer)`**
    Runs routes declared in YAML (`SIGHUP` hot-reloads listeners' routing tables, clients, upstreams, and `file`/`rest` backends).
@@ -796,7 +796,7 @@ import TenantPolicy (ioTenantHandler, tenantPolicy)
 
 main :: IO ()
 main = do
-  cfg <- loadConfigFile "airdash2.yaml" >>= either (\e -> TIO.hPutStrLn stderr e >> exitFailure) pure
+  cfg <- loadConfigFile "airdash.yaml" >>= either (\e -> TIO.hPutStrLn stderr e >> exitFailure) pure
   pgPool <- initPostgresPool
   redis  <- initRedisConn
   srv <-

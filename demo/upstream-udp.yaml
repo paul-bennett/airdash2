@@ -47,7 +47,7 @@ routes:
       type: accept
 
 telemetry:
-  service_name: airdash2-idp-udp
+  service_name: airdash-idp-udp
   otlp_endpoint: http://127.0.0.1:4318
   sampling_ratio: 1.0
   flush_interval_ms: 1000

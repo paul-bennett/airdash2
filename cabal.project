@@ -1,10 +1,10 @@
 packages:
   packages/proto-dict/proto-dict.cabal
   packages/radius-prime/radius-prime.cabal
-  packages/airdash2-common/airdash2-common.cabal
-  packages/airdash2-client/airdash2-client.cabal
-  packages/airdash2-ctl/airdash2-ctl.cabal
-  packages/airdash2/airdash2.cabal
+  packages/airdash-common/airdash-common.cabal
+  packages/airdash-client/airdash-client.cabal
+  packages/airdash-ctl/airdash-ctl.cabal
+  packages/airdash/airdash.cabal
 
 tests: True
 benchmarks: True
@@ -15,14 +15,14 @@ package proto-dict
 package radius-prime
   ghc-options: -Wall -Wcompat -Widentities -Wincomplete-record-updates -Wincomplete-uni-patterns -Wpartial-fields -Wredundant-constraints -O2
 
-package airdash2-common
+package airdash-common
   ghc-options: -Wall -Wcompat -Widentities -Wincomplete-record-updates -Wincomplete-uni-patterns -Wpartial-fields -Wredundant-constraints -O2
 
-package airdash2-client
+package airdash-client
   ghc-options: -Wall -Wcompat -Widentities -Wincomplete-record-updates -Wincomplete-uni-patterns -Wpartial-fields -Wredundant-constraints -O2
 
-package airdash2-ctl
+package airdash-ctl
   ghc-options: -Wall -Wcompat -Widentities -Wincomplete-record-updates -Wincomplete-uni-patterns -Wpartial-fields -Wredundant-constraints -O2
 
-package airdash2
+package airdash
   ghc-options: -Wall -Wcompat -Widentities -Wincomplete-record-updates -Wincomplete-uni-patterns -Wpartial-fields -Wredundant-constraints -O2

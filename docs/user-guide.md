@@ -1,16 +1,16 @@
-# Airdash2 — User Guide
+# Airdash — User Guide
 
-This guide covers installing, configuring, operating, benchmarking, and programming with **Airdash2** and its Haskell libraries (`proto-dict`, `radius-prime`, and `airdash2`).
+This guide covers installing, configuring, operating, benchmarking, and programming with **Airdash** and its Haskell libraries (`proto-dict`, `radius-prime`, and `airdash`).
 
 ---
 
 ## 1. Prerequisites & Building
 
 ### Toolchain
-Airdash2 uses a multi-package Cabal project (`cabal.project`) targeting GHC 9.6–9.10 and Cabal 3.10+.
+Airdash uses a multi-package Cabal project (`cabal.project`) targeting GHC 9.6–9.10 and Cabal 3.10+.
 
 ```bash
-# Build all libraries, the airdash2 server CLI, the benchmark, and all test suites
+# Build all libraries, the airdash server CLI, the benchmark, and all test suites
 cabal build all
 
 # Run the full test suite (unit, RFC vectors, Hedgehog properties, TH, and live UDP/TCP/RadSec/OTLP tests)
@@ -22,15 +22,15 @@ cabal test all --enable-coverage --test-show-details=direct
 
 ---
 
-## 2. Running the `airdash2` Server CLI
+## 2. Running the `airdash` Server CLI
 
-Because the `airdash2` package defines both the server (`exe:airdash2`) and benchmark (`exe:airdash2-bench`) executables, invoke the CLI via `cabal run exe:airdash2 -- ...` (or run the installed `airdash2` binary directly).
+Because the `airdash` package defines both the server (`exe:airdash`) and benchmark (`exe:airdash-bench`) executables, invoke the CLI via `cabal run exe:airdash -- ...` (or run the installed `airdash` binary directly).
 
 ### CLI Commands
 
 | Flag | Description |
 |---|---|
-| `--config FILE` / `-c FILE` | Start Airdash2 using the specified YAML configuration file. |
+| `--config FILE` / `-c FILE` | Start Airdash using the specified YAML configuration file. |
 | `--check-config FILE` | Validate YAML syntax, route/upstream references, and configured dictionaries, then print a summary and exit. |
 | `--dump-dictionary FILE` | Load the bundled + configured dictionaries for `FILE` and print all compiled attributes, OIDs, data types, and encryption methods. |
 | `--version` / `-v` | Print version information. |
@@ -40,13 +40,13 @@ Because the `airdash2` package defines both the server (`exe:airdash2`) and benc
 
 ```bash
 # 1. Validate the example configuration
-cabal run exe:airdash2 -- --check-config examples/airdash2.yaml
+cabal run exe:airdash -- --check-config examples/airdash.yaml
 
 # 2. Inspect compiled dictionary attributes
-cabal run exe:airdash2 -- --dump-dictionary examples/airdash2.yaml | head -n 40
+cabal run exe:airdash -- --dump-dictionary examples/airdash.yaml | head -n 40
 
 # 3. Start the server
-cabal run exe:airdash2 -- --config examples/airdash2.yaml
+cabal run exe:airdash -- --config examples/airdash.yaml
 ```
 
 ### Hot-Reloading, Dynamic TLS Certificate Rotation & Graceful Shutdown
@@ -55,31 +55,31 @@ cabal run exe:airdash2 -- --config examples/airdash2.yaml
 - **`SIGINT` / `SIGTERM`**: Stops listeners (closing all tracked client TCP/RadSec connections), cancels health probers, closes upstream pools, and flushes pending OpenTelemetry spans, metrics, and logs before exiting.
 
 ```bash
-kill -HUP  <airdash2-pid>   # Full config + TLS certificate hot-reload
-kill -USR1 <airdash2-pid>   # Zero-downtime TLS certificate-only reload
+kill -HUP  <airdash-pid>   # Full config + TLS certificate hot-reload
+kill -USR1 <airdash-pid>   # Zero-downtime TLS certificate-only reload
 ```
 
-### Sending Test Requests with `airdash2-client`
-`airdash2-client` is a built-in RADIUS client CLI supporting UDP, TCP (RFC 6613), and RadSec (RFC 6614), automatic dictionary-driven attribute encryption (`User-Password`, `Tunnel-Password`, `MS-MPPE-*`), cleartext `CHAP-Password` convenience, RFC 5080 exponential-backoff retransmissions, and response verification.
+### Sending Test Requests with `airdash-client`
+`airdash-client` is a built-in RADIUS client CLI supporting UDP, TCP (RFC 6613), and RadSec (RFC 6614), automatic dictionary-driven attribute encryption (`User-Password`, `Tunnel-Password`, `MS-MPPE-*`), cleartext `CHAP-Password` convenience, RFC 5080 exponential-backoff retransmissions, and response verification.
 
 ```bash
 # 1. Supply comma-separated attributes on the command line (-a)
-cabal run airdash2-client -- \
+cabal run airdash-client -- \
   -H 127.0.0.1 -P 1812 -s testing123 -m -v \
   -a 'User-Name = "alice@corp.example", User-Password = "secret", Service-Type = Framed-User'
 
 # 2. Pipe single or blank-line-separated multi-packet batches via stdin
 printf 'User-Name = alice@corp.example\nUser-Password = secret\n\nPacket-Type = status-server\n' | \
-  cabal run airdash2-client -- -H 127.0.0.1 -P 1812 -s testing123 --json
+  cabal run airdash-client -- -H 127.0.0.1 -P 1812 -s testing123 --json
 
 # 3. Customize RFC 5080 retransmission timers (IRT, MRT, retries, MRD, backoff, jitter)
-cabal run airdash2-client -- \
+cabal run airdash-client -- \
   -H 127.0.0.1 -P 1812 -s testing123 -c status-server -a "" \
   --timeout 1000 --max-timeout 8000 --retries 4 --max-duration 20000 --backoff 2.0 --jitter 0.1 -v
 
 # 4. Send over RadSec TLS/TCP (RFC 6614; defaults to port 2083 & secret "radsec")
-cabal run airdash2-client -- \
-  -H idp.partner.example -T radsec --ca-file /etc/airdash2/ca.crt \
+cabal run airdash-client -- \
+  -H idp.partner.example -T radsec --ca-file /etc/airdash/ca.crt \
   -a 'User-Name = "alice@partner.example", User-Password = "secret"'
 ```
 
@@ -89,15 +89,15 @@ Exit codes: `0` on positive reply (`Access-Accept` / `Accounting-Response` / `Co
 
 ## 3. Configuration Reference (YAML)
 
-See [examples/airdash2.yaml](../examples/airdash2.yaml) for a complete working example. Below is each top-level section.
+See [examples/airdash.yaml](../examples/airdash.yaml) for a complete working example. Below is each top-level section.
 
 ### 3.1 `dictionaries` (Optional)
-Airdash2 automatically loads its bundled RADIUS dictionary covering RFCs 2865–8044 and Microsoft (RFC 2548). You can layer additional FreeRADIUS-format vendor dictionaries on top (later files override earlier definitions on conflict):
+Airdash automatically loads its bundled RADIUS dictionary covering RFCs 2865–8044 and Microsoft (RFC 2548). You can layer additional FreeRADIUS-format vendor dictionaries on top (later files override earlier definitions on conflict):
 
 ```yaml
 dictionaries:
-  - /etc/airdash2/dictionaries/dictionary.acme
-  - /etc/airdash2/dictionaries/dictionary.cisco
+  - /etc/airdash/dictionaries/dictionary.acme
+  - /etc/airdash/dictionaries/dictionary.cisco
 ```
 
 ### 3.2 `listeners`
@@ -135,9 +135,9 @@ listeners:
     transport: radsec
     role: radsec
     tls:
-      cert_file: /etc/airdash2/server.crt
-      key_file: /etc/airdash2/server.key
-      ca_file: /etc/airdash2/ca.crt
+      cert_file: /etc/airdash/server.crt
+      key_file: /etc/airdash/server.key
+      ca_file: /etc/airdash/ca.crt
       require_client_cert: true
 ```
 
@@ -196,9 +196,9 @@ upstreams:
     retries: 1
     max_pool_size: 8
     tls:
-      ca_file: /etc/airdash2/ca.crt
-      cert_file: /etc/airdash2/client.crt
-      key_file: /etc/airdash2/client.key
+      ca_file: /etc/airdash/ca.crt
+      cert_file: /etc/airdash/client.crt
+      key_file: /etc/airdash/client.key
       server_name: idp.partner.example
       insecure_skip_verify: false
     status_server_probe:
@@ -210,14 +210,14 @@ upstreams:
 ```
 
 ### 3.5 `backends` (End-Server Authentication & Directory Lookups)
-Airdash2 can act as an end authentication server (`Access-Accept` / `Access-Reject`) as well as a proxy. Define local or external backends under `backends:`:
+Airdash can act as an end authentication server (`Access-Accept` / `Access-Reject`) as well as a proxy. Define local or external backends under `backends:`:
 
 ```yaml
 backends:
   # Local YAML/JSON user file (supports PAP plain/sha256/salted-sha256 and CHAP)
   - id: staff-file
     type: file
-    path: /etc/airdash2/users.yaml
+    path: /etc/airdash/users.yaml
 
   # External HTTP/REST JSON auth & attribute service
   - id: corp-rest
@@ -262,7 +262,7 @@ routes:
     transforms:
       - op: add
         attr: Operator-Name
-        value: 1airdash2.example
+        value: 1airdash.example
     action:
       type: mux
       targets: [billing-udp, partner-radsec]
@@ -319,7 +319,7 @@ security:
   client_burst: 0                       # Per-client token-bucket burst size (0 = defaults to max_client_pps)
 
 telemetry:
-  service_name: airdash2
+  service_name: airdash
   otlp_endpoint: http://127.0.0.1:4318        # OTLP/HTTP JSON (/v1/traces, /v1/metrics, /v1/logs)
   otlp_grpc_endpoint: http://127.0.0.1:4317   # Optional OTLP/gRPC protobuf over HTTP/2 (h2c / TLS ALPN h2)
   otlp_headers:
@@ -336,7 +336,7 @@ telemetry:
 
 ---
 
-## 4. Using Airdash2 Libraries in Haskell
+## 4. Using Airdash Libraries in Haskell
 
 ### 4.1 `proto-dict` (`Network.ProtoDict`)
 
@@ -348,7 +348,7 @@ import Network.ProtoDict
 loadDicts :: IO Dictionary
 loadDicts = do
   Right base   <- loadBundledRadiusDictionary
-  Right custom <- loadDictionary "/etc/airdash2/dictionary.acme"
+  Right custom <- loadDictionary "/etc/airdash/dictionary.acme"
   let dict = mergeDictionaries (ldDictionary base) (ldDictionary custom)
   -- O(log n) lookups by name, OID, or VALUE:
   print (lookupByName "User-Name" dict)
@@ -436,10 +436,10 @@ let env = PureEnv dict testCtx timestamp Map.empty (\_ -> Right mockAccept)
 
 ## 5. Benchmarking Throughput & Latency
 
-Run the built-in sustained load benchmark (`airdash2-bench`) to verify end-to-end multiplexing throughput (with cross-secret `User-Password` re-keying, `Message-Authenticator` verification, and RFC 5080 dedup):
+Run the built-in sustained load benchmark (`airdash-bench`) to verify end-to-end multiplexing throughput (with cross-secret `User-Password` re-keying, `Message-Authenticator` verification, and RFC 5080 dedup):
 
 ```bash
-cabal run airdash2-bench -- --packets 5000 --concurrency 128 --fanout 2
+cabal run airdash-bench -- --packets 5000 --concurrency 128 --fanout 2
 ```
 
 Available flags:
@@ -453,8 +453,8 @@ Available flags:
 To measure the maximum sustained packet rate on a machine, build with `-O2`, invoke the compiled binary directly (avoiding `cabal run` overhead), use a large `-n` (`50000`–`100000`) to amortize warmup, and sweep `-c` with GHC RTS tuning (`-N` and a larger nursery `-A64m`):
 
 ```bash
-cabal build exe:airdash2-bench -O2
-BENCH=$(cabal list-bin exe:airdash2-bench -O2)
+cabal build exe:airdash-bench -O2
+BENCH=$(cabal list-bin exe:airdash-bench -O2)
 
 # Single-upstream ceiling, sweeping concurrency
 for c in 64 128 256 512; do
@@ -465,14 +465,14 @@ done
 
 Platform & methodology notes:
 - **Apple Silicon (macOS):** `+RTS -N` schedules across both performance and efficiency cores, which can increase GC synchronization latency. Pinning `-N` to the performance core count (`sysctl -n hw.perflevel0.physicalcpu`) often yields higher pps, e.g. `+RTS -N8 -A64m -qn4 -RTS`.
-- **Single-process loopback caveat:** `airdash2-bench` runs the client workers, the `airdash2` proxy, and the mock upstream(s) in the same Haskell process over loopback (`127.0.0.1`), so they share CPU and GC. Standalone proxy throughput is higher than what `airdash2-bench` reports; for an isolated measurement, run `airdash2` in its own process (`+RTS -N<cores> -A64m -RTS`) and drive it from an external load generator (e.g. FreeRADIUS `radperf` or a separate host).
+- **Single-process loopback caveat:** `airdash-bench` runs the client workers, the `airdash` proxy, and the mock upstream(s) in the same Haskell process over loopback (`127.0.0.1`), so they share CPU and GC. Standalone proxy throughput is higher than what `airdash-bench` reports; for an isolated measurement, run `airdash` in its own process (`+RTS -N<cores> -A64m -RTS`) and drive it from an external load generator (e.g. FreeRADIUS `radperf` or a separate host).
 - **Loopback UDP buffers:** Very high concurrency (`-c 512+`) can trigger UDP receive buffer drops (appearing as timeouts) on hosts with small default socket buffers (e.g. macOS `sysctl net.inet.udp.recvspace`).
 
 ---
 
 ## 6. Metrics Reference (OpenTelemetry & RFC 4668–4673 Parity)
 
-Airdash2 exposes full operational telemetry equivalent to the RADIUS Server and Client MIBs (**RFC 4668–4673**) directly through OpenTelemetry metrics (`Airdash.Telemetry`), using **strictly bounded-cardinality label keys** (`client`, `target`, `code`, `role`, `transport`, `reason`, `error_cause`, `backend`, `op`, `cache`, `route`). Unbounded fields such as source IP addresses, `User-Name`, or `Calling-Station-Id` are never attached to metric labels.
+Airdash exposes full operational telemetry equivalent to the RADIUS Server and Client MIBs (**RFC 4668–4673**) directly through OpenTelemetry metrics (`Airdash.Telemetry`), using **strictly bounded-cardinality label keys** (`client`, `target`, `code`, `role`, `transport`, `reason`, `error_cause`, `backend`, `op`, `cache`, `route`). Unbounded fields such as source IP addresses, `User-Name`, or `Calling-Station-Id` are never attached to metric labels.
 
 ### 6.1 Inbound RADIUS Server Metrics (RFC 4669 / 4671 / 4673)
 
@@ -542,11 +542,11 @@ Airdash2 exposes full operational telemetry equivalent to the RADIUS Server and 
 
 - **Packets silently dropped from a NAS**:
   - Verify the NAS source IP matches a configured `clients` entry (`address` exact IP, CIDR, or `*`) and shared `secret`.
-  - Check whether the packet contains `EAP-Message` (79) or is `Status-Server` (12) without a valid `Message-Authenticator` (80) — Airdash2 strictly enforces RFC 3579 §3.2 and RFC 5997 §3.2.
+  - Check whether the packet contains `EAP-Message` (79) or is `Status-Server` (12) without a valid `Message-Authenticator` (80) — Airdash strictly enforces RFC 3579 §3.2 and RFC 5997 §3.2.
 - **RadSec connection fails authentication**:
   - Per RFC 6614 §3.4.3, RadSec defaults the RADIUS shared secret to `"radsec"` when `secret` is omitted. Ensure both peer and server agree on `"radsec"` (or configure an explicit matching `secret`).
   - For self-signed test environments, set `tls.ca_file` to the signing CA certificate (or `tls.insecure_skip_verify: true` only in non-production tests).
 - **Upstream pool saturation under high RTT / high pps**:
   - Increase `upstreams[].max_pool_size` (each slot holds up to 256 concurrent in-flight RADIUS Packet IDs; e.g., `max_pool_size: 16` supports 4,096 concurrent in-flight transactions per upstream).
 - **OTLP collector unreachable**:
-  - Airdash2 never blocks RADIUS packet handling if the OTLP collector slows down or drops offline; telemetry queues drop excess items safely and increment internal drop/export-error counters.
+  - Airdash never blocks RADIUS packet handling if the OTLP collector slows down or drops offline; telemetry queues drop excess items safely and increment internal drop/export-error counters.

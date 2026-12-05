@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise every Airdash2 feature against the running demo stack and generate
+# Exercise every Airdash feature against the running demo stack and generate
 # steady traffic so Grafana packet-rate, latency, health, and log panels populate.
 #
 # Usage:
@@ -32,11 +32,11 @@ for arg in "$@"; do
   esac
 done
 
-CLIENT_BIN="$(cabal list-bin exe:airdash2-client 2>/dev/null || true)"
+CLIENT_BIN="$(cabal list-bin exe:airdash-client 2>/dev/null || true)"
 if [ -z "$CLIENT_BIN" ] || [ ! -x "$CLIENT_BIN" ]; then
-  echo "==> Building airdash2-client..."
-  cabal build exe:airdash2-client
-  CLIENT_BIN="$(cabal list-bin exe:airdash2-client)"
+  echo "==> Building airdash-client..."
+  cabal build exe:airdash-client
+  CLIENT_BIN="$(cabal list-bin exe:airdash-client)"
 fi
 # Cabal's Paths_proto_dict reads proto_dict_datadir when running binaries directly from dist-newstyle
 export proto_dict_datadir="$REPO_ROOT/packages/proto-dict"

@@ -1,0 +1,165 @@
+# Example Airdash Multiplexing RADIUS Server Configuration
+# Demonstrates UDP, TCP (RFC 6613), RadSec (RFC 6614), CoA (RFC 5176),
+# RFC 5997 Status-Server probing, concurrent fan-out, and OpenTelemetry OTLP export.
+
+# Listener bind notes:
+#   host: "0.0.0.0" binds IPv4 only.
+#   host: "::" binds IPv6 using the OS default (dual-stack on Linux).
+#   Set ipv6_only: true on "::" to enforce IPV6_V6ONLY (allowing separate 0.0.0.0 and :: binds on the same port),
+#   or ipv6_only: false to explicitly request dual-stack mode.
+listeners:
+  - name: auth-udp
+    host: 0.0.0.0
+    port: 1812
+    transport: udp
+    role: auth
+    # ipv6_only: true  # applies to IPv6 binds such as host: "::"
+  - name: acct-udp
+    host: 0.0.0.0
+    port: 1813
+    transport: udp
+    role: acct
+  - name: coa-udp
+    host: 0.0.0.0
+    port: 3799
+    transport: udp
+    role: coa
+  - name: auth-tcp
+    host: 0.0.0.0
+    port: 2082
+    transport: tcp
+    role: auth
+  - name: radsec-tls
+    host: 0.0.0.0
+    port: 2083
+    transport: radsec
+    role: radsec
+    tls:
+      cert_file: /etc/airdash/server.crt
+      key_file: /etc/airdash/server.key
+      ca_file: /etc/airdash/ca.crt
+      require_client_cert: true
+
+clients:
+  - id: campus-edge
+    name: Campus Edge NAS
+    address: 10.0.0.0/8
+    secret: shared-edge-secret
+  - id: localhost
+    name: Local Testing Client
+    address: 127.0.0.1
+    secret: testing123
+
+upstreams:
+  - id: billing-udp
+    host: 10.10.1.10
+    port: 1812
+    transport: udp
+    secret: billing-udp-secret
+    timeout_ms: 3000
+    retries: 1
+    min_pool_size: 2
+    max_pool_size: 16
+    status_server_probe:
+      enabled: true
+      interval_ms: 5000
+      timeout_ms: 2000
+      unhealthy_threshold: 3
+      revival_count: 2
+
+  - id: analytics-tcp
+    host: 10.10.1.20
+    port: 2082
+    transport: tcp
+    secret: analytics-tcp-secret
+    timeout_ms: 3000
+    retries: 1
+    min_pool_size: 1
+    max_pool_size: 8
+    status_server_probe:
+      enabled: true
+      interval_ms: 5000
+      timeout_ms: 2000
+      unhealthy_threshold: 3
+      revival_count: 2
+
+  - id: partner-radsec
+    host: idp.partner.example
+    port: 2083
+    transport: radsec
+    timeout_ms: 3000
+    retries: 1
+    min_pool_size: 1
+    max_pool_size: 8
+    tls:
+      ca_file: /etc/airdash/ca.crt
+      cert_file: /etc/airdash/client.crt
+      key_file: /etc/airdash/client.key
+    status_server_probe:
+      enabled: true
+      interval_ms: 5000
+      timeout_ms: 2000
+      unhealthy_threshold: 3
+      revival_count: 2
+
+routes:
+  - name: corp-auth-fanout
+    match:
+      packet_codes: [access-request]
+      realm_suffix: corp.example
+    transforms:
+      - op: add
+        attr: Operator-Name
+        value: 1airdash.example
+    action:
+      type: mux
+      targets: [billing-udp, partner-radsec]
+      response_policy: first_accept
+      attr_merge: prefer_order
+      post_decision:
+        mode: drain_in_background
+        max_concurrent: 64
+      strip_decoration: true
+      state_pinning: true
+      proxy_state: true
+
+  - name: acct-shadow-multiplex
+    match:
+      packet_codes: [accounting-request]
+    action:
+      type: mux
+      targets: [billing-udp, analytics-tcp, partner-radsec]
+      response_policy:
+        type: primary_only
+        primary: billing-udp
+      post_decision:
+        mode: drain_in_background
+        max_concurrent: 128
+
+  - name: coa-fanout
+    match:
+      packet_codes: [coa-request, disconnect-request]
+    action:
+      type: mux
+      targets: [billing-udp, analytics-tcp]
+      response_policy: all_ack
+      post_decision: cancel_remaining
+
+dedup:
+  shards: 16
+  ttl_seconds: 30
+  max_entries_per_shard: 4096
+
+state_pinning:
+  shards: 16
+  ttl_seconds: 60
+
+telemetry:
+  service_name: airdash
+  otlp_endpoint: http://127.0.0.1:4318
+  sampling_ratio: 0.25
+  queue_capacity: 8192
+  batch_size: 256
+  flush_interval_ms: 1000
+  enable_console: false
+  enable_in_memory: false

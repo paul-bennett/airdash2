@@ -2,7 +2,7 @@
 {-# LANGUAGE TemplateHaskell #-}
 {-# OPTIONS_GHC -Wno-unused-top-binds #-}
 
--- | Example pure Haskell library usage of Airdash2:
+-- | Example pure Haskell library usage of Airdash:
 -- Combines @Network.ProtoDict@, @Network.Radius'@, @Network.Radius'.TH@,
 -- and the pure @RadiusM@ Policy Monad (@Packet -> RadiusM PacketDecision@)
 -- with zero IO inside the policy logic.
@@ -63,11 +63,11 @@ customPolicy pkt = do
 
 main :: IO ()
 main = do
-  eCfg <- loadConfigFile "examples/airdash2.yaml"
+  eCfg <- loadConfigFile "examples/airdash.yaml"
   case eCfg of
     Left err -> TIO.putStrLn ("Config error: " <> err)
     Right cfg -> do
       eSrv <- runServerWithPolicy cfg customPolicy
       case eSrv of
         Left err -> TIO.putStrLn ("Server error: " <> err)
-        Right _ -> TIO.putStrLn "Airdash2 CustomMux running."
+        Right _ -> TIO.putStrLn "Airdash CustomMux running."

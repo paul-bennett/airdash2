@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Spin up the complete local Airdash2 demo stack:
+# Spin up the complete local Airdash demo stack:
 #   - Self-signed RadSec TLS cert (auto-generated into demo/certs/ if missing)
 #   - Grafana LGTM observability stack (Prometheus + Loki + Tempo + Grafana on :3000, OTLP on :4318)
-#   - 2 local upstream Airdash2 IdPs (UDP on :11812/:11813/:13799, RadSec TLS on :12083)
-#   - 1 front-end Airdash2 multiplexer (UDP :1812/:1813/:3799, TCP :2082, RadSec TLS :2083)
+#   - 2 local upstream Airdash IdPs (UDP on :11812/:11813/:13799, RadSec TLS on :12083)
+#   - 1 front-end Airdash multiplexer (UDP :1812/:1813/:3799, TCP :2082, RadSec TLS :2083)
 #
 # Usage:
 #   ./demo/start-demo.sh              # Start full stack including Grafana LGTM
-#   ./demo/start-demo.sh --no-lgtm    # Start only the 3 Airdash2 instances (no Docker required)
+#   ./demo/start-demo.sh --no-lgtm    # Start only the 3 Airdash instances (no Docker required)
 
 set -euo pipefail
 
@@ -31,14 +31,14 @@ for arg in "$@"; do
   esac
 done
 
-LGTM_CONTAINER="airdash2-demo-lgtm"
+LGTM_CONTAINER="airdash-demo-lgtm"
 CONTAINER_CMD="${CONTAINER_CMD:-}"
 PIDS=()
 STARTED_LGTM=0
 
 cleanup() {
   echo ""
-  echo "Shutting down Airdash2 demo stack..."
+  echo "Shutting down Airdash demo stack..."
   if [ ${#PIDS[@]} -gt 0 ]; then
     kill "${PIDS[@]}" 2>/dev/null || true
     wait "${PIDS[@]}" 2>/dev/null || true
@@ -76,7 +76,7 @@ if [ "$USE_LGTM" -eq 1 ]; then
     echo "Error: neither 'docker' nor 'podman' was found on PATH." >&2
     echo "  macOS : install OrbStack (https://orbstack.dev) or Docker Desktop" >&2
     echo "  Linux : install Docker Engine or Podman" >&2
-    echo "Or re-run with '--no-lgtm' to start Airdash2 without Grafana." >&2
+    echo "Or re-run with '--no-lgtm' to start Airdash without Grafana." >&2
     exit 1
   fi
 
@@ -129,11 +129,11 @@ EOF
   rm -f "$OPENSSL_CNF"
 fi
 
-# 3. Build Airdash2 server & client binaries
-echo "==> Building airdash2 and airdash2-client (incremental if already built)..."
-cabal build exe:airdash2 exe:airdash2-client
+# 3. Build Airdash server & client binaries
+echo "==> Building airdash and airdash-client (incremental if already built)..."
+cabal build exe:airdash exe:airdash-client
 
-SERVER_BIN="$(cabal list-bin exe:airdash2)"
+SERVER_BIN="$(cabal list-bin exe:airdash)"
 # Cabal's Paths_proto_dict reads proto_dict_datadir when running binaries directly from dist-newstyle
 export proto_dict_datadir="$REPO_ROOT/packages/proto-dict"
 
@@ -155,9 +155,9 @@ if [ "$USE_LGTM" -eq 1 ]; then
     -p 3000:3000 \
     -p 4318:4318 \
     -e PROMETHEUS_EXTRA_ARGS="--enable-feature=otlp-deltatocumulative" \
-    -e GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/otel-lgtm/grafana/conf/provisioning/dashboards/custom/airdash2-demo.json \
+    -e GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/otel-lgtm/grafana/conf/provisioning/dashboards/custom/airdash-demo.json \
     -v "$REPO_ROOT/demo/grafana/dashboards-provisioning.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/custom.yaml:$MOUNT_OPTS" \
-    -v "$REPO_ROOT/demo/grafana/airdash2-demo-dashboard.json:/otel-lgtm/grafana/conf/provisioning/dashboards/custom/airdash2-demo.json:$MOUNT_OPTS" \
+    -v "$REPO_ROOT/demo/grafana/airdash-demo-dashboard.json:/otel-lgtm/grafana/conf/provisioning/dashboards/custom/airdash-demo.json:$MOUNT_OPTS" \
     docker.io/grafana/otel-lgtm >/dev/null
   STARTED_LGTM=1
 
@@ -195,7 +195,7 @@ PIDS+=("$PID_RADSEC")
 
 sleep 1
 
-echo "==> Starting front-end Airdash2 edge multiplexer..."
+echo "==> Starting front-end Airdash edge multiplexer..."
 "$SERVER_BIN" -c demo/edge.yaml &
 PID_EDGE=$!
 PIDS+=("$PID_EDGE")
@@ -208,24 +208,24 @@ RADSEC_PID_PAD="$(printf '%-8s' "$PID_RADSEC")"
 
 echo ""
 echo "=============================================================================="
-echo " Airdash2 Demo Environment is UP"
+echo " Airdash Demo Environment is UP"
 echo "=============================================================================="
 echo ""
 echo "  +-----------------------+"
-echo "  |    airdash2-client    |  (./demo/send-traffic.sh)"
+echo "  |    airdash-client    |  (./demo/send-traffic.sh)"
 echo "  +-----------+-----------+"
 echo "              | UDP :1812 (auth), :1813 (acct), :3799 (CoA)"
 echo "              | TCP :2082 (RFC 6613), RadSec TLS :2083 (RFC 6614)"
 echo "              v"
 echo "  +------------------------------------------------------------------------+"
-echo "  |  airdash2-edge   PID: ${EDGE_PID_PAD}  (127.0.0.1)                            |"
+echo "  |  airdash-edge   PID: ${EDGE_PID_PAD}  (127.0.0.1)                            |"
 echo "  |  UDP :1812 (auth)  :1813 (acct)  :3799 (CoA)                           |"
 echo "  |  TCP :2082         RadSec TLS :2083                                    |"
 echo "  +-----+-------------------+--------------------------+-------------------+"
 echo "        | @local.demo       | UDP fan-out + probes     | RadSec TLS fan-out"
 echo "        v                   v                          v"
 echo "  +---------------+  +-----------------------+  +--------------------------+"
-echo "  | users.yaml    |  | airdash2-idp-udp      |  | airdash2-idp-radsec      |"
+echo "  | users.yaml    |  | airdash-idp-udp      |  | airdash-idp-radsec      |"
 echo "  | (local file   |  | PID: ${UDP_PID_PAD}         |  | PID: ${RADSEC_PID_PAD}            |"
 echo "  |  auth store)  |  | UDP :11812 (auth)     |  | RadSec TLS :12083        |"
 echo "  +---------------+  | UDP :11813 (acct)     |  | (auth/acct/coa/status)   |"

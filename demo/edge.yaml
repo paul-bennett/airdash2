@@ -1,4 +1,4 @@
-# Front-end Airdash2 Multiplexing RADIUS Server Demo Configuration
+# Front-end Airdash Multiplexing RADIUS Server Demo Configuration
 # Demonstrates UDP, TCP (RFC 6613), RadSec TLS (RFC 6614), local file auth,
 # RFC 7542 NAI decoration stripping, concurrent UDP+RadSec fan-out, accounting
 # shadow-multiplexing, CoA all_ack fan-out, RFC 5997 Status-Server probing,
@@ -109,7 +109,7 @@ routes:
     transforms:
       - op: add
         attr: Operator-Name
-        value: "1airdash2.demo"
+        value: "1airdash.demo"
     action:
       type: mux
       targets: [idp-udp-auth, idp-radsec]
@@ -152,7 +152,7 @@ security:
   client_burst: 50
 
 telemetry:
-  service_name: airdash2-edge
+  service_name: airdash-edge
   otlp_endpoint: http://127.0.0.1:4318
   sampling_ratio: 1.0
   flush_interval_ms: 1000
