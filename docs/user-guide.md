@@ -1,16 +1,18 @@
 # Airdash — User Guide
 
-This guide covers installing, configuring, operating, benchmarking, and programming with **Airdash** and its Haskell libraries (`proto-dict`, `radius-prime`, and `airdash`).
+This guide covers installing, configuring, operating, benchmarking, and programming with **Airdash** and its Haskell packages (`proto-dict`, `radius-prime`, `airdash-common`, `airdash-client`, `airdash-ctl`, and `airdash`).
+
+> **Looking for production operational reference?** See the dedicated [Operations Guide](operations-guide.md) for complete CLI flag references, `systemd` integration, Admin HTTP/HTTPS API endpoints, `airdash-client`, `airdash-ctl`, and day-2 operational runbooks.
 
 ---
 
 ## 1. Prerequisites & Building
 
 ### Toolchain
-Airdash uses a multi-package Cabal project (`cabal.project`) targeting GHC 9.6–9.10 and Cabal 3.10+.
+Airdash uses a multi-package Cabal project (`cabal.project`) targeting GHC 9.10–9.12 and Cabal 3.10+.
 
 ```bash
-# Build all libraries, the airdash server CLI, the benchmark, and all test suites
+# Build all libraries, CLIs (airdash, airdash-client, airdash-ctl), benchmark, and test suites
 cabal build all
 
 # Run the full test suite (unit, RFC vectors, Hedgehog properties, TH, and live UDP/TCP/RadSec/OTLP tests)
@@ -22,9 +24,9 @@ cabal test all --enable-coverage --test-show-details=direct
 
 ---
 
-## 2. Running the `airdash` Server CLI
+## 2. Running the `airdash` Server, `airdash-client`, and `airdash-ctl`
 
-Because the `airdash` package defines both the server (`exe:airdash`) and benchmark (`exe:airdash-bench`) executables, invoke the CLI via `cabal run exe:airdash -- ...` (or run the installed `airdash` binary directly).
+Because the `airdash` package defines both the server (`exe:airdash`) and benchmark (`exe:airdash-bench`) executables, invoke the CLI via `cabal run exe:airdash -- ...` (or run the installed `airdash` binary directly). For full production details, `systemd` units, and runbooks, see the [Operations Guide](operations-guide.md).
 
 ### CLI Commands
 
@@ -60,30 +62,48 @@ kill -USR1 <airdash-pid>   # Zero-downtime TLS certificate-only reload
 ```
 
 ### Sending Test Requests with `airdash-client`
-`airdash-client` is a built-in RADIUS client CLI supporting UDP, TCP (RFC 6613), and RadSec (RFC 6614), automatic dictionary-driven attribute encryption (`User-Password`, `Tunnel-Password`, `MS-MPPE-*`), cleartext `CHAP-Password` convenience, RFC 5080 exponential-backoff retransmissions, and response verification.
+`airdash-client` is a standalone RADIUS client CLI (`packages/airdash-client`) supporting UDP, TCP (RFC 6613), RadSec (RFC 6614), and RADIUS/1.1 over TLS 1.3 (RFC 9765), automatic dictionary-driven attribute encryption (`User-Password`, `Tunnel-Password`, `MS-MPPE-*`), cleartext `CHAP-Password` convenience, RFC 5080 exponential-backoff retransmissions, and response verification.
 
 ```bash
 # 1. Supply comma-separated attributes on the command line (-a)
-cabal run airdash-client -- \
+cabal run exe:airdash-client -- \
   -H 127.0.0.1 -P 1812 -s testing123 -m -v \
   -a 'User-Name = "alice@corp.example", User-Password = "secret", Service-Type = Framed-User'
 
 # 2. Pipe single or blank-line-separated multi-packet batches via stdin
 printf 'User-Name = alice@corp.example\nUser-Password = secret\n\nPacket-Type = status-server\n' | \
-  cabal run airdash-client -- -H 127.0.0.1 -P 1812 -s testing123 --json
+  cabal run exe:airdash-client -- -H 127.0.0.1 -P 1812 -s testing123 --json
 
 # 3. Customize RFC 5080 retransmission timers (IRT, MRT, retries, MRD, backoff, jitter)
-cabal run airdash-client -- \
+cabal run exe:airdash-client -- \
   -H 127.0.0.1 -P 1812 -s testing123 -c status-server -a "" \
   --timeout 1000 --max-timeout 8000 --retries 4 --max-duration 20000 --backoff 2.0 --jitter 0.1 -v
 
 # 4. Send over RadSec TLS/TCP (RFC 6614; defaults to port 2083 & secret "radsec")
-cabal run airdash-client -- \
+cabal run exe:airdash-client -- \
   -H idp.partner.example -T radsec --ca-file /etc/airdash/ca.crt \
   -a 'User-Name = "alice@partner.example", User-Password = "secret"'
 ```
 
 Exit codes: `0` on positive reply (`Access-Accept` / `Accounting-Response` / `CoA-ACK` / `Disconnect-ACK`), `1` on reject/NAK, `2` on `Access-Challenge`, `3` on timeout, error, or invalid response authenticator.
+
+### Remote Administration with `airdash-ctl`
+`airdash-ctl` is a standalone remote HTTP/HTTPS(mTLS) operator CLI (`packages/airdash-ctl`) that controls and queries a running Airdash instance over its Admin API without needing access to the server's YAML configuration:
+
+```bash
+# Check liveness, readiness, and runtime status
+cabal run exe:airdash-ctl -- -u http://127.0.0.1:9091 health
+cabal run exe:airdash-ctl -- -u http://127.0.0.1:9091 ready
+cabal run exe:airdash-ctl -- -u http://127.0.0.1:9091 --token-file /etc/airdash/admin.token status --watch 2
+
+# Trigger reloads, drain upstreams, inspect sessions, or originate CoA/Disconnect
+cabal run exe:airdash-ctl -- -u https://airdash.internal:9091 --ca-file ca.crt --token-file admin.token reload-tls
+cabal run exe:airdash-ctl -- -u https://airdash.internal:9091 --ca-file ca.crt --token-file admin.token upstream drain radius-core-01
+cabal run exe:airdash-ctl -- -u https://airdash.internal:9091 --ca-file ca.crt --token-file admin.token session list --user alice@example.com
+cabal run exe:airdash-ctl -- -u https://airdash.internal:9091 --ca-file ca.crt --token-file admin.token coa disconnect --user alice@example.com --dry-run
+```
+
+See the [Operations Guide](operations-guide.md) for the complete `airdash-ctl` flag reference, subcommands, security guardrails, and exit codes.
 
 ---
 
