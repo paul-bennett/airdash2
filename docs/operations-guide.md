@@ -437,6 +437,18 @@ airdash-ctl [GLOBAL OPTIONS] COMMAND [COMMAND OPTIONS]
 
 ### 4.2 Subcommand Reference
 
+#### Built-In Help
+
+```bash
+# List all available commands with brief summaries
+airdash-ctl help
+
+# Show detailed behavior, endpoint, exit codes, and options for any command or subcommand
+airdash-ctl health --help
+airdash-ctl coa disconnect --help
+airdash-ctl help status
+```
+
 #### Health & Readiness
 
 ```bash

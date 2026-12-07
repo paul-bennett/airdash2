@@ -5,7 +5,8 @@ module Main (main) where
 import Data.Aeson (object, (.=))
 import Data.ByteString.Char8 qualified as BS8
 import Data.Text qualified as T
-import Options.Applicative (ParserResult (..))
+import Options.Applicative (ParserResult (..), renderFailure)
+import System.Exit (ExitCode (..))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Tasty
 import Test.Tasty.HUnit
@@ -128,29 +129,102 @@ tests =
             rcoServerName opts @?= Just "localhost"
             rcoTls13Only opts @?= True
             rcoJson opts @?= True
-            rcoCommand opts @?= CmdStatus (Just 5)
+            rcoAction opts @?= CliExec (CmdStatus (Just 5))
           other -> assertFailure ("Expected Success parsing status --watch, got: " <> show other)
 
         case parseCtlArgs ["coa", "change", "--user", "alice@ex.com", "-a", "Session-Timeout=3600", "-a", "Filter-Id=gold", "--dry-run", "--timeout-ms", "1500"] of
           Success opts ->
-            rcoCommand opts @?= CmdCoa CoaChange (CoaTargetUser "alice@ex.com") ["Session-Timeout=3600", "Filter-Id=gold"] True 1500
+            rcoAction opts @?= CliExec (CmdCoa CoaChange (CoaTargetUser "alice@ex.com") ["Session-Timeout=3600", "Filter-Id=gold"] True 1500)
           other -> assertFailure ("Expected Success parsing coa change, got: " <> show other)
 
         case parseCtlArgs ["upstream", "drain", "up-primary"] of
-          Success opts -> rcoCommand opts @?= CmdUpstreamDrain "up-primary"
+          Success opts -> rcoAction opts @?= CliExec (CmdUpstreamDrain "up-primary")
           other -> assertFailure ("Expected Success parsing upstream drain, got: " <> show other)
 
         case parseCtlArgs ["session", "list", "--user", "bob", "--limit", "25"] of
-          Success opts -> rcoCommand opts @?= CmdSessionList (Just "bob") 25
+          Success opts -> rcoAction opts @?= CliExec (CmdSessionList (Just "bob") 25)
           other -> assertFailure ("Expected Success parsing session list, got: " <> show other)
 
         case parseCtlArgs ["raw", "POST", "/v1/reload", "--body", "{}"] of
-          Success opts -> rcoCommand opts @?= CmdRaw "POST" "/v1/reload" (Just "{}")
+          Success opts -> rcoAction opts @?= CliExec (CmdRaw "POST" "/v1/reload" (Just "{}"))
           other -> assertFailure ("Expected Success parsing raw command, got: " <> show other)
 
         case parseCtlArgs ["metrics", "--metrics-url", "http://127.0.0.1:9099/metrics"] of
-          Success opts -> rcoCommand opts @?= CmdMetrics (Just "http://127.0.0.1:9099/metrics")
+          Success opts -> rcoAction opts @?= CliExec (CmdMetrics (Just "http://127.0.0.1:9099/metrics"))
           other -> assertFailure ("Expected Success parsing metrics command, got: " <> show other)
+
+        case parseCtlArgs ["help"] of
+          Success opts -> rcoAction opts @?= CliHelp []
+          other -> assertFailure ("Expected Success parsing help command, got: " <> show other)
+
+        case parseCtlArgs ["help", "coa", "disconnect"] of
+          Success opts -> rcoAction opts @?= CliHelp ["coa", "disconnect"]
+          other -> assertFailure ("Expected Success parsing help coa disconnect, got: " <> show other)
+
+    , testCase "help command lists all commands and renders per-command help" $ do
+        case renderCtlHelp [] of
+          Left err -> assertFailure ("renderCtlHelp [] failed: " <> T.unpack err)
+          Right txt -> do
+            mapM_
+              (\cmd -> assertBool ("Expected command '" <> T.unpack cmd <> "' in help list") (cmd `T.isInfixOf` txt))
+              ["help", "health", "ready", "status", "reload", "reload-tls", "upstream", "session", "coa", "metrics", "raw"]
+
+        case renderCtlHelp ["health"] of
+          Left err -> assertFailure ("renderCtlHelp [\"health\"] failed: " <> T.unpack err)
+          Right txt -> do
+            assertBool "Expected /healthz in health help" ("/healthz" `T.isInfixOf` txt)
+            assertBool "Expected exit code details in health help" ("Exits 0" `T.isInfixOf` txt)
+
+        case renderCtlHelp ["coa", "disconnect"] of
+          Left err -> assertFailure ("renderCtlHelp [\"coa\", \"disconnect\"] failed: " <> T.unpack err)
+          Right txt -> do
+            assertBool "Expected --session option in coa disconnect help" ("--session" `T.isInfixOf` txt)
+            assertBool "Expected --dry-run option in coa disconnect help" ("--dry-run" `T.isInfixOf` txt)
+
+        assertBool "Unknown command in help should return Left" (isLeft (renderCtlHelp ["no-such-command"]))
+
+    , testCase "Every command and subcommand supports --help with detailed descriptions" $ do
+        let cases :: [([String], [T.Text])]
+            cases =
+              [ (["help", "--help"], ["COMMAND", "brief summary"])
+              , (["health", "--help"], ["/healthz", "Exits 0"])
+              , (["ready", "--help"], ["/readyz", "503"])
+              , (["status", "--help"], ["/v1/status", "--watch"])
+              , (["reload", "--help"], ["/v1/reload", "generation"])
+              , (["reload-tls", "--help"], ["/v1/reload-tls", "certificates"])
+              , (["upstream", "--help"], ["drain", "undrain"])
+              , (["upstream", "drain", "--help"], ["UPSTREAM_ID", "drained"])
+              , (["upstream", "undrain", "--help"], ["UPSTREAM_ID", "resumes"])
+              , (["session", "--help"], ["list", "get"])
+              , (["session", "list", "--help"], ["--user", "--limit"])
+              , (["session", "get", "--help"], ["ACCT_SESSION_ID", "404"])
+              , (["coa", "--help"], ["disconnect", "change", "authorize-only"])
+              , (["coa", "disconnect", "--help"], ["--session", "--user", "--dry-run", "--timeout-ms"])
+              , (["coa", "change", "--help"], ["--attr", "--dry-run", "/v1/coa/change"])
+              , (["coa", "authorize-only", "--help"], ["State", "/v1/coa/authorize-only"])
+              , (["metrics", "--help"], ["--metrics-url", "Prometheus"])
+              , (["raw", "--help"], ["METHOD", "PATH", "--body"])
+              ]
+        mapM_
+          ( \(args, needles) ->
+              case parseCtlArgs args of
+                Failure pf -> do
+                  let (msg, code) = renderFailure pf "airdash-ctl"
+                      normalized = T.unwords (T.words (T.pack msg))
+                      helpLines = length (filter ("-h,--help" `T.isInfixOf`) (T.lines (T.pack msg)))
+                  code @?= ExitSuccess
+                  helpLines @?= 1
+                  mapM_
+                    ( \needle ->
+                        assertBool
+                          ("Expected " <> show needle <> " in `" <> unwords args <> "` output:\n" <> msg)
+                          (needle `T.isInfixOf` normalized)
+                    )
+                    needles
+                other ->
+                  assertFailure ("Expected --help failure with ExitSuccess for " <> unwords args <> ", got: " <> show other)
+          )
+          cases
     ]
   where
     isLeft (Left _) = True
