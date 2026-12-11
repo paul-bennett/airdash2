@@ -38,7 +38,7 @@ import System.Environment (setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory, withTempDirectory)
-import System.Process (callProcess, readProcessWithExitCode)
+import System.Process (CreateProcess (..), proc, readCreateProcessWithExitCode, waitForProcess, withCreateProcess)
 import System.Timeout (timeout)
 import Test.Tasty
 import Test.Tasty.Hedgehog (testProperty)
@@ -5810,10 +5810,24 @@ liveIntegrationTests dict =
                 waitUntil 1000 (isServerDraining srv)
                 isServerDraining srv >>= assertEqual "Server must report draining" True
 
-                -- New TCP connections must be refused once shutdown begins
+                -- New TCP connections must be refused once shutdown begins.
+                -- Bind the probe socket to a distinct local ephemeral port first so the kernel
+                -- cannot assign tcpPort itself and trigger RFC 793 TCP Simultaneous Open self-connect.
                 eNewTcp <- try @SomeException $ do
                   aiT <- resolveAddrOne (Sock.defaultHints {addrSocketType = Stream}) "127.0.0.1" (show tcpPort)
-                  bracket (Sock.openSocket aiT) Sock.close $ \s -> Sock.connect s (addrAddress aiT)
+                  aiLocal <- resolveAddrOne (Sock.defaultHints {addrSocketType = Stream}) "127.0.0.1" "0"
+                  let openDistinctProbe 0 = Sock.openSocket aiT
+                      openDistinctProbe n = do
+                        s <- Sock.openSocket aiT
+                        ( do
+                            Sock.bind s (addrAddress aiLocal)
+                            lp <- fromIntegral <$> Sock.socketPort s
+                            if lp == tcpPort
+                              then Sock.close s >> openDistinctProbe (n - 1)
+                              else pure s
+                          )
+                          `onException` Sock.close s
+                  bracket (openDistinctProbe (5 :: Int)) Sock.close $ \s -> Sock.connect s (addrAddress aiT)
                 assertBool "New TCP connection during drain must be refused" (either (const True) (const False) eNewTcp)
 
                 -- All 3 in-flight requests must complete cleanly with Access-Accept + Reply-Message
@@ -9702,3 +9716,20 @@ startSecurityMockRestServer seenPaths = do
                   hugeBody = BL.toStrict (Aeson.encode (UserRecord "huge-body" (Just "pw") Nothing True [] (Map.singleton "Reply-Message" hugeMsg)))
               sendResp "200 OK" hugeBody
             else sendResp "404 Not Found" "{}"
+
+-- | Like 'System.Process.callProcess', but sets @close_fds = True@ so parallel
+-- test subprocesses (@openssl@, @airdash-ctl@, etc.) never inherit open
+-- listening sockets created by other concurrent tests (which lack @SOCK_CLOEXEC@
+-- in @network-3.2@).
+callProcess :: FilePath -> [String] -> IO ()
+callProcess cmd args =
+  withCreateProcess (proc cmd args) {close_fds = True} $ \_ _ _ ph -> do
+    ec <- waitForProcess ph
+    case ec of
+      ExitSuccess -> pure ()
+      ExitFailure r -> ioError (userError (cmd <> " " <> show args <> " failed with exit code " <> show r))
+
+-- | Like 'System.Process.readProcessWithExitCode', with @close_fds = True@.
+readProcessWithExitCode :: FilePath -> [String] -> String -> IO (ExitCode, String, String)
+readProcessWithExitCode cmd args =
+  readCreateProcessWithExitCode (proc cmd args) {close_fds = True}

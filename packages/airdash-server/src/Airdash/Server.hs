@@ -908,16 +908,20 @@ catchSync act handler =
 stopServerWithTimeout :: Int -> AirdashServer -> IO ()
 stopServerWithTimeout drainMs srv = do
   let closeQuietly s = Sock.close s `catchSync` (\_ -> pure ())
+      shutdownAndClose s = do
+        Sock.shutdown s Sock.ShutdownBoth `catchSync` (\_ -> pure ())
+        closeQuietly s
   -- Phase 1: Stop admitting new work before advertising draining state.
   -- Signal listeners to stop accepting (so accept loops exit without backoff
-  -- and idle stream connections begin clean EOF/TLS.bye), close stream
-  -- listening sockets so no new TCP/RadSec connections are accepted (active
-  -- client sockets stay open to drain), cancel UDP recv loops while keeping
-  -- UDP sockets open so in-flight datagram handlers can send replies, and only
-  -- then mark srvDraining = True so isServerDraining strictly implies listeners
-  -- are already closed.
+  -- and idle stream connections begin clean EOF/TLS.bye), shut down and close
+  -- stream listening sockets so no new TCP/RadSec connections are accepted
+  -- (shutdown(SHUT_RDWR) immediately tears down TCP_LISTEN on Linux even if a
+  -- child process inherited the FD; active client sockets stay open to drain),
+  -- cancel UDP recv loops while keeping UDP sockets open so in-flight datagram
+  -- handlers can send replies, and only then mark srvDraining = True so
+  -- isServerDraining strictly implies listeners are already closed.
   atomically (writeTVar (srvListenerStopping srv) True)
-  mapM_ closeQuietly (srvStreamSockets srv)
+  mapM_ shutdownAndClose (srvStreamSockets srv)
   mapM_ uninterruptibleCancel (srvUdpWorkers srv)
   atomically (writeTVar (srvDraining srv) True)
 
