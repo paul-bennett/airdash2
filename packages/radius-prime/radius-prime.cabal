@@ -28,6 +28,7 @@ library
         Network.Radius'.Types
         Network.Radius'.Wire
         Network.Radius'.Extended
+        Network.Radius'.Extensions
         Network.Radius'.NAI
         Network.Radius'.Attribute
         Network.Radius'.Crypto

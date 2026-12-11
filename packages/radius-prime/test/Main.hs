@@ -30,6 +30,7 @@ main =
       , naiTests
       , thCodegenTests
       , rfc9765Tests
+      , rfc8045And9445Tests
       , propertyTests
       ]
 
@@ -819,5 +820,115 @@ rfc9765Tests =
           decFrom10 === Just (Just tag, plain)
           back11 <- evalEither (bridgeResponseTo11 dict secret reqAuth10 tok resp10)
           pktAvps back11 === pktAvps pkt11
+    ]
+
+rfc8045And9445Tests :: TestTree
+rfc8045And9445Tests =
+  testGroup
+    "RFC 8045 (CGNAT) & RFC 9445 (DHCP)"
+    [ testCase "RFC 8045 IP-Port-Limit-Info, IP-Port-Range, and IP-Port-Forwarding-Map round-trip & validation" $ do
+        let basePkt = Packet AccessAccept 7 (Authenticator (BS.replicate 16 0x11)) []
+            v6Ext = BS.pack [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+            v6Int = BS.pack [0xfd, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+            lim = IpPortLimitInfo 2048 (Just IpPortUdpAndTcp)
+            rng = IpPortRange (Just IpPortTcp) 10000 12047 (Just 0x6440000a) (Just 0xc6336401) (Just v6Ext)
+            fwd = IpPortForwardingMap (Just IpPortUdp) 8080 51820 (Just 0xc0a8010a) (Just 0xc6336401) (Just v6Ext) (Just v6Int)
+        pkt1 <- either (assertFailure . show) pure (addIpPortLimitInfo lim basePkt >>= addIpPortRange rng >>= addIpPortForwardingMap fwd)
+        let wire = encodePacket pkt1
+        pkt2 <- either (assertFailure . show) pure (decodePacket wire)
+        getIpPortLimitInfos pkt2 @?= Right [lim]
+        getIpPortRanges pkt2 @?= Right [rng]
+        getIpPortForwardingMaps pkt2 @?= Right [fwd]
+
+        -- Validation errors: start > end, invalid IPv6 length
+        assertBool "start > end must fail" (either (const True) (const False) (encodeIpPortRange rng {iprStart = 20000, iprEnd = 10000}))
+        assertBool "bad IPv6 length must fail" (either (const True) (const False) (encodeIpPortRange rng {iprExtIpv6 = Just "short"}))
+        assertBool "bad fwd IPv6 length must fail" (either (const True) (const False) (encodeIpPortForwardingMap fwd {ipfmIntIpv6 = Just "short"}))
+    , testCase "RFC 9445 DHCPv4-Options & DHCPv6-Options with Long-Extended M-bit fragmentation and validation" $ do
+        let basePkt = Packet AccessAccept 8 (Authenticator (BS.replicate 16 0x22)) []
+            -- > 251 bytes forces RFC 6929 M-bit Long-Extended fragmentation across multiple 245.4 / 245.3 AVPs
+            v4Opts =
+              [ Dhcpv4Option 6 (BS.pack [8, 8, 8, 8, 1, 1, 1, 1])
+              , Dhcpv4Option 43 (BS.replicate 200 0x41)
+              , Dhcpv4Option 121 (BS.replicate 180 0x42)
+              ]
+            v6Opts =
+              [ Dhcpv6Option 23 (BS.replicate 32 0x20)
+              , Dhcpv6Option 24 (BS.replicate 300 0x61)
+              ]
+        pkt1 <- either (assertFailure . show) pure (addDhcpv4Options v4Opts basePkt >>= addDhcpv6Options v6Opts)
+        -- Confirm fragmentation produced >1 AVP per option list
+        let avps245 = filter (\(RawAvp t _) -> t == 245) (pktAvps pkt1)
+        assertBool ("Expected >= 4 fragmented 245.* AVPs, got " <> show (length avps245)) (length avps245 >= 4)
+        let wire = encodePacket pkt1
+        pkt2 <- either (assertFailure . show) pure (decodePacket wire)
+        getDhcpv4Options pkt2 @?= Right [v4Opts]
+        getDhcpv6Options pkt2 @?= Right [v6Opts]
+
+        -- Validation errors: Pad (0), End (255), >255 byte DHCPv4 payload, truncated decode
+        assertBool "DHCPv4 Pad code 0 must fail" (either (const True) (const False) (encodeDhcpv4Options [Dhcpv4Option 0 ""]))
+        assertBool "DHCPv4 End code 255 must fail" (either (const True) (const False) (encodeDhcpv4Options [Dhcpv4Option 255 ""]))
+        assertBool "DHCPv4 >255B payload must fail" (either (const True) (const False) (encodeDhcpv4Options [Dhcpv4Option 43 (BS.replicate 256 0x01)]))
+        assertBool "Truncated DHCPv4 decode must fail" (either (const True) (const False) (decodeDhcpv4Options (BS.pack [6, 8, 1, 2])))
+        assertBool "Truncated DHCPv6 decode must fail" (either (const True) (const False) (decodeDhcpv6Options (BS.pack [0, 23, 0, 16, 1, 2])))
+    , testProperty "RFC 8045 CGNAT TLV wire round-trip" $
+        property $ do
+          let genPortType =
+                Gen.choice
+                  [ pure IpPortUdp
+                  , pure IpPortTcp
+                  , pure IpPortUdpAndTcp
+                  , pure IpPortIcmp
+                  , IpPortOther <$> Gen.word32 (Range.linear 5 255)
+                  ]
+              genIpv6 = Gen.bytes (Range.singleton 16)
+          lim <- IpPortLimitInfo <$> forAll (Gen.word32 Range.constantBounded) <*> forAll (Gen.maybe genPortType)
+          p1 <- forAll (Gen.word16 Range.constantBounded)
+          p2 <- forAll (Gen.word16 Range.constantBounded)
+          let (pStart, pEnd) = if p1 <= p2 then (p1, p2) else (p2, p1)
+          rng <-
+            IpPortRange
+              <$> forAll (Gen.maybe genPortType)
+              <*> pure pStart
+              <*> pure pEnd
+              <*> forAll (Gen.maybe (Gen.word32 Range.constantBounded))
+              <*> forAll (Gen.maybe (Gen.word32 Range.constantBounded))
+              <*> forAll (Gen.maybe genIpv6)
+          fwd <-
+            IpPortForwardingMap
+              <$> forAll (Gen.maybe genPortType)
+              <*> forAll (Gen.word16 Range.constantBounded)
+              <*> forAll (Gen.word16 Range.constantBounded)
+              <*> forAll (Gen.maybe (Gen.word32 Range.constantBounded))
+              <*> forAll (Gen.maybe (Gen.word32 Range.constantBounded))
+              <*> forAll (Gen.maybe genIpv6)
+              <*> forAll (Gen.maybe genIpv6)
+          let pkt0 = Packet AccessAccept 1 (Authenticator (BS.replicate 16 0x33)) []
+          pkt1 <- evalEither (addIpPortLimitInfo lim pkt0 >>= addIpPortRange rng >>= addIpPortForwardingMap fwd)
+          let wire = encodePacket pkt1
+          pkt2 <- evalEither (decodePacket wire)
+          getIpPortLimitInfos pkt2 === Right [lim]
+          getIpPortRanges pkt2 === Right [rng]
+          getIpPortForwardingMaps pkt2 === Right [fwd]
+    , testProperty "RFC 9445 DHCPv4 & DHCPv6 option wire round-trip (including fragmentation)" $
+        property $ do
+          v4Opts <-
+            forAll $
+              Gen.list (Range.linear 0 8) $
+                Dhcpv4Option
+                  <$> Gen.word8 (Range.linear 1 254)
+                  <*> Gen.bytes (Range.linear 0 120)
+          v6Opts <-
+            forAll $
+              Gen.list (Range.linear 0 8) $
+                Dhcpv6Option
+                  <$> Gen.word16 Range.constantBounded
+                  <*> Gen.bytes (Range.linear 0 160)
+          let pkt0 = Packet AccessAccept 2 (Authenticator (BS.replicate 16 0x44)) []
+          pkt1 <- evalEither (addDhcpv4Options v4Opts pkt0 >>= addDhcpv6Options v6Opts)
+          let wire = encodePacket pkt1
+          pkt2 <- evalEither (decodePacket wire)
+          getDhcpv4Options pkt2 === Right [v4Opts]
+          getDhcpv6Options pkt2 === Right [v6Opts]
     ]
 
