@@ -25,6 +25,7 @@ module Airdash.Pipeline
 
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import Data.ByteString qualified as BS
+import Data.Map.Strict (Map)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -106,6 +107,11 @@ data RouteAction
   | RouteReverseCoa
       !(Maybe ClientId) -- ^ explicit target RadSec client ID (@Nothing@ = resolve via @Acct-Session-Id@ affinity)
       !Int -- ^ reverse CoA response timeout in milliseconds
+  | RouteDynAuthProxy
+      !(Map Text TargetId) -- ^ RFC 8559 §3 NAS routing key -> upstream target map
+      !(Maybe TargetId) -- ^ optional fallback target when no NAS key matches
+      !Bool -- ^ healthAware (return Error-Cause 506 when target is Dead/Drained)
+      !Bool -- ^ addProxyState (default True per RFC 8559)
   deriving stock (Show)
 
 -- | Named declarative routing rule pairing a 'Predicate', pre-action
@@ -369,4 +375,16 @@ compileRoutes routes pkt = do
                               setAttrByName dict "Error-Cause" (ValWord32 502) $
                                 Packet nakCode (pktId pkt) reqAuth []
                       pure (DecisionReject (pktAvps nakBase))
+            RouteDynAuthProxy nasTargets mDefaultTarget healthAware addPs -> do
+              dec <- routeDynAuthByNas nasTargets mDefaultTarget healthAware addPs transformed
+              case dec of
+                DecisionMux plan -> do
+                  eResp <- multiplexTo plan
+                  case eResp of
+                    Right respPkt -> pure (DecisionRespond respPkt)
+                    Left err -> do
+                      logEvent LogWarn ("RFC 8559 dynamic authorization proxy error: " <> err) []
+                      incCounter "airdash.dyn_auth_proxy.errors" 1 []
+                      pure (dynAuthNakDecision dict errorCauseProxyProcessingError)
+                other -> pure other
       | otherwise = go dict ctx rs

@@ -7,7 +7,7 @@ import Control.Concurrent (newEmptyMVar, putMVar, readMVar, takeMVar, threadDela
 import Control.Concurrent.Async (Async, async, cancel, mapConcurrently, wait, withAsync)
 import Control.Concurrent.STM
 import Control.Exception (SomeException, bracket, catch, finally, onException, try)
-import Control.Monad (forever, replicateM_, unless, when)
+import Control.Monad (foldM, forever, replicateM_, unless, void, when)
 import Data.Aeson qualified as Aeson
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -9101,6 +9101,295 @@ liveIntegrationTests dict =
             -- Missing client certificate must fail with exit 1
             (ecNoCert, _, _) <- runCtl ["--url", httpsUrl, "--ca-file", caCert, "--server-name", "localhost", "status"]
             ecNoCert @?= ExitFailure 1
+
+    , testCase "Issue #110: RFC 8559 pure CoA/Disconnect target extraction, Error-Cause NAK builders, and routeDynAuthByNas" $ do
+        let dummyAuth = Authenticator (BS.replicate 16 0x55)
+            mkCoa attrs =
+              either (assertFailure . show) pure $
+                foldM (\p (k, v) -> setAttrByName dict k v p) (Packet CoARequest 1 dummyAuth []) attrs
+
+        -- 1. RFC 8559 §3 precedence: Operator-NAS-Identifier > Operator-Name > NAS-Identifier > NAS-IP-Address > NAS-IPv6-Address
+        pAll <-
+          mkCoa
+            [ ("Operator-NAS-Identifier", ValText "op-nas-1")
+            , ("Operator-Name", ValText "1partner.example")
+            , ("NAS-Identifier", ValText "bng-01")
+            , ("NAS-IP-Address", ValIPv4 (IPv4 0xc0000201))
+            , ("NAS-IPv6-Address", ValIPv6 (IPv6 (BS.pack [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])))
+            ]
+        extractDynAuthTargetKeys dict pAll
+          @?= [ DynAuthOperatorNasId "op-nas-1"
+              , DynAuthOperatorName "1partner.example"
+              , DynAuthNasIdentifier "bng-01"
+              , DynAuthNasIpAddress "192.0.2.1"
+              , DynAuthNasIpv6Address "2001:db8::1"
+              ]
+        extractDynAuthTargetKey dict pAll @?= Just (DynAuthOperatorNasId "op-nas-1")
+
+        -- 2. Pure routeDynAuthByNas via runPolicyPure
+        let baseCtx =
+              RequestContext
+                { rcClient = ClientDef (ClientId "c-110") "c" "127.0.0.1" "sec" Nothing False Nothing Nothing
+                , rcPeer = PeerAddr "127.0.0.1" 3799
+                , rcTransport = TransportUDP
+                , rcRole = RoleCoA
+                , rcProtocolVersion = Radius10
+                , rcFipsMode = False
+                }
+            env0 = defaultPureEnv dict baseCtx (read "2026-01-01 00:00:00 UTC")
+            nasMap =
+              Map.fromList
+                [ ("op-nas-1", TargetId "hop2-op")
+                , ("bng-01", TargetId "hop2-bng")
+                ]
+            pol = routeDynAuthByNas nasMap Nothing True True
+
+        -- Matches Operator-NAS-Identifier first (over NAS-Identifier)
+        case fst (runPolicyPure env0 pol pAll) of
+          DecisionMux plan -> do
+            mpTargets plan @?= [TargetId "hop2-op"]
+            mpAddProxyState plan @?= True
+          other -> assertFailure ("Expected DecisionMux to hop2-op, got: " <> show other)
+
+        -- Dead/drained target returns Error-Cause = 506 (Resources Unavailable)
+        let envDead = env0 {peTargetHealth = Map.singleton (TargetId "hop2-op") TargetDead}
+        case fst (runPolicyPure envDead pol pAll) of
+          DecisionReject avps ->
+            getAttrByName dict "Error-Cause" (Packet CoANak 1 dummyAuth avps) @?= Right (Just (ValWord32 errorCauseResourcesUnavailable))
+          other -> assertFailure ("Expected DecisionReject 506 for dead target, got: " <> show other)
+
+        -- Unknown NAS returns Error-Cause = 503 (Session Context Not Found)
+        pUnknown <- mkCoa [("NAS-Identifier", ValText "unknown-bng")]
+        case fst (runPolicyPure env0 pol pUnknown) of
+          DecisionReject avps ->
+            getAttrByName dict "Error-Cause" (Packet CoANak 1 dummyAuth avps) @?= Right (Just (ValWord32 errorCauseSessionNotFound))
+          other -> assertFailure ("Expected DecisionReject 503 for unknown target, got: " <> show other)
+
+        -- Fallback to default_target when configured
+        let polDefault = routeDynAuthByNas nasMap (Just (TargetId "hop2-default")) True True
+        case fst (runPolicyPure env0 polDefault pUnknown) of
+          DecisionMux plan -> mpTargets plan @?= [TargetId "hop2-default"]
+          other -> assertFailure ("Expected DecisionMux to hop2-default, got: " <> show other)
+
+        -- Non-CoA/Disconnect packet is dropped
+        let accessPkt = Packet AccessRequest 2 dummyAuth []
+        case fst (runPolicyPure env0 pol accessPkt) of
+          DecisionDrop _ -> pure ()
+          other -> assertFailure ("Expected DecisionDrop for AccessRequest, got: " <> show other)
+
+    , testCase "Issue #111 (#21): RFC 8559 YAML dyn_auth_proxy config and live 2-hop CoA/Disconnect proxy chain" $ do
+        -- 1. YAML parsing & validation
+        let badYaml =
+              BS8.unlines
+                [ "listeners:"
+                , "  - name: coa"
+                , "    host: 127.0.0.1"
+                , "    port: 0"
+                , "    transport: udp"
+                , "    role: coa"
+                , "clients: []"
+                , "upstreams: []"
+                , "routes:"
+                , "  - name: bad-dyn-auth"
+                , "    action:"
+                , "      type: dyn_auth_proxy"
+                , "      nas_targets:"
+                , "        bng-1: missing-upstream"
+                ]
+        case parseConfigYaml badYaml >>= validateConfig of
+          Left err -> assertBool ("Expected unknown upstream error, got: " <> T.unpack err) ("unknown upstream" `T.isInfixOf` err)
+          Right _ -> assertFailure "Expected dyn_auth_proxy referencing unknown upstream to fail validation"
+
+        -- 2. Live 2-hop CoA/Disconnect proxy chain: Client -> Hop1 (Operator-NAS-Identifier) -> Hop2 (NAS-Identifier) -> Mock NAS
+        let secCliHop1 = SharedSecret "sec-cli-hop1-111"
+            secHop1Hop2 = SharedSecret "sec-hop1-hop2-111"
+            secHop2Nas = SharedSecret "sec-hop2-nas-111"
+        seenProxyStates <- newTVarIO (0 :: Int)
+        -- Start mock NAS UDP CoA/DM receiver
+        nasSock <- Sock.socket Sock.AF_INET Sock.Datagram Sock.defaultProtocol
+        Sock.bind nasSock (Sock.SockAddrInet 0 (Sock.tupleToHostAddress (127, 0, 0, 1)))
+        nasPort <- fromIntegral <$> Sock.socketPort nasSock
+        nasWorker <- async $ forever $ do
+          (raw, peerSa) <- SB.recvFrom nasSock 4096
+          case decodePacket raw of
+            Left _ -> pure ()
+            Right req -> do
+              let psCount = length [a | a <- pktAvps req, avpType a == 33]
+              atomically (writeTVar seenProxyStates psCount)
+              let respCode =
+                    case pktCode req of
+                      CoARequest -> CoAAck
+                      DisconnectRequest -> DisconnectNak
+                      _ -> CoANak
+                  extraAvps =
+                    if respCode == DisconnectNak
+                      then dynAuthNakAvps dict errorCauseSessionNotFound
+                      else []
+                  psEcho = [a | a <- pktAvps req, avpType a == 33]
+                  resp = finalizeResponse dict secHop2Nas (pktAuthenticator req) True (Packet respCode (pktId req) (pktAuthenticator req) (extraAvps <> psEcho))
+              void (SB.sendAllTo nasSock (encodePacket resp) peerSa)
+
+        -- Also allocate a closed UDP port to test 509 Proxy Processing Error on timeout
+        deadSock <- Sock.socket Sock.AF_INET Sock.Datagram Sock.defaultProtocol
+        Sock.bind deadSock (Sock.SockAddrInet 0 (Sock.tupleToHostAddress (127, 0, 0, 1)))
+        deadPort <- (fromIntegral :: Sock.PortNumber -> Int) <$> Sock.socketPort deadSock
+        Sock.close deadSock
+
+        let hop2Cfg =
+              AirdashConfig
+                { cfgDictionaries = []
+                , cfgListeners = [ListenerConfig "coa-hop2" "127.0.0.1" 0 TransportUDP RoleCoA Nothing Nothing Nothing]
+                , cfgClients = [ClientDef (ClientId "hop1") "Hop 1" "127.0.0.1" secHop1Hop2 Nothing False Nothing Nothing]
+                , cfgUpstreams =
+                    [ UpstreamDef
+                        { udId = TargetId "mock-nas"
+                        , udHost = "127.0.0.1"
+                        , udPort = nasPort
+                        , udTransport = TransportUDP
+                        , udSecret = Just secHop2Nas
+                        , udTimeoutMs = 2000
+                        , udRetries = 0
+                        , udMinPoolSize = 1
+                        , udMaxPoolSize = 2
+                        , udTls = Nothing
+                        , udStatusServerProbe = defaultHealthCheckConfig
+                        , udRetransmit = Nothing
+                        , udMaxPacketLength = Nothing
+                        , udReverseCoa = False
+                        }
+                    ]
+                , cfgBackends = []
+                , cfgRoutes =
+                    [ RouteConfig
+                        "hop2-dyn-auth"
+                        (RouteMatchConfig Nothing Nothing Nothing Nothing [] Map.empty)
+                        []
+                        (ActionDynAuthProxy (DynAuthProxyActionConfig (Map.singleton "bng-edge-01" (TargetId "mock-nas")) Nothing True True))
+                    ]
+                , cfgDedup = defaultDedupConfig
+                , cfgStatePin = defaultStatePinConfig
+                , cfgSecurity = defaultSecurityConfig {secRequireMessageAuthenticator = False, secCoaReplayWindowSec = 0}
+                , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                , cfgAdmin = Nothing
+                , cfgSessions = defaultSessionConfig
+                }
+        Right hop2Srv <- runServerFromConfig hop2Cfg
+        let hop2Port = Map.findWithDefault 0 "coa-hop2" (serverBoundPorts hop2Srv)
+            hop1Yaml =
+              BS8.unlines
+                [ "listeners:"
+                , "  - name: coa-hop1"
+                , "    host: 127.0.0.1"
+                , "    port: 0"
+                , "    transport: udp"
+                , "    role: coa"
+                , "clients:"
+                , "  - id: origin-cli"
+                , "    name: Origin"
+                , "    cidr: 127.0.0.1/32"
+                , "    secret: sec-cli-hop1-111"
+                , "upstreams:"
+                , "  - id: hop2"
+                , "    host: 127.0.0.1"
+                , "    port: " <> BS8.pack (show hop2Port)
+                , "    transport: udp"
+                , "    secret: sec-hop1-hop2-111"
+                , "    timeout_ms: 2000"
+                , "    retries: 0"
+                , "  - id: drained-hop"
+                , "    host: 127.0.0.1"
+                , "    port: " <> BS8.pack (show hop2Port)
+                , "    transport: udp"
+                , "    secret: sec-hop1-hop2-111"
+                , "    timeout_ms: 500"
+                , "    retries: 0"
+                , "  - id: dead-hop"
+                , "    host: 127.0.0.1"
+                , "    port: " <> BS8.pack (show deadPort)
+                , "    transport: udp"
+                , "    secret: sec-hop1-hop2-111"
+                , "    timeout_ms: 150"
+                , "    retries: 0"
+                , "routes:"
+                , "  - name: hop1-dyn-auth"
+                , "    action:"
+                , "      type: dyn_auth_proxy"
+                , "      nas_targets:"
+                , "        op-nas-edge: hop2"
+                , "        op-nas-drained: drained-hop"
+                , "        op-nas-dead: dead-hop"
+                , "      health_aware: true"
+                , "      proxy_state: true"
+                , "security:"
+                , "  require_message_authenticator: false"
+                , "  coa_replay_window_sec: 0"
+                , "admin:"
+                , "  listen: 127.0.0.1:0"
+                ]
+        hop1Cfg <- either (assertFailure . T.unpack) pure (parseConfigYaml hop1Yaml >>= (\c -> validateConfig c >> Right c))
+        Right hop1Srv <- runServerFromConfig hop1Cfg
+        let hop1Port = Map.findWithDefault 0 "coa-hop1" (serverBoundPorts hop1Srv)
+            hop1Target = ClientTarget "127.0.0.1" hop1Port secCliHop1 TransportUDP Nothing
+        ( do
+            -- Administratively drain "drained-hop" via Admin API so health_aware returns 506
+            adminPort <- maybe (assertFailure "Expected admin port on hop1") pure (serverAdminPort hop1Srv)
+            (ecDrain, _, errDrain) <- readProcessWithExitCode "airdash-ctl" ["--url", "http://127.0.0.1:" <> show adminPort, "upstream", "drain", "drained-hop"] ""
+            assertEqual ("Expected drain exit 0, stderr: " <> errDrain) ExitSuccess ecDrain
+
+            -- (a) 2-hop CoA-Request -> CoA-ACK, verifying both hops added Proxy-State and stripped them on return
+            resAck <-
+              sendClientRequest dict hop1Target (singleShotPolicy 2000) (Just 10) True CoARequest
+                [ ("Operator-NAS-Identifier", "op-nas-edge")
+                , ("NAS-Identifier", "bng-edge-01")
+                , ("Proxy-State", "0x636c6931")
+                ]
+                (\_ _ -> pure ())
+                >>= either (assertFailure . T.unpack) pure
+            pktCode (cerResponse resAck) @?= CoAAck
+            -- Mock NAS must have seen 3 Proxy-State AVPs (client + hop1 + hop2)
+            readTVarIO seenProxyStates >>= assertEqual "Expected 3 Proxy-State AVPs at NAS (client + 2 proxy hops)" 3
+            -- Client must see only its own Proxy-State echoed back
+            length [a | a <- pktAvps (cerResponse resAck), avpType a == 33] @?= 1
+
+            -- (b) 2-hop Disconnect-Request -> Disconnect-NAK (503) propagated from NAS back through both hops
+            resDmNak <-
+              sendClientRequest dict hop1Target (singleShotPolicy 2000) (Just 11) True DisconnectRequest
+                [ ("Operator-NAS-Identifier", "op-nas-edge")
+                , ("NAS-Identifier", "bng-edge-01")
+                ]
+                (\_ _ -> pure ())
+                >>= either (assertFailure . T.unpack) pure
+            pktCode (cerResponse resDmNak) @?= DisconnectNak
+            getAttrByName dict "Error-Cause" (cerResponse resDmNak) @?= Right (Just (ValWord32 503))
+
+            -- (c) Unroutable CoA-Request -> CoA-NAK with Error-Cause = 503 (Session Context Not Found)
+            res503 <-
+              sendClientRequest dict hop1Target (singleShotPolicy 2000) (Just 12) True CoARequest
+                [("Operator-NAS-Identifier", "op-nas-unknown")]
+                (\_ _ -> pure ())
+                >>= either (assertFailure . T.unpack) pure
+            pktCode (cerResponse res503) @?= CoANak
+            getAttrByName dict "Error-Cause" (cerResponse res503) @?= Right (Just (ValWord32 503))
+
+            -- (d) Drained upstream -> CoA-NAK with Error-Cause = 506 (Resources Unavailable)
+            res506 <-
+              sendClientRequest dict hop1Target (singleShotPolicy 2000) (Just 13) True CoARequest
+                [("Operator-NAS-Identifier", "op-nas-drained")]
+                (\_ _ -> pure ())
+                >>= either (assertFailure . T.unpack) pure
+            pktCode (cerResponse res506) @?= CoANak
+            getAttrByName dict "Error-Cause" (cerResponse res506) @?= Right (Just (ValWord32 506))
+
+            -- (e) Unreachable upstream timeout -> CoA-NAK with Error-Cause = 509 (Proxy Processing Error)
+            res509 <-
+              sendClientRequest dict hop1Target (singleShotPolicy 2000) (Just 14) True CoARequest
+                [("Operator-NAS-Identifier", "op-nas-dead")]
+                (\_ _ -> pure ())
+                >>= either (assertFailure . T.unpack) pure
+            pktCode (cerResponse res509) @?= CoANak
+            getAttrByName dict "Error-Cause" (cerResponse res509) @?= Right (Just (ValWord32 509))
+          )
+          `finally` (stopServer hop1Srv >> stopServer hop2Srv >> cancel nasWorker >> Sock.close nasSock)
     ]
   where
     sendUdpOnceMaybe _ port wire =

@@ -21,6 +21,7 @@ module Airdash.Config
   , ForwardActionConfig (..)
   , LoadBalanceStrategyConfig (..)
   , LoadBalanceActionConfig (..)
+  , DynAuthProxyActionConfig (..)
   , RouteActionConfig (..)
   , ResponsePolicyConfig (..)
   , AttrMergeConfig (..)
@@ -383,6 +384,20 @@ data LoadBalanceActionConfig = LoadBalanceActionConfig
   }
   deriving stock (Eq, Show)
 
+-- | YAML parameters for an RFC 8559 @type: dyn_auth_proxy@ CoA\/Disconnect proxy route action.
+data DynAuthProxyActionConfig = DynAuthProxyActionConfig
+  { dapacNasTargets :: !(Map Text TargetId)
+  -- ^ Map from RFC 8559 §3 NAS routing key (@Operator-NAS-Identifier@, @Operator-Name@,
+  -- @NAS-Identifier@, @NAS-IP-Address@, or @NAS-IPv6-Address@) to upstream 't:TargetId'.
+  , dapacDefaultTarget :: !(Maybe TargetId)
+  -- ^ Optional fallback upstream 't:TargetId' when no NAS routing key matches.
+  , dapacHealthAware :: !Bool
+  -- ^ When @True@ (default), return RFC 8559 @Error-Cause = 506@ if the target is dead or drained.
+  , dapacAddProxyState :: !Bool
+  -- ^ When @True@ (default), append a @Proxy-State@ hop tag per RFC 8559.
+  }
+  deriving stock (Eq, Show)
+
 -- | YAML representation of a terminal route action.
 data RouteActionConfig
   = ActionAccept ![AttrMutation]
@@ -392,6 +407,7 @@ data RouteActionConfig
   | ActionForward !ForwardActionConfig
   | ActionLoadBalance !LoadBalanceActionConfig
   | ActionReverseCoa !(Maybe ClientId) !Int
+  | ActionDynAuthProxy !DynAuthProxyActionConfig
   deriving stock (Eq, Show)
 
 instance FromJSON RouteActionConfig where
@@ -445,6 +461,14 @@ instance FromJSON RouteActionConfig where
         ActionReverseCoa
           <$> o .:? "client_id"
           <*> o .:? "timeout_ms" .!= 3000
+      "dyn_auth_proxy" ->
+        ActionDynAuthProxy
+          <$> ( DynAuthProxyActionConfig
+                  <$> o .:? "nas_targets" .!= Map.empty
+                  <*> o .:? "default_target"
+                  <*> o .:? "health_aware" .!= True
+                  <*> o .:? "proxy_state" .!= True
+              )
       other -> fail ("Unknown route action type: " <> T.unpack other)
 
 -- | Named YAML route entry pairing match criteria, pre-action transforms, and a route action.
@@ -1064,6 +1088,13 @@ validateConfig cfg = do
                       Left ("Route " <> rcName route <> " reverse_coa target client '" <> unClientId cid <> "' does not have reverse_coa: true")
                   | otherwise -> Right ()
           | otherwise -> Right ()
+        ActionDynAuthProxy dapac ->
+          let allTargets = Map.elems (dapacNasTargets dapac) <> maybe [] (: []) (dapacDefaultTarget dapac)
+           in if null allTargets
+                then Left ("Route " <> rcName route <> " dyn_auth_proxy must define nas_targets or default_target")
+                else case filter (`notElem` knownTargets) allTargets of
+                  (bad : _) -> Left ("Route " <> rcName route <> " dyn_auth_proxy references unknown upstream: " <> unTargetId bad)
+                  [] -> validateNoPlaintextFallback (rcName route) allTargets
 
     validateNoPlaintextFallback rName targetIds
       | not (secForbidPlaintextFallback (cfgSecurity cfg)) = Right ()
@@ -1412,6 +1443,12 @@ toRouteAction (ActionLoadBalance lbac) =
         (lbacUseStatePinning lbac)
         (lbacAddProxyState lbac)
 toRouteAction (ActionReverseCoa mCid timeoutMs) = RouteReverseCoa mCid timeoutMs
+toRouteAction (ActionDynAuthProxy dapac) =
+  RouteDynAuthProxy
+    (dapacNasTargets dapac)
+    (dapacDefaultTarget dapac)
+    (dapacHealthAware dapac)
+    (dapacAddProxyState dapac)
 
 -- Atomic TVar hot-reload ConfigStore
 

@@ -52,6 +52,18 @@ module Airdash.Policy
   , routeConsistentHash
   , routeWeighted
 
+    -- * RFC 8559 Dynamic Authorization Proxying Combinators
+  , DynAuthTargetKey (..)
+  , dynAuthTargetKeyText
+  , extractDynAuthTargetKeys
+  , extractDynAuthTargetKey
+  , errorCauseSessionNotFound
+  , errorCauseResourcesUnavailable
+  , errorCauseProxyProcessingError
+  , dynAuthNakAvps
+  , dynAuthNakDecision
+  , routeDynAuthByNas
+
     -- * Built-In Pure End-Server Authentication Policy
   , authenticateLocally
 
@@ -73,15 +85,16 @@ import Data.Kind (Type)
 import Data.List (sortBy)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (catMaybes, listToMaybe)
 import Data.Ord (Down (..), comparing)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time (UTCTime)
-import Data.Word (Word16, Word64, Word8)
+import Data.Word (Word16, Word32, Word64, Word8)
 import Network.ProtoDict.Compile (lookupByName)
 import Network.ProtoDict.Types (AttrDef (..), AttrFlags (..), AttrOid (..), Dictionary, EncryptMethod (..))
-import Network.Radius'.Attribute (getAttrByName, parseAttrValueText, setAttrByName)
+import Network.Radius'.Attribute (formatAttrValue, getAttrByName, parseAttrValueText, setAttrByName)
 import Network.Radius'.Auth
   ( extractPapPassword
   , extractPapPasswordRadius11
@@ -774,3 +787,152 @@ runPolicyPureWith runExt env policy pkt = go (peChallengePins env) emptyPureTrac
           go pins tr {ptBackendLookups = (bid, key) : ptBackendLookups tr} (k (peQueryAttrs env bid key params))
         LiftExt e ->
           go pins tr (k (runExt e))
+
+-- ============================================================================
+-- RFC 8559 — Dynamic Authorization Proxying in RADIUS
+-- ============================================================================
+
+-- | Target routing key extracted from a @CoA-Request@ or @Disconnect-Request@
+-- per RFC 8559 §3 precedence order.
+data DynAuthTargetKey
+  = DynAuthOperatorNasId !Text
+  -- ^ @Operator-NAS-Identifier@ (Short Extended @241.8@, highest precedence).
+  | DynAuthOperatorName !Text
+  -- ^ @Operator-Name@ (Attr @126@).
+  | DynAuthNasIdentifier !Text
+  -- ^ @NAS-Identifier@ (Attr @32@).
+  | DynAuthNasIpAddress !Text
+  -- ^ @NAS-IP-Address@ (Attr @4@, formatted as dotted-quad IPv4 text).
+  | DynAuthNasIpv6Address !Text
+  -- ^ @NAS-IPv6-Address@ (Attr @95@, formatted as canonical IPv6 text).
+  deriving stock (Eq, Ord, Show)
+
+-- | Return the raw textual lookup key of a 't:DynAuthTargetKey'.
+dynAuthTargetKeyText :: DynAuthTargetKey -> Text
+dynAuthTargetKeyText (DynAuthOperatorNasId t) = t
+dynAuthTargetKeyText (DynAuthOperatorName t) = t
+dynAuthTargetKeyText (DynAuthNasIdentifier t) = t
+dynAuthTargetKeyText (DynAuthNasIpAddress t) = t
+dynAuthTargetKeyText (DynAuthNasIpv6Address t) = t
+
+-- | Extract all present RFC 8559 §3 routing keys from a RADIUS packet in strict
+-- precedence order:
+--
+--   1. @Operator-NAS-Identifier@ (@241.8@)
+--   2. @Operator-Name@ (@126@)
+--   3. @NAS-Identifier@ (@32@)
+--   4. @NAS-IP-Address@ (@4@)
+--   5. @NAS-IPv6-Address@ (@95@)
+extractDynAuthTargetKeys :: Dictionary -> Packet -> [DynAuthTargetKey]
+extractDynAuthTargetKeys dict pkt =
+  catMaybes
+    [ DynAuthOperatorNasId <$> getTextAttr "Operator-NAS-Identifier"
+    , DynAuthOperatorName <$> getTextAttr "Operator-Name"
+    , DynAuthNasIdentifier <$> getTextAttr "NAS-Identifier"
+    , DynAuthNasIpAddress <$> getTextAttr "NAS-IP-Address"
+    , DynAuthNasIpv6Address <$> getTextAttr "NAS-IPv6-Address"
+    ]
+  where
+    getTextAttr name =
+      case getAttrByName dict name pkt of
+        Right (Just av) ->
+          let txt = T.strip (formatAttrValue dict name av)
+           in if T.null txt then Nothing else Just txt
+        _ -> Nothing
+
+-- | Extract the single highest-precedence RFC 8559 §3 routing key, if any.
+extractDynAuthTargetKey :: Dictionary -> Packet -> Maybe DynAuthTargetKey
+extractDynAuthTargetKey dict = listToMaybe . extractDynAuthTargetKeys dict
+
+-- | RFC 5176 / RFC 8559 @Error-Cause@ value @503@ (@Session Context Not Found@).
+errorCauseSessionNotFound :: Word32
+errorCauseSessionNotFound = 503
+
+-- | RFC 5176 / RFC 8559 @Error-Cause@ value @506@ (@Resources Unavailable@).
+errorCauseResourcesUnavailable :: Word32
+errorCauseResourcesUnavailable = 506
+
+-- | RFC 8559 §4 @Error-Cause@ value @509@ (@Proxy Processing Error@).
+errorCauseProxyProcessingError :: Word32
+errorCauseProxyProcessingError = 509
+
+-- | Build the raw AVP list containing RFC 5176 / RFC 8559 @Error-Cause@ (Attr 101).
+dynAuthNakAvps :: Dictionary -> Word32 -> [RawAvp]
+dynAuthNakAvps dict cause =
+  let dummy = Packet CoANak 0 (Authenticator (BS.replicate 16 0)) []
+   in case setAttrByName dict "Error-Cause" (ValWord32 cause) dummy of
+        Right p -> pktAvps p
+        Left _ ->
+          [ RawAvp
+              101
+              ( BS.pack
+                  [ fromIntegral (cause `shiftR` 24)
+                  , fromIntegral (cause `shiftR` 16)
+                  , fromIntegral (cause `shiftR` 8)
+                  , fromIntegral cause
+                  ]
+              )
+          ]
+
+-- | Build a 'DecisionReject' carrying an RFC 8559 @Error-Cause@ attribute.
+-- 'Airdash.Mux.realizeDecision' maps 'DecisionReject' to @CoA-NAK@ for
+-- @CoA-Request@ and @Disconnect-NAK@ for @Disconnect-Request@ while echoing
+-- inbound @Proxy-State@.
+dynAuthNakDecision :: Dictionary -> Word32 -> PacketDecision
+dynAuthNakDecision dict cause = DecisionReject (dynAuthNakAvps dict cause)
+
+-- | Pure RFC 8559 Dynamic Authorization proxy routing combinator.
+--
+-- Evaluates candidate target keys in RFC 8559 §3 precedence order against
+-- @nasTargets@ (falling back to @mDefaultTarget@):
+--
+--   * Non-@CoA-Request@ \/ non-@Disconnect-Request@ packets are dropped.
+--   * If no target matches, returns 'dynAuthNakDecision' with @503@
+--     (@Session Context Not Found@).
+--   * If @healthAware@ is @True@ and the matched target is 'TargetDead'
+--     (including administratively drained upstreams), returns 'dynAuthNakDecision'
+--     with @506@ (@Resources Unavailable@).
+--   * Otherwise emits a single-target 'DecisionMux' with 'mpAddProxyState'
+--     controlled by @addProxyState@.
+routeDynAuthByNas ::
+  Map Text TargetId ->
+  Maybe TargetId ->
+  Bool ->
+  Bool ->
+  PolicyExt ext
+routeDynAuthByNas nasTargets mDefaultTarget healthAware addProxyState pkt
+  | pktCode pkt /= CoARequest && pktCode pkt /= DisconnectRequest =
+      pure (DecisionDrop "dyn_auth_proxy only accepts CoA-Request or Disconnect-Request")
+  | otherwise = do
+      dict <- getDictionary
+      let keys = extractDynAuthTargetKeys dict pkt
+          matched =
+            case [ (k, tid) | k <- keys, Just tid <- [Map.lookup (dynAuthTargetKeyText k) nasTargets] ] of
+              ((k, tid) : _) -> Just (Just k, tid)
+              [] -> fmap (Nothing,) mDefaultTarget
+      case matched of
+        Nothing -> do
+          logEvent LogWarn "RFC 8559 dynamic authorization target not found" []
+          incCounter "airdash.dyn_auth_proxy.unroutable" 1 []
+          pure (dynAuthNakDecision dict errorCauseSessionNotFound)
+        Just (mKey, tid) -> do
+          maybe (pure ()) (\k -> addSpanAttr "airdash.dyn_auth.target_key" (dynAuthTargetKeyText k)) mKey
+          addSpanAttr "airdash.dyn_auth.target" (unTargetId tid)
+          health <- if healthAware then queryTargetHealth tid else pure TargetHealthy
+          if health == TargetDead
+            then do
+              logEvent LogWarn ("RFC 8559 target unavailable/drained: " <> unTargetId tid) []
+              incCounter "airdash.dyn_auth_proxy.unavailable" 1 [("target", unTargetId tid)]
+              pure (dynAuthNakDecision dict errorCauseResourcesUnavailable)
+            else
+              pure $
+                DecisionMux
+                  MuxPlan
+                    { mpTargets = [tid]
+                    , mpResponsePolicy = PrimaryOnly tid
+                    , mpPostDecision = CancelRemaining
+                    , mpRequestPacket = pkt
+                    , mpStripDecoration = False
+                    , mpUseStatePinning = False
+                    , mpAddProxyState = addProxyState
+                    }
