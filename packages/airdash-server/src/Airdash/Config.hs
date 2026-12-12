@@ -30,6 +30,8 @@ module Airdash.Config
   , StatePinConfig (..)
   , defaultDedupConfig
   , defaultStatePinConfig
+  , DetailWalConfig (..)
+  , defaultDetailWalConfig
   , loadConfigFile
   , parseConfigYaml
   , parseConfigYamlWithSecrets
@@ -77,6 +79,7 @@ import Network.ProtoDict
 import Network.Radius'.Types (IPv4 (..), PacketCode (..), SharedSecret (..), ipv6ToWord64Pair, parseIPv4, parseIPv6, word8ToCode)
 import Network.Radius'.Wire (maxPacketLength, maxStreamPacketLength)
 import System.Environment (lookupEnv)
+import Airdash.Accounting.Detail (DetailWalConfig (..), defaultDetailWalConfig)
 import Airdash.Admin (isLoopbackHost)
 import Airdash.Auth.Backend
 import Airdash.Pipeline
@@ -130,6 +133,8 @@ data AirdashConfig = AirdashConfig
   -- ^ Optional Admin \/ Control HTTP(S) API listener configuration (#141).
   , cfgSessions :: !SessionConfig
   -- ^ Optional live RFC 5176 accounting session tracking configuration (#13 \/ #115).
+  , cfgDetailWal :: !DetailWalConfig
+  -- ^ Optional durable disk-backed RFC 2866 accounting WAL configuration (#14).
   }
   deriving stock (Eq)
 
@@ -159,6 +164,8 @@ instance Show AirdashConfig where
       <> show (cfgAdmin cfg)
       <> ", cfgSessions = "
       <> show (cfgSessions cfg)
+      <> ", cfgDetailWal = "
+      <> show (cfgDetailWal cfg)
       <> "}"
 
 instance FromJSON AirdashConfig where
@@ -181,6 +188,7 @@ instance FromJSON AirdashConfig where
       <*> o .:? "telemetry" .!= defaultTelemetryConfig
       <*> o .:? "admin"
       <*> o .:? "sessions" .!= defaultSessionConfig
+      <*> o .:? "detail_wal" .!= defaultDetailWalConfig
 
 -- | Inbound RADIUS listener binding (UDP, TCP, or RadSec) and protocol role.
 --
@@ -408,6 +416,7 @@ data RouteActionConfig
   | ActionLoadBalance !LoadBalanceActionConfig
   | ActionReverseCoa !(Maybe ClientId) !Int
   | ActionDynAuthProxy !DynAuthProxyActionConfig
+  | ActionAcctSpool !TargetId !AcctSpoolMode !Bool
   deriving stock (Eq, Show)
 
 instance FromJSON RouteActionConfig where
@@ -469,6 +478,16 @@ instance FromJSON RouteActionConfig where
                   <*> o .:? "health_aware" .!= True
                   <*> o .:? "proxy_state" .!= True
               )
+      "acct_spool" -> do
+        tid <- o .: "target"
+        modeTxt <- o .:? "mode" .!= ("fallback" :: Text)
+        mode <-
+          case T.toLower modeTxt of
+            "spool" -> pure SpoolImmediate
+            "fallback" -> pure SpoolFallback
+            bad -> fail ("Unknown acct_spool mode: " <> T.unpack bad <> " (expected spool or fallback)")
+        addPs <- o .:? "proxy_state" .!= True
+        pure (ActionAcctSpool tid mode addPs)
       other -> fail ("Unknown route action type: " <> T.unpack other)
 
 -- | Named YAML route entry pairing match criteria, pre-action transforms, and a route action.
@@ -727,6 +746,7 @@ validateConfig cfg = do
   validateStatePin (cfgStatePin cfg)
   validateAdmin (cfgAdmin cfg)
   validateSessions (cfgSessions cfg)
+  validateDetailWal (cfgDetailWal cfg)
   where
     checkUnique :: Text -> [Text] -> Either Text ()
     checkUnique kind = go Set.empty
@@ -873,6 +893,14 @@ validateConfig cfg = do
       | scShards sc < 1 = Left "sessions.shards must be >= 1"
       | scTtlSeconds sc < 1 = Left "sessions.ttl_seconds must be >= 1"
       | scMaxEntriesPerShard sc < 1 = Left "sessions.max_entries_per_shard must be >= 1"
+      | otherwise = Right ()
+
+    validateDetailWal dwc
+      | not (dwcEnabled dwc) = Right ()
+      | null (dwcDir dwc) = Left "detail_wal.dir must not be empty when detail_wal.enabled is true"
+      | dwcMaxSegmentBytes dwc <= 0 = Left "detail_wal.max_segment_bytes must be > 0"
+      | dwcMaxDiskBytes dwc <= 0 = Left "detail_wal.max_disk_bytes must be > 0"
+      | dwcReplayIntervalMs dwc <= 0 = Left "detail_wal.replay_interval_ms must be > 0"
       | otherwise = Right ()
 
     validateSecurityConfig sc
@@ -1095,6 +1123,12 @@ validateConfig cfg = do
                 else case filter (`notElem` knownTargets) allTargets of
                   (bad : _) -> Left ("Route " <> rcName route <> " dyn_auth_proxy references unknown upstream: " <> unTargetId bad)
                   [] -> validateNoPlaintextFallback (rcName route) allTargets
+        ActionAcctSpool tid _ _
+          | not (dwcEnabled (cfgDetailWal cfg)) ->
+              Left ("Route " <> rcName route <> " uses acct_spool but detail_wal.enabled is false")
+          | tid `notElem` knownTargets ->
+              Left ("Route " <> rcName route <> " acct_spool references unknown upstream: " <> unTargetId tid)
+          | otherwise -> Right ()
 
     validateNoPlaintextFallback rName targetIds
       | not (secForbidPlaintextFallback (cfgSecurity cfg)) = Right ()
@@ -1449,6 +1483,7 @@ toRouteAction (ActionDynAuthProxy dapac) =
     (dapacDefaultTarget dapac)
     (dapacHealthAware dapac)
     (dapacAddProxyState dapac)
+toRouteAction (ActionAcctSpool tid mode addPs) = RouteAcctSpool tid mode addPs
 
 -- Atomic TVar hot-reload ConfigStore
 

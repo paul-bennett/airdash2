@@ -21,6 +21,7 @@ module Airdash.Mux
   , newMuxRuntime
   , setMuxSecurity
   , setMuxClients
+  , setMuxSpoolAccounting
   , executeMux
   , runPolicyIO
   , runPolicyIOWith
@@ -218,6 +219,8 @@ data MuxRuntime = MuxRuntime
   , mrSecurity :: !(TVar SecurityConfig)
   , mrReverseCoa :: !ReverseCoaRegistry
   , mrClients :: !(TVar (Map ClientId ClientDef))
+  , mrSpoolAccounting :: !(TVar (TargetId -> Packet -> IO (Either Text ())))
+  -- ^ Callback persisting an @Accounting-Request@ into the optional durable WAL.
   }
 
 -- | Construct a 't:MuxRuntime' with a fresh random instance tag and default security settings.
@@ -234,6 +237,7 @@ newMuxRuntime poolMgr health pinCache tel = do
   secVar <- newTVarIO defaultSecurityConfig
   revReg <- newReverseCoaRegistry
   clientsVar <- newTVarIO Map.empty
+  spoolVar <- newTVarIO (\_ _ -> pure (Left "Durable accounting WAL (detail_wal) is not enabled"))
   pure
     MuxRuntime
       { mrPoolMgr = poolMgr
@@ -245,6 +249,7 @@ newMuxRuntime poolMgr health pinCache tel = do
       , mrSecurity = secVar
       , mrReverseCoa = revReg
       , mrClients = clientsVar
+      , mrSpoolAccounting = spoolVar
       }
 
 -- | Atomically update the active 't:SecurityConfig' used during response realization and upstream checks.
@@ -254,6 +259,10 @@ setMuxSecurity mr sc = atomically (writeTVar (mrSecurity mr) sc)
 -- | Atomically update the active client map used to authenticate reverse CoA targets.
 setMuxClients :: MuxRuntime -> [ClientDef] -> IO ()
 setMuxClients mr cs = atomically (writeTVar (mrClients mr) (Map.fromList [(cdId c, c) | c <- cs]))
+
+-- | Atomically install the durable accounting WAL spool callback.
+setMuxSpoolAccounting :: MuxRuntime -> (TargetId -> Packet -> IO (Either Text ())) -> IO ()
+setMuxSpoolAccounting mr fn = atomically (writeTVar (mrSpoolAccounting mr) fn)
 
 -- | Interpret a standard 'Policy' action (@RadiusM NoExt a@) against live Airdash services.
 runPolicyIO ::
@@ -299,6 +308,10 @@ runPolicyIOWith runExt dict upMap mr backendReg ctx spanCtx attrsVar = go
         MultiplexTargets plan -> executeMux mr dict upMap ctx (Just spanCtx) plan >>= go . k
         ForwardReverseCoa mTargetCid timeoutMs revPkt -> do
           res <- executeReverseCoa mTargetCid timeoutMs revPkt
+          go (k res)
+        SpoolAccounting tid spPkt -> do
+          spoolFn <- readTVarIO (mrSpoolAccounting mr)
+          res <- spoolFn tid spPkt
           go (k res)
         LookupUser bid uname -> do
           res <- runBackendOp bid "lookup_user" (\drv -> abdLookupUser drv uname)

@@ -100,6 +100,7 @@ main = do
             , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0, telQueueCapacity = 8192}
             , cfgAdmin = Nothing
             , cfgSessions = defaultSessionConfig
+            , cfgDetailWal = defaultDetailWalConfig
             }
 
     eSrv <- runServerFromConfig cfg

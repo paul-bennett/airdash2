@@ -13,6 +13,7 @@ module Airdash.Pipeline
   ( Predicate (..)
   , AttrTransform (..)
   , LoadBalanceMode (..)
+  , AcctSpoolMode (..)
   , RouteAction (..)
   , Route (..)
   , evalPredicate
@@ -83,6 +84,14 @@ data LoadBalanceMode
   | LbWeighted ![WeightedTarget]
   deriving stock (Eq, Show)
 
+-- | Delivery mode for 'RouteAcctSpool' durable accounting WAL routes.
+data AcctSpoolMode
+  = SpoolImmediate
+  -- ^ Persist to the durable WAL and reply @Accounting-Response@ immediately; replay asynchronously.
+  | SpoolFallback
+  -- ^ Forward live to the upstream first; persist to the WAL and reply @Accounting-Response@ only on upstream failure.
+  deriving stock (Eq, Show)
+
 -- | Terminal action executed when a 't:Route' predicate matches an inbound packet.
 data RouteAction
   = RouteAccept ![AttrTransform]
@@ -112,6 +121,10 @@ data RouteAction
       !(Maybe TargetId) -- ^ optional fallback target when no NAS key matches
       !Bool -- ^ healthAware (return Error-Cause 506 when target is Dead/Drained)
       !Bool -- ^ addProxyState (default True per RFC 8559)
+  | RouteAcctSpool
+      !TargetId -- ^ target upstream RADIUS accounting server
+      !AcctSpoolMode -- ^ immediate spool or fallback-on-outage
+      !Bool -- ^ addProxyState on live fallback attempt
   deriving stock (Show)
 
 -- | Named declarative routing rule pairing a 'Predicate', pre-action
@@ -387,4 +400,38 @@ compileRoutes routes pkt = do
                       incCounter "airdash.dyn_auth_proxy.errors" 1 []
                       pure (dynAuthNakDecision dict errorCauseProxyProcessingError)
                 other -> pure other
+            RouteAcctSpool tid mode addPs ->
+              if pktCode transformed /= AccountingRequest
+                then do
+                  logEvent LogWarn "acct_spool route received non-Accounting-Request packet; dropping" []
+                  pure (DecisionDrop "acct_spool route only accepts Accounting-Request")
+                else case mode of
+                  SpoolImmediate -> do
+                    eSpool <- spoolAccounting tid transformed
+                    case eSpool of
+                      Right () -> pure (DecisionAccept [])
+                      Left err -> do
+                        logEvent LogError ("Accounting WAL spool failed: " <> err) [("target", unTargetId tid)]
+                        pure (DecisionDrop err)
+                  SpoolFallback -> do
+                    let plan =
+                          MuxPlan
+                            { mpTargets = [tid]
+                            , mpResponsePolicy = PrimaryOnly tid
+                            , mpPostDecision = CancelRemaining
+                            , mpRequestPacket = transformed
+                            , mpStripDecoration = False
+                            , mpUseStatePinning = False
+                            , mpAddProxyState = addPs
+                            }
+                    eLive <- multiplexTo plan
+                    case eLive of
+                      Right respPkt -> pure (DecisionRespond respPkt)
+                      Left _ -> do
+                        eSpool <- spoolAccounting tid transformed
+                        case eSpool of
+                          Right () -> pure (DecisionAccept [])
+                          Left err -> do
+                            logEvent LogError ("Accounting WAL fallback spool failed: " <> err) [("target", unTargetId tid)]
+                            pure (DecisionDrop err)
       | otherwise = go dict ctx rs

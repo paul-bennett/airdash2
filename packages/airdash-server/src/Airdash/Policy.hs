@@ -34,6 +34,7 @@ module Airdash.Policy
   , forwardTo
   , multiplexTo
   , forwardReverseCoa
+  , spoolAccounting
   , lookupUser
   , verifyExternal
   , queryAttrs
@@ -135,6 +136,9 @@ data RadiusInstr (ext :: Type -> Type) a where
   -- @Disconnect-Request@ backwards over an active RadSec TLS connection
   -- for an explicit 't:ClientId' (or resolved from @Acct-Session-Id@ when @Nothing@).
   ForwardReverseCoa :: !(Maybe ClientId) -> !Int -> !Packet -> RadiusInstr ext (Either Text Packet)
+  -- | RFC 2866 durable accounting WAL: persist an @Accounting-Request@ for
+  -- asynchronous store-and-forward delivery to the given upstream 't:TargetId'.
+  SpoolAccounting :: !TargetId -> !Packet -> RadiusInstr ext (Either Text ())
   -- Built-in pluggable directory/auth backend instructions (file, REST, SQL, LDAP):
   LookupUser :: !BackendId -> !Text -> RadiusInstr ext (Either Text (Maybe UserRecord))
   VerifyExternal :: !BackendId -> !ExternalAuthCheck -> RadiusInstr ext (Either Text AuthOutcome)
@@ -232,6 +236,11 @@ forwardTo tid pkt =
 -- | Execute a full multi-target 't:MuxPlan' and return the winning upstream response.
 multiplexTo :: MuxPlan -> RadiusM ext (Either Text Packet)
 multiplexTo = liftInstr . MultiplexTargets
+
+-- | Persist an @Accounting-Request@ to the durable disk-backed WAL for
+-- asynchronous store-and-forward delivery to the target upstream.
+spoolAccounting :: TargetId -> Packet -> RadiusM ext (Either Text ())
+spoolAccounting tid pkt = liftInstr (SpoolAccounting tid pkt)
 
 -- | Fetch a 't:UserRecord' from a registered backend (file, REST, SQL, LDAP, or pure test mock).
 lookupUser :: BackendId -> Text -> RadiusM ext (Either Text (Maybe UserRecord))
@@ -697,6 +706,7 @@ data PureEnv = PureEnv
   , peTargetHealth :: !(Map TargetId TargetHealth)
   , peMockMux :: MuxPlan -> Either Text Packet
   , peReverseCoa :: Maybe ClientId -> Packet -> Either Text Packet
+  , peSpoolAccounting :: TargetId -> Packet -> Either Text ()
   , peLookupUser :: BackendId -> Text -> Either Text (Maybe UserRecord)
   , peVerifyExternal :: BackendId -> ExternalAuthCheck -> Either Text AuthOutcome
   , peQueryAttrs :: BackendId -> Text -> [(Text, Text)] -> Either Text (Map Text Text)
@@ -713,6 +723,7 @@ defaultPureEnv dict ctx ts =
     , peTargetHealth = Map.empty
     , peMockMux = \_ -> Left "No mock mux configured"
     , peReverseCoa = \_ _ -> Left "No mock reverse CoA handler configured"
+    , peSpoolAccounting = \_ _ -> Right ()
     , peLookupUser = \_ _ -> Right Nothing
     , peVerifyExternal = \_ _ -> Right (AuthRejected (Just "No mock verifier configured"))
     , peQueryAttrs = \_ _ _ -> Right Map.empty
@@ -725,6 +736,7 @@ data PureTrace = PureTrace
   , ptSpanAttrs :: ![(Text, Text)]
   , ptSavedPins :: ![(ByteString, TargetId)]
   , ptMuxPlans :: ![MuxPlan]
+  , ptSpooled :: ![(TargetId, Packet)]
   , ptBackendLookups :: ![(BackendId, Text)]
   , ptExternalChecks :: ![(BackendId, ExternalAuthCheck)]
   }
@@ -732,7 +744,7 @@ data PureTrace = PureTrace
 
 -- | Empty 't:PureTrace' with no recorded events.
 emptyPureTrace :: PureTrace
-emptyPureTrace = PureTrace [] [] [] [] [] [] []
+emptyPureTrace = PureTrace [] [] [] [] [] [] [] []
 
 -- | Pure deterministic interpreter for standard 'Policy' (zero IO).
 runPolicyPure :: PureEnv -> Policy -> Packet -> (PacketDecision, PureTrace)
@@ -755,6 +767,7 @@ runPolicyPureWith runExt env policy pkt = go (peChallengePins env) emptyPureTrac
           , ptSpanAttrs = reverse (ptSpanAttrs tr)
           , ptSavedPins = reverse (ptSavedPins tr)
           , ptMuxPlans = reverse (ptMuxPlans tr)
+          , ptSpooled = reverse (ptSpooled tr)
           , ptBackendLookups = reverse (ptBackendLookups tr)
           , ptExternalChecks = reverse (ptExternalChecks tr)
           }
@@ -779,6 +792,8 @@ runPolicyPureWith runExt env policy pkt = go (peChallengePins env) emptyPureTrac
           go pins tr {ptMuxPlans = plan : ptMuxPlans tr} (k (peMockMux env plan))
         ForwardReverseCoa mCid _ revPkt ->
           go pins tr (k (peReverseCoa env mCid revPkt))
+        SpoolAccounting tid spPkt ->
+          go pins tr {ptSpooled = (tid, spPkt) : ptSpooled tr} (k (peSpoolAccounting env tid spPkt))
         LookupUser bid u ->
           go pins tr {ptBackendLookups = (bid, u) : ptBackendLookups tr} (k (peLookupUser env bid u))
         VerifyExternal bid chk ->

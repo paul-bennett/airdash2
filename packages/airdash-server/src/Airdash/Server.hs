@@ -28,6 +28,7 @@ module Airdash.Server
   , serverBoundPorts
   , serverAdminPort
   , serverSessionTable
+  , serverDetailWal
   , serverTelemetry
   , serverHealthTracker
   , serverConfigStore
@@ -107,6 +108,7 @@ import System.Environment (lookupEnv)
 import System.Timeout (timeout)
 import Text.Printf (printf)
 import Text.Read (readMaybe)
+import Airdash.Accounting.Detail
 import Airdash.Accounting.Session
 import Airdash.Admin
 import Airdash.Auth.Backend
@@ -116,7 +118,7 @@ import Airdash.Mux
 import Airdash.Mux.ChallengePin
 import Airdash.Mux.Dedup
 import Airdash.Policy (Policy, PolicyExt)
-import Airdash.Retransmit (RetransmitPolicy (..), defaultRfc5080Policy)
+import Airdash.Retransmit (RetransmitPolicy (..), defaultRfc5080Policy, singleShotPolicy)
 import Airdash.StatusServer
 import Airdash.Telemetry
 import Airdash.Telemetry.Prometheus (packetCodeMetricLabel)
@@ -216,6 +218,7 @@ data AirdashServer = AirdashServer
   , srvReloadLock :: !(MVar ())
   , srvHasUdpListeners :: !Bool
   , srvAdmin :: !(Maybe AdminHandle)
+  , srvDetailWal :: !(Maybe DetailWal)
   , srvConfigPath :: !(TVar (Maybe FilePath))
   , srvAdminExtraRoute :: !(TVar (ByteString -> [Text] -> [(Text, Text)] -> ByteString -> IO (Maybe (Int, Value))))
   }
@@ -231,6 +234,10 @@ serverAdminPort = fmap adminBoundPort . srvAdmin
 -- | Return the server's sharded RFC 5176 accounting 't:SessionTable'.
 serverSessionTable :: AirdashServer -> SessionTable
 serverSessionTable = srvSessions
+
+-- | Return the server's optional durable disk-backed RFC 2866 accounting WAL ('t:DetailWal').
+serverDetailWal :: AirdashServer -> Maybe DetailWal
+serverDetailWal = srvDetailWal
 
 -- | Non-destructively look up an active server-originated @Authorize-Only@ @State@ token.
 serverLookupAuthorizeOnlyState :: AirdashServer -> ClientId -> ByteString -> IO (Maybe SessionRecord)
@@ -688,7 +695,7 @@ startServerWithDict dict cfg mCustomPolicy runner =
                       extraRouteVar <- newTVarIO (\_ _ _ _ -> pure Nothing)
                       srvRef <- newTVarIO (Nothing :: Maybe AirdashServer)
                       let hasUdp = any (\l -> lcTransport l == TransportUDP) (cfgListeners cfg)
-                          buildBaseServer mAdmin =
+                          buildBaseServer mAdmin mWal =
                             AirdashServer
                               { srvConfigStore = store
                               , srvDedup = dedup
@@ -717,6 +724,7 @@ startServerWithDict dict cfg mCustomPolicy runner =
                               , srvReloadLock = reloadLock
                               , srvHasUdpListeners = hasUdp
                               , srvAdmin = mAdmin
+                              , srvDetailWal = mWal
                               , srvConfigPath = cfgPathVar
                               , srvAdminExtraRoute = extraRouteVar
                               }
@@ -825,11 +833,11 @@ startServerWithDict dict cfg mCustomPolicy runner =
                                       fn <- readTVarIO extraRouteVar
                                       fn method segs query body
                               }
-                      eAdmin <-
-                        case cfgAdmin cfg of
-                          Nothing -> pure (Right Nothing)
-                          Just ac -> fmap Just <$> startAdminServer ac adminHandlers
-                      case eAdmin of
+                      eWal <-
+                        if dwcEnabled (cfgDetailWal cfg)
+                          then fmap Just <$> openDetailWal (cfgDetailWal cfg) tel
+                          else pure (Right Nothing)
+                      case eWal of
                         Left err -> do
                           atomically $ do
                             writeTVar listenerStoppingVar True
@@ -842,12 +850,59 @@ startServerWithDict dict cfg mCustomPolicy runner =
                           closeBackendRegistry backendReg
                           shutdownTelemetry tel
                           pure (Left err)
-                        Right mAdmin -> do
-                          let srv = buildBaseServer mAdmin
-                          atomically (writeTVar srvRef (Just srv))
-                          recordGauge tel "airdash.config.generation" 1.0 []
-                          emitRuntimeGauges tel startNs dedup pinCache sessionTbl authzStore
-                          pure (Right srv)
+                        Right mWal -> do
+                          case mWal of
+                            Nothing -> pure ()
+                            Just dw -> do
+                              setMuxSpoolAccounting muxRt (appendDetailWal dw)
+                              let deliverWal tid pkt = do
+                                    rcfgNow <- readConfigStore store
+                                    case Map.lookup tid (rcfgUpstreams rcfgNow) of
+                                      Nothing -> pure (Left ("Unknown accounting WAL target: " <> unTargetId tid))
+                                      Just ud -> do
+                                        drained <- isTargetDrained health tid
+                                        h <- getTargetHealth health tid `catchSync` (\_ -> pure TargetHealthy)
+                                        if drained || h == TargetDead
+                                          then pure (Left ("Accounting WAL target unavailable: " <> unTargetId tid))
+                                          else do
+                                            let upDict = rcfgDictionary rcfgNow
+                                                upSec = upstreamSecret ud
+                                                retx = singleShotPolicy (max 250 (udTimeoutMs ud))
+                                                buildOut ver pid mTok _ =
+                                                  pure $
+                                                    case ver of
+                                                      Radius11 ->
+                                                        let tok = maybe (pktAuthenticator pkt) id mTok
+                                                         in pkt {pktId = 0, pktAuthenticator = tok, pktAvps = filter (\a -> avpType a /= 80) (pktAvps pkt)}
+                                                      Radius10 ->
+                                                        finalizeRequest upDict upSec False (pkt {pktId = pid})
+                                            eOut <- sendToUpstreamWithRetransmitVersioned poolMgr tid retx (\_ _ -> pure ()) buildOut
+                                            pure (fmap (\(_, p, _) -> p) eOut)
+                              startDetailWalReplayer dw (rcfgDictionary <$> readConfigStore store) deliverWal
+                          eAdmin <-
+                            case cfgAdmin cfg of
+                              Nothing -> pure (Right Nothing)
+                              Just ac -> fmap Just <$> startAdminServer ac adminHandlers
+                          case eAdmin of
+                            Left err -> do
+                              maybe (pure ()) closeDetailWal mWal
+                              atomically $ do
+                                writeTVar listenerStoppingVar True
+                                writeTVar forceCloseVar True
+                              mapM_ (\s -> Sock.close s `catchSync` (\_ -> pure ())) (udpSocks <> streamSocks)
+                              mapM_ uninterruptibleCancel (udpWorkers <> streamWorkers)
+                              uninterruptibleCancel sweeper
+                              stopHealthTracker health
+                              closeUpstreamPoolManager poolMgr
+                              closeBackendRegistry backendReg
+                              shutdownTelemetry tel
+                              pure (Left err)
+                            Right mAdmin -> do
+                              let srv = buildBaseServer mAdmin mWal
+                              atomically (writeTVar srvRef (Just srv))
+                              recordGauge tel "airdash.config.generation" 1.0 []
+                              emitRuntimeGauges tel startNs dedup pinCache sessionTbl authzStore
+                              pure (Right srv)
 
 -- | Return @True@ once graceful shutdown draining has begun on this server.
 -- Suitable for readiness probes (e.g., @\/readyz@) to shed traffic during deploys.
@@ -943,6 +998,7 @@ stopServerWithTimeout drainMs srv = do
   withMVar (srvReloadLock srv) $ \_ -> mask_ $ do
     atomically (writeTVar (srvForceClose srv) True)
     maybe (pure ()) stopAdminServer (srvAdmin srv)
+    maybe (pure ()) closeDetailWal (srvDetailWal srv)
     uninterruptibleCancel (srvSweeper srv)
     mapM_ uninterruptibleCancel (srvStreamWorkers srv)
     mapM_ closeQuietly (srvUdpSockets srv)
