@@ -993,11 +993,13 @@ stopServerWithTimeout drainMs srv = do
       mapM_ waitCatch (srvStreamWorkers srv)
     pure ()
 
-  -- Phase 3: Serialize with any in-flight reload, then force teardown of remaining
-  -- connections, sockets, health probers, pools, backends, and telemetry.
+  -- Phase 3: Stop Admin listener before acquiring srvReloadLock (preventing
+  -- lock-order contention with in-flight /v1/reload or /v1/reload-tls), then
+  -- force teardown of remaining connections, sockets, health probers, pools,
+  -- backends, and telemetry.
+  maybe (pure ()) stopAdminServer (srvAdmin srv)
   withMVar (srvReloadLock srv) $ \_ -> mask_ $ do
     atomically (writeTVar (srvForceClose srv) True)
-    maybe (pure ()) stopAdminServer (srvAdmin srv)
     maybe (pure ()) closeDetailWal (srvDetailWal srv)
     uninterruptibleCancel (srvSweeper srv)
     mapM_ uninterruptibleCancel (srvStreamWorkers srv)

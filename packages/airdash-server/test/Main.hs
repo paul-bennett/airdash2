@@ -38,7 +38,7 @@ import System.Environment (setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory, withTempDirectory)
-import System.Process (CreateProcess (..), proc, readCreateProcessWithExitCode, waitForProcess, withCreateProcess)
+import System.Process (CreateProcess (..), proc, readCreateProcessWithExitCode)
 import System.Timeout (timeout)
 import Test.Tasty
 import Test.Tasty.Hedgehog (testProperty)
@@ -75,14 +75,15 @@ main = do
   eLoaded <- loadBundledRadiusDictionary
   dict <- either (fail . show) (pure . ldDictionary) eLoaded
   defaultMain $
-    testGroup
-      "airdash"
-      [ pureCoreTests dict
-      , configAndReloadTests dict
-      , cacheTests
-      , propertyTests
-      , liveIntegrationTests dict
-      ]
+    adjustOption (\t -> case t of NoTimeout -> mkTimeout (30 * 1_000_000); _ -> t) $
+      testGroup
+        "airdash"
+        [ pureCoreTests dict
+        , configAndReloadTests dict
+        , cacheTests
+        , propertyTests
+        , liveIntegrationTests dict
+        ]
 
 mkTls :: Maybe FilePath -> Maybe FilePath -> Maybe FilePath -> Bool -> Bool -> Maybe String -> TlsConfig
 mkTls certF keyF caF reqCli skipVer sni =
@@ -10214,19 +10215,22 @@ startSecurityMockRestServer seenPaths = do
               sendResp "200 OK" hugeBody
             else sendResp "404 Not Found" "{}"
 
--- | Like 'System.Process.callProcess', but sets @close_fds = True@ so parallel
--- test subprocesses (@openssl@, @airdash-ctl@, etc.) never inherit open
--- listening sockets created by other concurrent tests (which lack @SOCK_CLOEXEC@
--- in @network-3.2@).
+-- | Like 'System.Process.callProcess', but sets @close_fds = True@, captures
+-- stdout\/stderr (so @openssl@ output does not interleave with Tasty output
+-- unless the command fails), and enforces a 25-second timeout.
 callProcess :: FilePath -> [String] -> IO ()
-callProcess cmd args =
-  withCreateProcess (proc cmd args) {close_fds = True} $ \_ _ _ ph -> do
-    ec <- waitForProcess ph
-    case ec of
-      ExitSuccess -> pure ()
-      ExitFailure r -> ioError (userError (cmd <> " " <> show args <> " failed with exit code " <> show r))
+callProcess cmd args = do
+  (ec, _out, err) <- readProcessWithExitCode cmd args ""
+  case ec of
+    ExitSuccess -> pure ()
+    ExitFailure r ->
+      ioError (userError (cmd <> " " <> show args <> " failed with exit code " <> show r <> ": " <> err))
 
--- | Like 'System.Process.readProcessWithExitCode', with @close_fds = True@.
+-- | Like 'System.Process.readProcessWithExitCode', with @close_fds = True@ and
+-- a 25-second timeout so a hung child process is terminated cleanly.
 readProcessWithExitCode :: FilePath -> [String] -> String -> IO (ExitCode, String, String)
-readProcessWithExitCode cmd args =
-  readCreateProcessWithExitCode (proc cmd args) {close_fds = True}
+readProcessWithExitCode cmd args inp = do
+  mRes <- timeout 25_000_000 (readCreateProcessWithExitCode (proc cmd args) {close_fds = True} inp)
+  case mRes of
+    Just res -> pure res
+    Nothing -> ioError (userError (cmd <> " " <> show args <> " timed out after 25s"))
