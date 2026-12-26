@@ -767,6 +767,8 @@ data AdminConfig = AdminConfig
   -- ^ Per-response write timeout in milliseconds (default @5000@).
   , acIpv6Only :: !(Maybe Bool)
   -- ^ Optional explicit @IPV6_V6ONLY@ socket option for IPv6 bind addresses.
+  , acAllowClientMutations :: !Bool
+  -- ^ Strict opt-in flag enabling runtime NAS client CRUD & secret rotation via @\/v1\/clients@ (default @False@; Issue #168).
   }
   deriving stock (Eq)
 
@@ -788,6 +790,8 @@ instance Show AdminConfig where
       <> show (acWriteTimeoutMs ac)
       <> ", acIpv6Only = "
       <> show (acIpv6Only ac)
+      <> ", acAllowClientMutations = "
+      <> show (acAllowClientMutations ac)
       <> "}"
 
 -- | Default 't:AdminConfig' binding loopback @127.0.0.1:9091@ with 32 max connections and 5 s timeouts.
@@ -802,6 +806,7 @@ defaultAdminConfig =
     , acReadTimeoutMs = 5000
     , acWriteTimeoutMs = 5000
     , acIpv6Only = Nothing
+    , acAllowClientMutations = False
     }
 
 instance FromJSON AdminConfig where
@@ -815,6 +820,7 @@ instance FromJSON AdminConfig where
       <*> o .:? "read_timeout_ms" .!= acReadTimeoutMs defaultAdminConfig
       <*> o .:? "write_timeout_ms" .!= acWriteTimeoutMs defaultAdminConfig
       <*> o .:? "ipv6_only"
+      <*> o .:? "allow_client_mutations" .!= acAllowClientMutations defaultAdminConfig
 
 -- | Optional live RFC 5176 accounting session tracking configuration (#13 \/ #115).
 data SessionConfig = SessionConfig
