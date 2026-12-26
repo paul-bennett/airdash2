@@ -32,6 +32,8 @@ module Airdash.Config
   , defaultStatePinConfig
   , DetailWalConfig (..)
   , defaultDetailWalConfig
+  , DiscoveryConfig (..)
+  , defaultDiscoveryConfig
   , loadConfigFile
   , parseConfigYaml
   , parseConfigYamlWithSecrets
@@ -87,6 +89,7 @@ import Airdash.Policy (Policy, WeightedTarget (..), defaultHashAttrs)
 import Airdash.Telemetry.Prometheus (parseListenHostPort)
 import Airdash.Telemetry.Types (TelemetryConfig (..), defaultTelemetryConfig)
 import Airdash.Transport.CertMatch (matchClientCertWith, validateCertMatchConfig)
+import Airdash.Transport.Discovery (DiscoveryConfig (..), defaultDiscoveryConfig)
 import Airdash.Types
 
 -- | YAML declaration of a local authentication or attribute-lookup backend.
@@ -137,6 +140,8 @@ data AirdashConfig = AirdashConfig
   -- ^ Optional durable disk-backed RFC 2866 accounting WAL configuration (#14).
   , cfgAttrFilters :: !(Map Text AttrFilterProfile)
   -- ^ Optional named RADIUS attribute filter profiles (#144) attachable per client, route, or upstream.
+  , cfgDynamicDiscovery :: !DiscoveryConfig
+  -- ^ Optional RFC 7585 dynamic peer discovery (DNS NAPTR\/SRV) configuration (#6).
   }
   deriving stock (Eq)
 
@@ -170,6 +175,8 @@ instance Show AirdashConfig where
       <> show (cfgDetailWal cfg)
       <> ", cfgAttrFilters = "
       <> show (cfgAttrFilters cfg)
+      <> ", cfgDynamicDiscovery = "
+      <> show (cfgDynamicDiscovery cfg)
       <> "}"
 
 instance FromJSON AirdashConfig where
@@ -194,6 +201,7 @@ instance FromJSON AirdashConfig where
       <*> o .:? "sessions" .!= defaultSessionConfig
       <*> o .:? "detail_wal" .!= defaultDetailWalConfig
       <*> o .:? "attr_filters" .!= Map.empty
+      <*> o .:? "dynamic_discovery" .!= defaultDiscoveryConfig
 
 -- | Inbound RADIUS listener binding (UDP, TCP, or RadSec) and protocol role.
 --
@@ -422,6 +430,7 @@ data RouteActionConfig
   | ActionReverseCoa !(Maybe ClientId) !Int
   | ActionDynAuthProxy !DynAuthProxyActionConfig
   | ActionAcctSpool !TargetId !AcctSpoolMode !Bool
+  | ActionDynamicDiscovery ![Text] !Bool
   deriving stock (Eq, Show)
 
 instance FromJSON RouteActionConfig where
@@ -493,6 +502,10 @@ instance FromJSON RouteActionConfig where
             bad -> fail ("Unknown acct_spool mode: " <> T.unpack bad <> " (expected spool or fallback)")
         addPs <- o .:? "proxy_state" .!= True
         pure (ActionAcctSpool tid mode addPs)
+      "dynamic_discovery" ->
+        ActionDynamicDiscovery
+          <$> o .:? "services" .!= []
+          <*> o .:? "strip_decoration" .!= False
       other -> fail ("Unknown route action type: " <> T.unpack other)
 
 -- | Named YAML route entry pairing match criteria, pre-action transforms, and a route action.
@@ -756,6 +769,7 @@ validateConfig cfg = do
   validateSessions (cfgSessions cfg)
   validateDetailWal (cfgDetailWal cfg)
   validateAttrFilters
+  validateDiscovery (cfgDynamicDiscovery cfg)
   where
     validateAttrFilters = do
       mapM_ (uncurry validateAttrFilterProfile) (Map.toList (cfgAttrFilters cfg))
@@ -768,6 +782,26 @@ validateConfig cfg = do
       mapM_ (\c -> checkRef ("Client '" <> unClientId (cdId c) <> "'") (cdAttrFilter c)) (cfgClients cfg)
       mapM_ (\u -> checkRef ("Upstream '" <> unTargetId (udId u) <> "'") (udAttrFilter u)) (cfgUpstreams cfg)
       mapM_ (\r -> checkRef ("Route '" <> rcName r <> "'") (rcAttrFilter r)) (cfgRoutes cfg)
+    validateDiscovery d
+      | not (ddcEnabled d) = Right ()
+      | ddcDnsTimeoutMs d <= 0 = Left "dynamic_discovery.dns_timeout_ms must be > 0"
+      | ddcMinTtlSeconds d < 1 = Left "dynamic_discovery.min_ttl_seconds must be >= 1"
+      | ddcMaxTtlSeconds d < ddcMinTtlSeconds d = Left "dynamic_discovery.max_ttl_seconds must be >= min_ttl_seconds"
+      | ddcNegativeTtlSeconds d < 0 = Left "dynamic_discovery.negative_ttl_seconds must be >= 0"
+      | ddcMaxCachedRealms d < 1 = Left "dynamic_discovery.max_cached_realms must be >= 1"
+      | ddcMaxDynamicPeers d < 1 = Left "dynamic_discovery.max_dynamic_peers must be >= 1"
+      | ddcPeerIdleTimeoutSec d < 1 = Left "dynamic_discovery.peer_idle_timeout_seconds must be >= 1"
+      | ddcRequestTimeoutMs d <= 0 = Left "dynamic_discovery.request_timeout_ms must be > 0"
+      | otherwise =
+          case ddcTls d of
+            Nothing ->
+              Left "dynamic_discovery.enabled requires dynamic_discovery.tls with ca_file (RFC 7585 PKI trust anchor)"
+            Just t
+              | tlsInsecureSkipVerify t ->
+                  Left "dynamic_discovery.tls.insecure_skip_verify must be false (RFC 7585 requires certificate & SAN validation)"
+              | maybe True null (tlsCaFile t) ->
+                  Left "dynamic_discovery.tls.ca_file is required when dynamic_discovery.enabled is true"
+              | otherwise -> validateTlsConfig "dynamic_discovery" t
     checkUnique :: Text -> [Text] -> Either Text ()
     checkUnique kind = go Set.empty
       where
@@ -1149,6 +1183,10 @@ validateConfig cfg = do
           | tid `notElem` knownTargets ->
               Left ("Route " <> rcName route <> " acct_spool references unknown upstream: " <> unTargetId tid)
           | otherwise -> Right ()
+        ActionDynamicDiscovery _ _
+          | not (ddcEnabled (cfgDynamicDiscovery cfg)) ->
+              Left ("Route " <> rcName route <> " uses dynamic_discovery but dynamic_discovery.enabled is false")
+          | otherwise -> Right ()
 
     validateNoPlaintextFallback rName targetIds
       | not (secForbidPlaintextFallback (cfgSecurity cfg)) = Right ()
@@ -1506,6 +1544,7 @@ toRouteAction (ActionDynAuthProxy dapac) =
     (dapacHealthAware dapac)
     (dapacAddProxyState dapac)
 toRouteAction (ActionAcctSpool tid mode addPs) = RouteAcctSpool tid mode addPs
+toRouteAction (ActionDynamicDiscovery svcs stripDec) = RouteDynamicDiscovery svcs stripDec
 
 -- Atomic TVar hot-reload ConfigStore
 

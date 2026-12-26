@@ -130,6 +130,9 @@ data RouteAction
       !TargetId -- ^ target upstream RADIUS accounting server
       !AcctSpoolMode -- ^ immediate spool or fallback-on-outage
       !Bool -- ^ addProxyState on live fallback attempt
+  | RouteDynamicDiscovery
+      ![Text] -- ^ optional NAPTR service tags override (empty uses server defaults)
+      !Bool -- ^ strip NAI decoration before forwarding
   deriving stock (Show)
 
 -- | Named declarative routing rule pairing a 'Predicate', pre-action
@@ -524,3 +527,5 @@ compileRoutesWithFilters filterProfiles routes pkt0 = do
                           Left err -> do
                             logEvent LogError ("Accounting WAL fallback spool failed: " <> err) [("target", unTargetId tid)]
                             pure (DecisionDrop err)
+            RouteDynamicDiscovery services stripDec ->
+              routeDynamicDiscovery services stripDec transformed
