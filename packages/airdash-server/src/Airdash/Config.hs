@@ -135,6 +135,8 @@ data AirdashConfig = AirdashConfig
   -- ^ Optional live RFC 5176 accounting session tracking configuration (#13 \/ #115).
   , cfgDetailWal :: !DetailWalConfig
   -- ^ Optional durable disk-backed RFC 2866 accounting WAL configuration (#14).
+  , cfgAttrFilters :: !(Map Text AttrFilterProfile)
+  -- ^ Optional named RADIUS attribute filter profiles (#144) attachable per client, route, or upstream.
   }
   deriving stock (Eq)
 
@@ -166,6 +168,8 @@ instance Show AirdashConfig where
       <> show (cfgSessions cfg)
       <> ", cfgDetailWal = "
       <> show (cfgDetailWal cfg)
+      <> ", cfgAttrFilters = "
+      <> show (cfgAttrFilters cfg)
       <> "}"
 
 instance FromJSON AirdashConfig where
@@ -189,6 +193,7 @@ instance FromJSON AirdashConfig where
       <*> o .:? "admin"
       <*> o .:? "sessions" .!= defaultSessionConfig
       <*> o .:? "detail_wal" .!= defaultDetailWalConfig
+      <*> o .:? "attr_filters" .!= Map.empty
 
 -- | Inbound RADIUS listener binding (UDP, TCP, or RadSec) and protocol role.
 --
@@ -496,6 +501,8 @@ data RouteConfig = RouteConfig
   , rcMatch :: !RouteMatchConfig
   , rcTransforms :: ![AttrMutation]
   , rcAction :: !RouteActionConfig
+  , rcAttrFilter :: !(Maybe Text)
+  -- ^ Optional named 't:AttrFilterProfile' applied to requests matched by and replies returned from this route.
   }
   deriving stock (Eq, Show)
 
@@ -506,6 +513,7 @@ instance FromJSON RouteConfig where
       <*> o .:? "match" .!= RouteMatchConfig Nothing Nothing Nothing Nothing [] Map.empty
       <*> o .:? "transforms" .!= []
       <*> o .: "action"
+      <*> o .:? "attr_filter"
 
 -- | Configuration for the sharded RFC 5080 request deduplication cache.
 data DedupConfig = DedupConfig
@@ -747,7 +755,19 @@ validateConfig cfg = do
   validateAdmin (cfgAdmin cfg)
   validateSessions (cfgSessions cfg)
   validateDetailWal (cfgDetailWal cfg)
+  validateAttrFilters
   where
+    validateAttrFilters = do
+      mapM_ (uncurry validateAttrFilterProfile) (Map.toList (cfgAttrFilters cfg))
+      let checkRef owner mName =
+            case mName of
+              Nothing -> Right ()
+              Just pname
+                | Map.member pname (cfgAttrFilters cfg) -> Right ()
+                | otherwise -> Left (owner <> " references unknown attr_filter: '" <> pname <> "'")
+      mapM_ (\c -> checkRef ("Client '" <> unClientId (cdId c) <> "'") (cdAttrFilter c)) (cfgClients cfg)
+      mapM_ (\u -> checkRef ("Upstream '" <> unTargetId (udId u) <> "'") (udAttrFilter u)) (cfgUpstreams cfg)
+      mapM_ (\r -> checkRef ("Route '" <> rcName r <> "'") (rcAttrFilter r)) (cfgRoutes cfg)
     checkUnique :: Text -> [Text] -> Either Text ()
     checkUnique kind = go Set.empty
       where
@@ -1360,17 +1380,19 @@ loadConfiguredDictionaries cfg = do
         Left err -> pure (Left ("Failed to load dictionary " <> T.pack fp <> ": " <> T.pack (show err)))
         Right extra -> go (mergeDictionaries acc (ldDictionary extra)) rest
 
--- | Compile YAML routes directly into a pure 'Policy' via 'Airdash.Pipeline.compileRoutes'.
+-- | Compile YAML routes directly into a pure 'Policy' via 'Airdash.Pipeline.compileRoutesWithFilters'.
 compileConfigPolicy :: AirdashConfig -> Policy
-compileConfigPolicy cfg = compileRoutes (map toRoute (cfgRoutes cfg))
+compileConfigPolicy cfg =
+  compileRoutesWithFilters (cfgAttrFilters cfg) (map (toRoute (cfgAttrFilters cfg)) (cfgRoutes cfg))
 
-toRoute :: RouteConfig -> Route
-toRoute rc =
+toRoute :: Map Text AttrFilterProfile -> RouteConfig -> Route
+toRoute filters rc =
   Route
     { routeName = rcName rc
     , routePredicate = toPredicate (rcMatch rc)
     , routeTransforms = map toTransform (rcTransforms rc)
     , routeAction = toRouteAction (rcAction rc)
+    , routeAttrFilter = rcAttrFilter rc >>= \pname -> fmap (pname,) (Map.lookup pname filters)
     }
 
 toPredicate :: RouteMatchConfig -> Predicate
