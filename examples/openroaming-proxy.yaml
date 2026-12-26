@@ -1,0 +1,95 @@
+# Example WBA OpenRoaming / Passpoint (Hotspot 2.0) RadSec Edge Proxy Configuration
+# Combines RFC 7585 dynamic peer discovery (#6), RFC 5580 Operator-Name (namespace 4 WBAID),
+# RFC 5580 location attributes, and strict attribute filtering (#144).
+
+listeners:
+  - name: radsec-openroaming
+    host: "0.0.0.0"
+    port: 2083
+    transport: radsec
+    role: radsec
+    tls:
+      cert_file: /etc/airdash/certs/wba-server.crt
+      key_file: /etc/airdash/certs/wba-server.key
+      ca_file: /etc/airdash/certs/wba-pki-ca.crt
+      require_client_cert: true
+      min_version: tls12
+
+security:
+  strict_profile: true
+  require_message_authenticator: true
+  forbid_plaintext_fallback: true
+  strict_radsec_ports: true
+
+attr_filters:
+  openroaming-boundary:
+    request:
+      allow_attrs:
+        - User-Name
+        - EAP-Message
+        - State
+        - Calling-Station-Id
+        - Called-Station-Id
+        - NAS-IP-Address
+        - NAS-IPv6-Address
+        - NAS-Identifier
+        - Framed-MTU
+        - Operator-Name
+        - Chargeable-User-Identity
+        - Location-Information
+        - Location-Data
+        - Basic-Location-Policy-Rules
+        - Message-Authenticator
+        - Proxy-State
+    reply:
+      allow_attrs:
+        - User-Name
+        - EAP-Message
+        - State
+        - Class
+        - Chargeable-User-Identity
+        - attr: Session-Timeout
+          min: 60
+          max: 86400
+        - Acct-Interim-Interval
+        - MS-MPPE-Send-Key
+        - MS-MPPE-Recv-Key
+        - Message-Authenticator
+        - Proxy-State
+
+dynamic_discovery:
+  enabled: true
+  services:
+    - "aaa+auth:radius.tls.tcp"
+  min_ttl_seconds: 60
+  max_ttl_seconds: 3600
+  negative_ttl_seconds: 60
+  max_dynamic_peers: 128
+  peer_idle_timeout_seconds: 300
+  tls:
+    cert_file: /etc/airdash/certs/wba-client.crt
+    key_file: /etc/airdash/certs/wba-client.key
+    ca_file: /etc/airdash/certs/wba-pki-ca.crt
+    insecure_skip_verify: false
+
+clients:
+  - id: venue-anp
+    name: OpenRoaming Access Network Provider
+    address: "10.0.0.0/8"
+    secret: "radsec"
+    cert_san_dns: ["*.anp.openroaming.example"]
+    attr_filter: openroaming-boundary
+
+routes:
+  - name: openroaming-dynamic
+    match:
+      packet_codes: [access-request]
+    transforms:
+      - op: set
+        attr: Operator-Name
+        value: "4venue.openroaming.example"
+    attr_filter: openroaming-boundary
+    action:
+      type: dynamic_discovery
+      services: ["aaa+auth:radius.tls.tcp"]
+      strip_decoration: false
