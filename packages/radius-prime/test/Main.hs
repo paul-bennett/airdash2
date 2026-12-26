@@ -31,6 +31,7 @@ main =
       , thCodegenTests
       , rfc9765Tests
       , rfc8045And9445Tests
+      , kdfTests
       , propertyTests
       ]
 
@@ -932,3 +933,65 @@ rfc8045And9445Tests =
           getDhcpv6Options pkt2 === Right [v6Opts]
     ]
 
+
+kdfTests :: TestTree
+kdfTests =
+  testGroup
+    "Password KDF Hardening & Constant-Time PAP (#178)"
+    [ testCase "Argon2id PHC format round-trip, rejection of wrong/tampered inputs, and DoS parameter bounds" $ do
+        let salt16 = BS.pack [1 .. 16]
+        h <- either (assertFailure . T.unpack) pure (formatArgon2idHash 1024 2 1 32 salt16 "s3cr3t:with:colons$and$dollars")
+        assertBool ("Expected $argon2id$v=19$ prefix, got: " <> T.unpack h) ("$argon2id$v=19$m=1024,t=2,p=1$" `T.isPrefixOf` h)
+        assertBool "Argon2id verifies matching password" (verifyPasswordHash h "s3cr3t:with:colons$and$dollars")
+        assertBool "Argon2id rejects wrong password" (not (verifyPasswordHash h "wrong-password"))
+        assertBool "Argon2id rejects tampered hash" (not (verifyPasswordHash (h <> "A") "s3cr3t:with:colons$and$dollars"))
+        -- DoS bounds: excessive memory (>256 MiB) or iterations (>64) or parallelism (>16) must fail closed
+        assertBool "Argon2id rejects excessive memory DoS" (not (verifyPasswordHash "$argon2id$v=19$m=99999999,t=2,p=1$AQIDBAUGBwgJCgsMDQ4PEA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "pw"))
+        assertBool "Argon2id rejects excessive iterations DoS" (not (verifyPasswordHash "$argon2id$v=19$m=1024,t=9999,p=1$AQIDBAUGBwgJCgsMDQ4PEA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "pw"))
+        assertBool "Argon2id rejects malformed base64" (not (verifyPasswordHash "$argon2id$v=19$m=1024,t=2,p=1$!!!not-b64!!!$AAAA" "pw"))
+    , testCase "scrypt PHC format round-trip and DoS parameter bounds" $ do
+        let salt16 = BS.pack [17 .. 32]
+        h <- either (assertFailure . T.unpack) pure (formatScryptHash 10 8 1 32 salt16 "scrypt-pass:42")
+        assertBool ("Expected $scrypt$ln=10,r=8,p=1$ prefix, got: " <> T.unpack h) ("$scrypt$ln=10,r=8,p=1$" `T.isPrefixOf` h)
+        assertBool "scrypt verifies matching password" (verifyPasswordHash h "scrypt-pass:42")
+        assertBool "scrypt rejects wrong password" (not (verifyPasswordHash h "scrypt-pass:43"))
+        assertBool "scrypt rejects excessive ln DoS" (not (verifyPasswordHash "$scrypt$ln=30,r=8,p=1$AQIDBAUGBwgJCgsMDQ4PEA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "pw"))
+        assertBool "scrypt rejects r=0" (not (verifyPasswordHash "$scrypt$ln=10,r=0,p=1$AQIDBAUGBwgJCgsMDQ4PEA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "pw"))
+    , testCase "PBKDF2-HMAC-SHA256 & PBKDF2-HMAC-SHA512 PHC format round-trip and DoS bounds" $ do
+        let salt16 = BS.pack [33 .. 48]
+        h256 <- either (assertFailure . T.unpack) pure (formatPbkdf2Sha256Hash 10000 32 salt16 "pbkdf2-secret")
+        assertBool ("Expected $pbkdf2-sha256$i=10000$ prefix, got: " <> T.unpack h256) ("$pbkdf2-sha256$i=10000$" `T.isPrefixOf` h256)
+        assertBool "PBKDF2-SHA256 verifies" (verifyPasswordHash h256 "pbkdf2-secret")
+        assertBool "PBKDF2-SHA256 rejects wrong pw" (not (verifyPasswordHash h256 "wrong"))
+        h512 <- either (assertFailure . T.unpack) pure (formatPbkdf2Sha512Hash 10000 32 salt16 "pbkdf2-secret-512")
+        assertBool ("Expected $pbkdf2-sha512$i=10000$ prefix, got: " <> T.unpack h512) ("$pbkdf2-sha512$i=10000$" `T.isPrefixOf` h512)
+        assertBool "PBKDF2-SHA512 verifies" (verifyPasswordHash h512 "pbkdf2-secret-512")
+        assertBool "PBKDF2-SHA512 rejects wrong pw" (not (verifyPasswordHash h512 "wrong"))
+        assertBool "PBKDF2 rejects excessive iterations DoS" (not (verifyPasswordHash "$pbkdf2-sha256$i=999999999$AQIDBAUGBwgJCgsMDQ4PEA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "pw"))
+        assertBool "PBKDF2 rejects i=0" (not (verifyPasswordHash "$pbkdf2-sha256$i=0$AQIDBAUGBwgJCgsMDQ4PEA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "pw"))
+    , testCase "bcrypt modular crypt format ($2b$) round-trip and cost bounds" $ do
+        let salt16 = BS.pack [49 .. 64]
+        h <- either (assertFailure . T.unpack) pure (formatBcryptHash 6 salt16 "bcrypt-secret")
+        assertBool ("Expected $2b$06$ prefix, got: " <> T.unpack h) ("$2b$06$" `T.isPrefixOf` h)
+        assertBool "bcrypt verifies matching password" (verifyPasswordHash h "bcrypt-secret")
+        assertBool "bcrypt rejects wrong password" (not (verifyPasswordHash h "bcrypt-wrong"))
+        assertBool "bcrypt rejects excessive cost DoS ($2b$31$)" (not (verifyPasswordHash "$2b$31$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234" "pw"))
+        assertBool "bcrypt rejects cost < 4" (not (verifyPasswordHash "$2b$02$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234" "pw"))
+    , testProperty "constTimePasswordEq matches (==) across arbitrary and differing-length ByteStrings" $
+        property $ do
+          a <- forAll (Gen.bytes (Range.linear 0 128))
+          b <- forAll (Gen.bytes (Range.linear 0 128))
+          constTimePasswordEq a a === True
+          constTimePasswordEq a b === (a == b)
+    , testProperty "Argon2id and PBKDF2-SHA256 round-trip arbitrary passwords with colons/dollars/NULs" $
+        property $ do
+          pw <- forAll (Gen.bytes (Range.linear 1 64))
+          wrongPw <- forAll (Gen.filter (/= pw) (Gen.bytes (Range.linear 0 64)))
+          salt <- forAll (Gen.bytes (Range.singleton 16))
+          hArgon <- evalEither (formatArgon2idHash 64 1 1 32 salt pw)
+          verifyPasswordHash hArgon pw === True
+          verifyPasswordHash hArgon wrongPw === False
+          hPbkdf <- evalEither (formatPbkdf2Sha256Hash 100 32 salt pw)
+          verifyPasswordHash hPbkdf pw === True
+          verifyPasswordHash hPbkdf wrongPw === False
+    ]
