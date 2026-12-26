@@ -2199,6 +2199,88 @@ handleAdminSessionCoaRoute ::
   IO (Maybe (Int, Value))
 handleAdminSessionCoaRoute srv method segs query body =
   case (method, segs) of
+    ("GET", ["v1", "acct-wal"]) -> do
+      rcfg <- readConfigStore (srvConfigStore srv)
+      let walCfg = cfgDetailWal (rcfgRaw rcfg)
+      case srvDetailWal srv of
+        Nothing ->
+          pure $
+            Just
+              ( 200
+              , object
+                  [ "enabled" .= False
+                  , "queue_depth" .= (0 :: Int)
+                  , "spooled_bytes" .= (0 :: Int)
+                  ]
+              )
+        Just dw -> do
+          ws <- getDetailWalStats dw
+          pure $
+            Just
+              ( 200
+              , object
+                  [ "enabled" .= True
+                  , "directory" .= dwcDir walCfg
+                  , "max_disk_bytes" .= dwcMaxDiskBytes walCfg
+                  , "queue_depth" .= wsQueueDepth ws
+                  , "spooled_bytes" .= wsSpooledBytes ws
+                  , "write_segment" .= wsWriteSegId ws
+                  , "read_segment" .= wsReadSegId ws
+                  , "read_offset" .= wsReadOffset ws
+                  ]
+              )
+    ("POST", ["v1", "acct-wal", "flush"]) ->
+      case srvDetailWal srv of
+        Nothing ->
+          pure $
+            Just
+              ( 400
+              , object ["error" .= ("Durable accounting WAL (detail_wal) is not enabled" :: Text)]
+              )
+        Just dw -> do
+          let deliverWal tid pkt = do
+                rcfgNow <- readConfigStore (srvConfigStore srv)
+                case Map.lookup tid (rcfgUpstreams rcfgNow) of
+                  Nothing -> pure (Left ("Unknown accounting WAL target: " <> unTargetId tid))
+                  Just ud -> do
+                    drained <- isTargetDrained (srvHealth srv) tid
+                    h <- getTargetHealth (srvHealth srv) tid `catchSync` (\_ -> pure TargetHealthy)
+                    if drained || h == TargetDead
+                      then pure (Left ("Accounting WAL target unavailable: " <> unTargetId tid))
+                      else do
+                        let upDict = rcfgDictionary rcfgNow
+                            upSec = upstreamSecret ud
+                            retx = singleShotPolicy (max 250 (udTimeoutMs ud))
+                            buildOut ver pid mTok _ =
+                              pure $
+                                case ver of
+                                  Radius11 ->
+                                    let tok = maybe (pktAuthenticator pkt) id mTok
+                                     in pkt {pktId = 0, pktAuthenticator = tok, pktAvps = filter (\a -> avpType a /= 80) (pktAvps pkt)}
+                                  Radius10 ->
+                                    finalizeRequest upDict upSec False (pkt {pktId = pid})
+                        eOut <- sendToUpstreamWithRetransmitVersioned (srvPoolMgr srv) tid retx (\_ _ -> pure ()) buildOut
+                        pure (fmap (\(_, p, _) -> p) eOut)
+              flushLoop :: Int -> Int -> IO Int
+              flushLoop 0 acc = pure acc
+              flushLoop remN acc = do
+                dictNow <- rcfgDictionary <$> readConfigStore (srvConfigStore srv)
+                eDid <- replayNextWalRecord dw dictNow deliverWal
+                case eDid of
+                  Right True -> flushLoop (remN - 1) (acc + 1)
+                  _ -> pure acc
+          flushed <- flushLoop 100 0
+          ws <- getDetailWalStats dw
+          pure $
+            Just
+              ( 200
+              , object
+                  [ "enabled" .= True
+                  , "flushed" .= flushed
+                  , "queue_depth" .= wsQueueDepth ws
+                  , "spooled_bytes" .= wsSpooledBytes ws
+                  ]
+              )
     ("GET", ["v1", "sessions"]) -> do
       rcfg <- readConfigStore (srvConfigStore srv)
       let enabled = scEnabled (cfgSessions (rcfgRaw rcfg))

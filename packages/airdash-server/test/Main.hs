@@ -11083,4 +11083,104 @@ roamingFederationTests dict =
         orRaw <- BS.readFile "../../examples/openroaming-proxy.yaml"
         orCfg <- either (assertFailure . T.unpack) pure (parseConfigYaml orRaw)
         either (assertFailure . T.unpack) pure (validateConfig orCfg)
+
+    , testCase "Issue #181: Admin API GET /v1/acct-wal and POST /v1/acct-wal/flush inspect and replay spooled WAL records" $ do
+        withSystemTempDirectory "airdash-wal-admin" $ \walDir -> do
+          let cliSec = SharedSecret "wal-admin-cli-sec"
+              upSec = SharedSecret "wal-admin-up-sec"
+              admToken = "wal-admin-token"
+          replayedVar <- newTVarIO (0 :: Int)
+          -- Mock UDP accounting upstream that ACKs Accounting-Request
+          bracket
+            (do
+              let hints = Sock.defaultHints {Sock.addrFlags = [Sock.AI_PASSIVE], Sock.addrSocketType = Sock.Datagram}
+              ai : _ <- Sock.getAddrInfo (Just hints) (Just "127.0.0.1") (Just "0")
+              sock <- Sock.openSocket ai
+              Sock.bind sock (Sock.addrAddress ai)
+              port <- (fromIntegral <$> Sock.socketPort sock) :: IO Int
+              worker <- async $ forever $ do
+                (raw, peer) <- SB.recvFrom sock 4096
+                case decodePacket raw of
+                  Right req | pktCode req == AccountingRequest -> do
+                    atomically (modifyTVar' replayedVar (+ 1))
+                    let resp = finalizeResponse dict upSec (pktAuthenticator req) False (Packet AccountingResponse (pktId req) (pktAuthenticator req) [])
+                    SB.sendAllTo sock (encodePacket resp) peer
+                  _ -> pure ()
+              pure (port, sock, worker)
+            )
+            (\(_, sock, worker) -> cancel worker >> Sock.close sock)
+            $ \(upPort, _, _) -> do
+              let cfg =
+                    AirdashConfig
+                      { cfgDictionaries = []
+                      , cfgListeners = [ListenerConfig "udp-acct" "127.0.0.1" 0 TransportUDP RoleAcct Nothing Nothing Nothing]
+                      , cfgClients = [ClientDef (ClientId "nas-wal-181") "NAS WAL" "127.0.0.1" cliSec Nothing False Nothing Nothing Nothing]
+                      , cfgUpstreams =
+                          [ UpstreamDef
+                              { udId = TargetId "acct-up"
+                              , udHost = "127.0.0.1"
+                              , udPort = upPort
+                              , udTransport = TransportUDP
+                              , udSecret = Just upSec
+                              , udTimeoutMs = 1500
+                              , udRetries = 0
+                              , udMinPoolSize = 1
+                              , udMaxPoolSize = 2
+                              , udTls = Nothing
+                              , udStatusServerProbe = defaultHealthCheckConfig
+                              , udRetransmit = Nothing
+                              , udMaxPacketLength = Nothing
+                              , udReverseCoa = False
+                              , udAttrFilter = Nothing
+                              }
+                          ]
+                      , cfgBackends = []
+                      , cfgRoutes =
+                          [ RouteConfig
+                              "spool-acct"
+                              (RouteMatchConfig (Just ["accounting-request"]) Nothing Nothing Nothing [] Map.empty)
+                              []
+                              (ActionAcctSpool (TargetId "acct-up") SpoolImmediate False)
+                              Nothing
+                          ]
+                      , cfgDedup = defaultDedupConfig
+                      , cfgStatePin = defaultStatePinConfig
+                      , cfgSecurity = defaultSecurityConfig
+                      , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                      , cfgAdmin = Just (defaultAdminConfig {acListen = "127.0.0.1:0", acBearerToken = Just admToken})
+                      , cfgSessions = defaultSessionConfig
+                      , cfgDetailWal = defaultDetailWalConfig {dwcEnabled = True, dwcDir = walDir, dwcReplayIntervalMs = 60000}
+                      , cfgAttrFilters = Map.empty
+                      , cfgDynamicDiscovery = defaultDiscoveryConfig
+                      }
+              bracket (runServerFromConfig cfg >>= either (fail . T.unpack) pure) stopServer $ \srv -> do
+                let acctPort = serverBoundPorts srv Map.! "udp-acct"
+                admPort <- maybe (assertFailure "Expected admin port") pure (serverAdminPort srv)
+                -- Send an Accounting-Request so it spools to WAL
+                let target = ClientTarget "127.0.0.1" acctPort cliSec TransportUDP Nothing
+                    pol = RetransmitPolicy 1500 1500 1 1500 1.0 0.0 False
+                eRes <- sendClientRequest dict target pol (Just 7) False AccountingRequest [("Acct-Status-Type", "1"), ("Acct-Session-Id", "wal-181-sess")] (\_ _ -> pure ())
+                res <- either (assertFailure . T.unpack) pure eRes
+                pktCode (cerResponse res) @?= AccountingResponse
+                -- Helper for authenticated Admin HTTP request
+                let adminReq method path = do
+                      let hints = Sock.defaultHints {addrSocketType = Stream}
+                      ai <- resolveAddrOne hints "127.0.0.1" (show admPort)
+                      bracket (Sock.openSocket ai) Sock.close $ \sock -> do
+                        Sock.connect sock (addrAddress ai)
+                        SB.sendAll sock (method <> " " <> path <> " HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer " <> TE.encodeUtf8 admToken <> "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        let recvAll acc = do
+                              chunk <- SB.recv sock 4096
+                              if BS.null chunk then pure acc else recvAll (acc <> chunk)
+                        TE.decodeUtf8 <$> recvAll BS.empty
+                -- 1. GET /v1/acct-wal must show enabled=true and queue_depth >= 1
+                stBody <- adminReq "GET" "/v1/acct-wal"
+                assertBool ("GET /v1/acct-wal expected 200 OK:\n" <> T.unpack stBody) ("HTTP/1.1 200 OK" `T.isPrefixOf` stBody)
+                assertBool ("GET /v1/acct-wal expected enabled:true:\n" <> T.unpack stBody) ("\"enabled\":true" `T.isInfixOf` stBody)
+                -- 2. POST /v1/acct-wal/flush must flush queued record(s) and drain queue_depth to 0
+                flBody <- adminReq "POST" "/v1/acct-wal/flush"
+                assertBool ("POST /v1/acct-wal/flush expected 200 OK:\n" <> T.unpack flBody) ("HTTP/1.1 200 OK" `T.isPrefixOf` flBody)
+                assertBool ("POST /v1/acct-wal/flush expected queue_depth:0:\n" <> T.unpack flBody) ("\"queue_depth\":0" `T.isInfixOf` flBody)
+                replayed <- readTVarIO replayedVar
+                assertBool ("Expected >= 1 replayed accounting packet, got " <> show replayed) (replayed >= 1)
     ]

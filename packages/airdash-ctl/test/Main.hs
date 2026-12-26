@@ -202,6 +202,9 @@ tests =
               , (["coa", "disconnect", "--help"], ["--session", "--user", "--dry-run", "--timeout-ms"])
               , (["coa", "change", "--help"], ["--attr", "--dry-run", "/v1/coa/change"])
               , (["coa", "authorize-only", "--help"], ["State", "/v1/coa/authorize-only"])
+              , (["acct-wal", "--help"], ["status", "flush"])
+              , (["acct-wal", "status", "--help"], ["/v1/acct-wal", "queue"])
+              , (["acct-wal", "flush", "--help"], ["/v1/acct-wal/flush", "replay"])
               , (["metrics", "--help"], ["--metrics-url", "Prometheus"])
               , (["raw", "--help"], ["METHOD", "PATH", "--body"])
               ]
