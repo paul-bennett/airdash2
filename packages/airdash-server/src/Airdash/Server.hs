@@ -141,6 +141,12 @@ import Airdash.Transport.ReverseCoa
 import Airdash.Transport.Stream (StreamListenerLimits (..))
 import Airdash.Transport.TCP (startTcpListenerWithLimits)
 import Airdash.Transport.UDP (startUdpListenerWithCounter)
+import Airdash.Transport.Discovery
+  ( DynamicPeerManager
+  , discoverAndSendRadSec
+  , startDynamicPeerManager
+  , stopDynamicPeerManager
+  )
 import Airdash.Types
 
 data ClientTokenBucket = ClientTokenBucket
@@ -219,6 +225,7 @@ data AirdashServer = AirdashServer
   , srvHasUdpListeners :: !Bool
   , srvAdmin :: !(Maybe AdminHandle)
   , srvDetailWal :: !(Maybe DetailWal)
+  , srvDiscovery :: !(Maybe DynamicPeerManager)
   , srvConfigPath :: !(TVar (Maybe FilePath))
   , srvAdminExtraRoute :: !(TVar (ByteString -> [Text] -> [(Text, Text)] -> ByteString -> IO (Maybe (Int, Value))))
   }
@@ -695,7 +702,7 @@ startServerWithDict dict cfg mCustomPolicy runner =
                       extraRouteVar <- newTVarIO (\_ _ _ _ -> pure Nothing)
                       srvRef <- newTVarIO (Nothing :: Maybe AirdashServer)
                       let hasUdp = any (\l -> lcTransport l == TransportUDP) (cfgListeners cfg)
-                          buildBaseServer mAdmin mWal =
+                          buildBaseServer mAdmin mWal mDisc =
                             AirdashServer
                               { srvConfigStore = store
                               , srvDedup = dedup
@@ -725,6 +732,7 @@ startServerWithDict dict cfg mCustomPolicy runner =
                               , srvHasUdpListeners = hasUdp
                               , srvAdmin = mAdmin
                               , srvDetailWal = mWal
+                              , srvDiscovery = mDisc
                               , srvConfigPath = cfgPathVar
                               , srvAdminExtraRoute = extraRouteVar
                               }
@@ -851,6 +859,13 @@ startServerWithDict dict cfg mCustomPolicy runner =
                           shutdownTelemetry tel
                           pure (Left err)
                         Right mWal -> do
+                          mDisc <-
+                            if ddcEnabled (cfgDynamicDiscovery cfg)
+                              then do
+                                dm <- startDynamicPeerManager (cfgSecurity cfg) (cfgDynamicDiscovery cfg) tel
+                                setMuxDiscoverForward muxRt (discoverAndSendRadSec dm)
+                                pure (Just dm)
+                              else pure Nothing
                           case mWal of
                             Nothing -> pure ()
                             Just dw -> do
@@ -886,6 +901,7 @@ startServerWithDict dict cfg mCustomPolicy runner =
                           case eAdmin of
                             Left err -> do
                               maybe (pure ()) closeDetailWal mWal
+                              maybe (pure ()) stopDynamicPeerManager mDisc
                               atomically $ do
                                 writeTVar listenerStoppingVar True
                                 writeTVar forceCloseVar True
@@ -898,7 +914,7 @@ startServerWithDict dict cfg mCustomPolicy runner =
                               shutdownTelemetry tel
                               pure (Left err)
                             Right mAdmin -> do
-                              let srv = buildBaseServer mAdmin mWal
+                              let srv = buildBaseServer mAdmin mWal mDisc
                               atomically (writeTVar srvRef (Just srv))
                               recordGauge tel "airdash.config.generation" 1.0 []
                               emitRuntimeGauges tel startNs dedup pinCache sessionTbl authzStore
@@ -1001,6 +1017,7 @@ stopServerWithTimeout drainMs srv = do
   withMVar (srvReloadLock srv) $ \_ -> mask_ $ do
     atomically (writeTVar (srvForceClose srv) True)
     maybe (pure ()) closeDetailWal (srvDetailWal srv)
+    maybe (pure ()) stopDynamicPeerManager (srvDiscovery srv)
     uninterruptibleCancel (srvSweeper srv)
     mapM_ uninterruptibleCancel (srvStreamWorkers srv)
     mapM_ closeQuietly (srvUdpSockets srv)

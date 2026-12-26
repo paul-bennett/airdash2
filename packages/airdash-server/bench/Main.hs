@@ -101,6 +101,7 @@ main = do
             , cfgAdmin = Nothing
             , cfgSessions = defaultSessionConfig
             , cfgDetailWal = defaultDetailWalConfig
+            , cfgDynamicDiscovery = defaultDiscoveryConfig
             }
 
     eSrv <- runServerFromConfig cfg

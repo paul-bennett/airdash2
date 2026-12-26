@@ -63,6 +63,7 @@ import Airdash.Telemetry.Types
 import Airdash.Transport
 import Airdash.Transport.CertMatch
 import Airdash.Transport.Dial
+import Airdash.Transport.Discovery
 import Airdash.Transport.RadSec
 import Airdash.Transport.Revocation
 import Airdash.Transport.Stream
@@ -79,6 +80,7 @@ main = do
       testGroup
         "airdash"
         [ pureCoreTests dict
+        , rfc7585DiscoveryTests dict
         , configAndReloadTests dict
         , cacheTests
         , propertyTests
@@ -802,6 +804,7 @@ liveIntegrationTests dict =
                           , cfgAdmin = Nothing
                           , cfgSessions = defaultSessionConfig
                           , cfgDetailWal = defaultDetailWalConfig
+                          , cfgDynamicDiscovery = defaultDiscoveryConfig
                           , cfgTelemetry =
                               defaultTelemetryConfig
                                 { telServiceName = "airdash-test"
@@ -994,6 +997,7 @@ liveIntegrationTests dict =
                     , cfgAdmin = Nothing
                     , cfgSessions = defaultSessionConfig
                     , cfgDetailWal = defaultDetailWalConfig
+                    , cfgDynamicDiscovery = defaultDiscoveryConfig
                     }
                 -- Custom pure Haskell Policy using Pipeline combinators
                 routes =
@@ -1192,6 +1196,7 @@ liveIntegrationTests dict =
                     , cfgAdmin = Nothing
                     , cfgSessions = defaultSessionConfig
                     , cfgDetailWal = defaultDetailWalConfig
+                    , cfgDynamicDiscovery = defaultDiscoveryConfig
                     }
             eSrv <- runServerFromConfig cfg
             srv <- either (assertFailure . T.unpack) pure eSrv
@@ -1375,6 +1380,7 @@ liveIntegrationTests dict =
                   , cfgAdmin = Nothing
                   , cfgSessions = defaultSessionConfig
                   , cfgDetailWal = defaultDetailWalConfig
+                  , cfgDynamicDiscovery = defaultDiscoveryConfig
                   }
           eSrv <- runServerFromConfig cfg
           srv <- either (assertFailure . T.unpack) pure eSrv
@@ -1453,6 +1459,7 @@ liveIntegrationTests dict =
                   , cfgAdmin = Nothing
                   , cfgSessions = defaultSessionConfig
                   , cfgDetailWal = defaultDetailWalConfig
+                  , cfgDynamicDiscovery = defaultDiscoveryConfig
                   }
           eSrv <- runServerFromConfig cfg
           srv <- either (assertFailure . T.unpack) pure eSrv
@@ -1493,6 +1500,7 @@ liveIntegrationTests dict =
                 , cfgAdmin = Nothing
                 , cfgSessions = defaultSessionConfig
                 , cfgDetailWal = defaultDetailWalConfig
+                , cfgDynamicDiscovery = defaultDiscoveryConfig
                 }
             ioHandler :: CustomDbEffect a -> IO a
             ioHandler (FetchTenantVlan _) = do
@@ -1600,6 +1608,7 @@ liveIntegrationTests dict =
                 , cfgAdmin = Nothing
                 , cfgSessions = defaultSessionConfig
                 , cfgDetailWal = defaultDetailWalConfig
+                , cfgDynamicDiscovery = defaultDiscoveryConfig
                 }
         eSrv <- runServerFromConfig cfg
         srv <- either (assertFailure . T.unpack) pure eSrv
@@ -1862,6 +1871,7 @@ liveIntegrationTests dict =
                 , cfgAdmin = Nothing
                 , cfgSessions = defaultSessionConfig
                 , cfgDetailWal = defaultDetailWalConfig
+                , cfgDynamicDiscovery = defaultDiscoveryConfig
                 }
         Right srv <- runServerFromConfig cfg
         bracket (pure srv) stopServer $ \s -> do
@@ -1904,6 +1914,7 @@ liveIntegrationTests dict =
                 , cfgAdmin = Nothing
                 , cfgSessions = defaultSessionConfig
                 , cfgDetailWal = defaultDetailWalConfig
+                , cfgDynamicDiscovery = defaultDiscoveryConfig
                 }
             acceptAllPol _ = pure (DecisionAccept [])
         Right srv <- runServerWithPolicy cfg acceptAllPol
@@ -2009,6 +2020,7 @@ liveIntegrationTests dict =
                 , cfgAdmin = Nothing
                 , cfgSessions = defaultSessionConfig
                 , cfgDetailWal = defaultDetailWalConfig
+                , cfgDynamicDiscovery = defaultDiscoveryConfig
                 }
         Right srv <- runServerFromConfig cfg
         let port = serverBoundPorts srv Map.! "tcp-stop"
@@ -2180,6 +2192,7 @@ liveIntegrationTests dict =
                     , cfgAdmin = Nothing
                     , cfgSessions = defaultSessionConfig
                     , cfgDetailWal = defaultDetailWalConfig
+                    , cfgDynamicDiscovery = defaultDiscoveryConfig
                     }
                 cfgActive = mkCfg activeSrvCert activeSrvKey activeCliCert activeCliKey
                 cfgBadSrv = mkCfg badCert badKey activeCliCert activeCliKey
@@ -2381,6 +2394,7 @@ liveIntegrationTests dict =
                   , cfgAdmin = Nothing
                   , cfgSessions = defaultSessionConfig
                   , cfgDetailWal = defaultDetailWalConfig
+                  , cfgDynamicDiscovery = defaultDiscoveryConfig
                   }
               tryRadSecRequest port mCliCertKey pid = do
                 let tlsCfg =
@@ -2463,6 +2477,7 @@ liveIntegrationTests dict =
                 , cfgAdmin = Nothing
                 , cfgSessions = defaultSessionConfig
                 , cfgDetailWal = defaultDetailWalConfig
+                , cfgDynamicDiscovery = defaultDiscoveryConfig
                 }
             acceptAll _ = pure (DecisionAccept [])
         srvOn <- either (assertFailure . T.unpack) pure =<< runServerWithPolicy (mkCfg True) acceptAll
@@ -2576,6 +2591,7 @@ liveIntegrationTests dict =
                 , cfgAdmin = Nothing
                 , cfgSessions = defaultSessionConfig
                 , cfgDetailWal = defaultDetailWalConfig
+                , cfgDynamicDiscovery = defaultDiscoveryConfig
                 }
         assertBool "auditConfigWarnings flags <16-byte UDP secret" (any ("weak UDP shared secret" `T.isInfixOf`) (auditConfigWarnings weakCfg))
         case validateConfig (weakCfg {cfgSecurity = defaultSecurityConfig {secMinUdpSecretBytes = 16}}) of
@@ -2619,6 +2635,7 @@ liveIntegrationTests dict =
                 , cfgAdmin = Nothing
                 , cfgSessions = defaultSessionConfig
                 , cfgDetailWal = defaultDetailWalConfig
+                , cfgDynamicDiscovery = defaultDiscoveryConfig
                 }
             acceptAll _ = pure (DecisionAccept [])
         srv <- either (assertFailure . T.unpack) pure =<< runServerWithPolicy liveCfg acceptAll
@@ -2681,6 +2698,7 @@ liveIntegrationTests dict =
                 , cfgAdmin = Nothing
                 , cfgSessions = defaultSessionConfig
                 , cfgDetailWal = defaultDetailWalConfig
+                , cfgDynamicDiscovery = defaultDiscoveryConfig
                 }
             pol pkt =
               case pktCode pkt of
@@ -2840,6 +2858,7 @@ liveIntegrationTests dict =
                       , cfgAdmin = Nothing
                       , cfgSessions = defaultSessionConfig
                       , cfgDetailWal = defaultDetailWalConfig
+                      , cfgDynamicDiscovery = defaultDiscoveryConfig
                       }
                   routeByUser pkt = do
                     let target =
@@ -2923,6 +2942,7 @@ liveIntegrationTests dict =
                 , cfgAdmin = Nothing
                 , cfgSessions = defaultSessionConfig
                 , cfgDetailWal = defaultDetailWalConfig
+                , cfgDynamicDiscovery = defaultDiscoveryConfig
                 }
             acceptAll _ = pure (DecisionAccept [])
         srv <- either (assertFailure . T.unpack) pure =<< runServerWithPolicy cfg acceptAll
@@ -3043,6 +3063,7 @@ liveIntegrationTests dict =
                   , cfgAdmin = Nothing
                   , cfgSessions = defaultSessionConfig
                   , cfgDetailWal = defaultDetailWalConfig
+                  , cfgDynamicDiscovery = defaultDiscoveryConfig
                   }
           srv <- either (assertFailure . T.unpack) pure =<< runServerFromConfig cfg
           bracket (pure srv) stopServer $ \s -> do
@@ -3127,6 +3148,7 @@ liveIntegrationTests dict =
                 , cfgAdmin = Nothing
                 , cfgSessions = defaultSessionConfig
                 , cfgDetailWal = defaultDetailWalConfig
+                , cfgDynamicDiscovery = defaultDiscoveryConfig
                 }
             acceptAll _ = pure (DecisionAccept [])
         srv <- either (assertFailure . T.unpack) pure =<< runServerWithPolicy cfg acceptAll
@@ -3298,6 +3320,7 @@ liveIntegrationTests dict =
                   , cfgAdmin = Nothing
                   , cfgSessions = defaultSessionConfig
                   , cfgDetailWal = defaultDetailWalConfig
+                  , cfgDynamicDiscovery = defaultDiscoveryConfig
                   , cfgTelemetry =
                       defaultTelemetryConfig
                         { telServiceName = "airdash-grpc-test"
@@ -3395,6 +3418,7 @@ liveIntegrationTests dict =
                   , cfgAdmin = Nothing
                   , cfgSessions = defaultSessionConfig
                   , cfgDetailWal = defaultDetailWalConfig
+                  , cfgDynamicDiscovery = defaultDiscoveryConfig
                   }
           bracket (startServer cfg Nothing >>= either (fail . T.unpack) pure) stopServer $ \srv -> do
             Just authPort <- pure (Map.lookup "auth-122" (serverBoundPorts srv))
@@ -3731,6 +3755,7 @@ liveIntegrationTests dict =
                   Nothing
                   defaultSessionConfig
                   defaultDetailWalConfig
+                  defaultDiscoveryConfig
           assertBool "Plaintext http:// REST backend must emit audit warning" (any ("plaintext http://" `T.isInfixOf`) (auditConfigWarnings (mkCfg "http://auth.internal:8080")))
           auditConfigWarnings (mkCfg "https://auth.internal:8443") @?= []
     , testCase "Issue #126: stream write timeout disconnects single-packet slow reader, cancels handlers, handles 1-byte trickles, and avoids RadSec TLS.bye deadlock" $ do
@@ -4132,6 +4157,7 @@ liveIntegrationTests dict =
                 Nothing
                 defaultSessionConfig
                 defaultDetailWalConfig
+                  defaultDiscoveryConfig
             cfgShown = T.pack (show fullCfg)
         assertBool "TelemetryConfig Show must redact OTLP headers" (not ("OTLP_TOK_333" `T.isInfixOf` T.pack (show telCfg)))
         assertBool "AirdashConfig Show must redact client secret" (not ("CLIENT_SEC_555" `T.isInfixOf` cfgShown))
@@ -4344,6 +4370,7 @@ liveIntegrationTests dict =
                   , cfgAdmin = Nothing
                   , cfgSessions = defaultSessionConfig
                   , cfgDetailWal = defaultDetailWalConfig
+                  , cfgDynamicDiscovery = defaultDiscoveryConfig
                   }
           eSrv <- startServer cfgBusy Nothing
           case eSrv of
@@ -4586,6 +4613,7 @@ liveIntegrationTests dict =
                 , cfgAdmin = Nothing
                 , cfgSessions = defaultSessionConfig
                 , cfgDetailWal = defaultDetailWalConfig
+                , cfgDynamicDiscovery = defaultDiscoveryConfig
                 }
             customPol :: Policy
             customPol _ = pure (DecisionAccept [RawAvp 18 "from-custom-policy"])
@@ -5374,6 +5402,7 @@ liveIntegrationTests dict =
                           , cfgAdmin = Nothing
                           , cfgSessions = defaultSessionConfig
                           , cfgDetailWal = defaultDetailWalConfig
+                          , cfgDynamicDiscovery = defaultDiscoveryConfig
                           }
                   eSrv <- startServer srvCfg Nothing
                   srv <- either (assertFailure . T.unpack) pure eSrv
@@ -5474,6 +5503,7 @@ liveIntegrationTests dict =
                       , cfgAdmin = Nothing
                       , cfgSessions = defaultSessionConfig
                       , cfgDetailWal = defaultDetailWalConfig
+                      , cfgDynamicDiscovery = defaultDiscoveryConfig
                       , cfgTelemetry =
                           defaultTelemetryConfig
                             { telEnableInMemory = True
@@ -5662,6 +5692,7 @@ liveIntegrationTests dict =
                 , cfgAdmin = Nothing
                 , cfgSessions = defaultSessionConfig
                 , cfgDetailWal = defaultDetailWalConfig
+                , cfgDynamicDiscovery = defaultDiscoveryConfig
                 }
             pol :: Policy
             pol pkt = do
@@ -5813,6 +5844,7 @@ liveIntegrationTests dict =
                     , cfgAdmin = Nothing
                     , cfgSessions = defaultSessionConfig
                     , cfgDetailWal = defaultDetailWalConfig
+                    , cfgDynamicDiscovery = defaultDiscoveryConfig
                     }
             eSrv <- runServerFromConfig cfg
             srv <- either (assertFailure . T.unpack) pure eSrv
@@ -5931,6 +5963,7 @@ liveIntegrationTests dict =
                   , cfgAdmin = Nothing
                   , cfgSessions = defaultSessionConfig
                   , cfgDetailWal = defaultDetailWalConfig
+                  , cfgDynamicDiscovery = defaultDiscoveryConfig
                   }
           eStuckSrv <- runServerFromConfig stuckCfg
           stuckSrv <- either (assertFailure . T.unpack) pure eStuckSrv
@@ -6042,6 +6075,7 @@ liveIntegrationTests dict =
                 , cfgAdmin = Nothing
                 , cfgSessions = defaultSessionConfig
                 , cfgDetailWal = defaultDetailWalConfig
+                , cfgDynamicDiscovery = defaultDiscoveryConfig
                 }
         replicateM_ 20 $ do
           eSrv <- runServerFromConfig cfg
@@ -6451,6 +6485,7 @@ liveIntegrationTests dict =
                       , cfgAdmin = Nothing
                       , cfgSessions = defaultSessionConfig
                       , cfgDetailWal = defaultDetailWalConfig
+                      , cfgDynamicDiscovery = defaultDiscoveryConfig
                       }
               eSrv <- runServerFromConfig cfg
               srv <- either (assertFailure . T.unpack) pure eSrv
@@ -6758,6 +6793,7 @@ liveIntegrationTests dict =
                   , cfgAdmin = Nothing
                   , cfgSessions = defaultSessionConfig
                   , cfgDetailWal = defaultDetailWalConfig
+                  , cfgDynamicDiscovery = defaultDiscoveryConfig
                   }
               echoClientIdPolicy :: Policy
               echoClientIdPolicy _ = do
@@ -6837,6 +6873,7 @@ liveIntegrationTests dict =
                   , cfgAdmin = Nothing
                   , cfgSessions = defaultSessionConfig
                   , cfgDetailWal = defaultDetailWalConfig
+                  , cfgDynamicDiscovery = defaultDiscoveryConfig
                   }
               acceptPol :: Policy
               acceptPol _ = pure (DecisionAccept [RawAvp 18 "crl-ok"])
@@ -6908,6 +6945,7 @@ liveIntegrationTests dict =
                       , cfgAdmin = Nothing
                       , cfgSessions = defaultSessionConfig
                       , cfgDetailWal = defaultDetailWalConfig
+                      , cfgDynamicDiscovery = defaultDiscoveryConfig
                       }
               acceptPol :: Policy
               acceptPol _ = pure (DecisionAccept [RawAvp 18 "alpn-ok"])
@@ -7008,6 +7046,7 @@ liveIntegrationTests dict =
                         , cfgAdmin = Nothing
                         , cfgSessions = defaultSessionConfig
                         , cfgDetailWal = defaultDetailWalConfig
+                        , cfgDynamicDiscovery = defaultDiscoveryConfig
                         }
                 acceptPol :: Policy
                 acceptPol _ = pure (DecisionAccept [RawAvp 18 "ocsp-ok"])
@@ -7166,6 +7205,7 @@ liveIntegrationTests dict =
                   , cfgAdmin = Nothing
                   , cfgSessions = defaultSessionConfig
                   , cfgDetailWal = defaultDetailWalConfig
+                  , cfgDynamicDiscovery = defaultDiscoveryConfig
                   }
               echoUserPol :: Policy
               echoUserPol pkt = do
@@ -7341,6 +7381,7 @@ liveIntegrationTests dict =
                   , cfgAdmin = Nothing
                   , cfgSessions = defaultSessionConfig
                   , cfgDetailWal = defaultDetailWalConfig
+                  , cfgDynamicDiscovery = defaultDiscoveryConfig
                   }
           Right srv <- runServerFromConfig srvCfg
           flip finally (stopServer srv) $ do
@@ -7462,6 +7503,7 @@ liveIntegrationTests dict =
                   , cfgAdmin = Nothing
                   , cfgSessions = defaultSessionConfig
                   , cfgDetailWal = defaultDetailWalConfig
+                  , cfgDynamicDiscovery = defaultDiscoveryConfig
                   }
           Right upSrv <- runServerFromConfig upCfg
           flip finally (stopServer upSrv) $ do
@@ -7509,6 +7551,7 @@ liveIntegrationTests dict =
                     , cfgAdmin = Nothing
                     , cfgSessions = defaultSessionConfig
                     , cfgDetailWal = defaultDetailWalConfig
+                    , cfgDynamicDiscovery = defaultDiscoveryConfig
                     }
             Right proxySrv <- runServerFromConfig proxyCfg
             flip finally (stopServer proxySrv) $ do
@@ -7708,6 +7751,7 @@ liveIntegrationTests dict =
                   , cfgAdmin = Nothing
                   , cfgSessions = defaultSessionConfig
                   , cfgDetailWal = defaultDetailWalConfig
+                  , cfgDynamicDiscovery = defaultDiscoveryConfig
                   }
           Right fipsSrv <- runServerFromConfig fipsSrvCfg
           flip finally (stopServer fipsSrv) $ do
@@ -7817,6 +7861,7 @@ liveIntegrationTests dict =
                   , cfgAdmin = Nothing
                   , cfgSessions = defaultSessionConfig
                   , cfgDetailWal = defaultDetailWalConfig
+                  , cfgDynamicDiscovery = defaultDiscoveryConfig
                   }
               slowEchoPol :: PolicyExt IO
               slowEchoPol pkt = do
@@ -7890,6 +7935,7 @@ liveIntegrationTests dict =
                   , cfgAdmin = Nothing
                   , cfgSessions = defaultSessionConfig
                   , cfgDetailWal = defaultDetailWalConfig
+                  , cfgDynamicDiscovery = defaultDiscoveryConfig
                   }
           Right dualSrv <- runServerFromConfig dualCfg
           flip finally (stopServer dualSrv) $ do
@@ -7969,6 +8015,7 @@ liveIntegrationTests dict =
                   , cfgAdmin = Nothing
                   , cfgSessions = defaultSessionConfig
                   , cfgDetailWal = defaultDetailWalConfig
+                  , cfgDynamicDiscovery = defaultDiscoveryConfig
                   }
           Right up11Srv <- runServerWithPolicy up11Cfg up11Policy
           flip finally (stopServer up11Srv) $ do
@@ -8012,6 +8059,7 @@ liveIntegrationTests dict =
                     , cfgAdmin = Nothing
                     , cfgSessions = defaultSessionConfig
                     , cfgDetailWal = defaultDetailWalConfig
+                    , cfgDynamicDiscovery = defaultDiscoveryConfig
                     }
             Right proxy10To11 <- runServerFromConfig proxy10To11Cfg
             flip finally (stopServer proxy10To11) $ do
@@ -8076,6 +8124,7 @@ liveIntegrationTests dict =
                   , cfgAdmin = Nothing
                   , cfgSessions = defaultSessionConfig
                   , cfgDetailWal = defaultDetailWalConfig
+                  , cfgDynamicDiscovery = defaultDiscoveryConfig
                   }
           Right up10Srv <- runServerWithPolicy up10Cfg up10Policy
           flip finally (stopServer up10Srv) $ do
@@ -8118,6 +8167,7 @@ liveIntegrationTests dict =
                     , cfgAdmin = Nothing
                     , cfgSessions = defaultSessionConfig
                     , cfgDetailWal = defaultDetailWalConfig
+                    , cfgDynamicDiscovery = defaultDiscoveryConfig
                     }
             Right proxy11To10 <- runServerFromConfig proxy11To10Cfg
             flip finally (stopServer proxy11To10) $ do
@@ -8190,6 +8240,7 @@ liveIntegrationTests dict =
                 , cfgAdmin = Nothing
                 , cfgSessions = defaultSessionConfig
                 , cfgDetailWal = defaultDetailWalConfig
+                , cfgDynamicDiscovery = defaultDiscoveryConfig
                 }
             countingCoaPol :: PolicyExt IO
             countingCoaPol _ = do
@@ -8394,6 +8445,7 @@ liveIntegrationTests dict =
                   , cfgAdmin = Nothing
                   , cfgSessions = defaultSessionConfig
                   , cfgDetailWal = defaultDetailWalConfig
+                  , cfgDynamicDiscovery = defaultDiscoveryConfig
                   }
           Right upSrv <- runServerFromConfig upCfg
           flip finally (stopServer upSrv) $ do
@@ -8441,6 +8493,7 @@ liveIntegrationTests dict =
                     , cfgAdmin = Just admCfg
                     , cfgSessions = defaultSessionConfig
                     , cfgDetailWal = defaultDetailWalConfig
+                    , cfgDynamicDiscovery = defaultDiscoveryConfig
                     }
             Right srv <- runServerFromConfig srvCfg
             flip finally (stopServer srv) $ do
@@ -8542,6 +8595,7 @@ liveIntegrationTests dict =
                   , cfgAdmin = Just (defaultAdminConfig {acListen = "127.0.0.1:0", acTls = Just srvTls})
                   , cfgSessions = defaultSessionConfig
                   , cfgDetailWal = defaultDetailWalConfig
+                  , cfgDynamicDiscovery = defaultDiscoveryConfig
                   }
           Right httpsSrv <- runServerFromConfig httpsSrvCfg
           flip finally (stopServer httpsSrv) $ do
@@ -8689,6 +8743,7 @@ liveIntegrationTests dict =
                     , cfgAdmin = Just (defaultAdminConfig {acListen = "127.0.0.1:0"})
                     , cfgSessions = defaultSessionConfig {scEnabled = True}
                     , cfgDetailWal = defaultDetailWalConfig
+                    , cfgDynamicDiscovery = defaultDiscoveryConfig
                     }
             Right srv <- runServerFromConfig srvCfg
             flip finally (stopServer srv) $ do
@@ -8948,6 +9003,7 @@ liveIntegrationTests dict =
                   , cfgAdmin = Nothing
                   , cfgSessions = defaultSessionConfig
                   , cfgDetailWal = defaultDetailWalConfig
+                  , cfgDynamicDiscovery = defaultDiscoveryConfig
                   }
           Right upSrv <- runServerFromConfig upCfg
           flip finally (stopServer upSrv) $
@@ -8992,6 +9048,7 @@ liveIntegrationTests dict =
                       , cfgAdmin = Just (defaultAdminConfig {acListen = "127.0.0.1:0", acBearerTokenFile = Just tokFile})
                       , cfgSessions = defaultSessionConfig {scEnabled = True}
                       , cfgDetailWal = defaultDetailWalConfig
+                      , cfgDynamicDiscovery = defaultDiscoveryConfig
                       }
               Right srv <- runServerFromConfig srvCfg
               flip finally (stopServer srv) $ do
@@ -9141,6 +9198,7 @@ liveIntegrationTests dict =
                   , cfgAdmin = Just (defaultAdminConfig {acListen = "127.0.0.1:0", acTls = Just srvTls})
                   , cfgSessions = defaultSessionConfig
                   , cfgDetailWal = defaultDetailWalConfig
+                  , cfgDynamicDiscovery = defaultDiscoveryConfig
                   }
           Right httpsSrv <- runServerFromConfig httpsSrvCfg
           flip finally (stopServer httpsSrv) $ do
@@ -9331,6 +9389,7 @@ liveIntegrationTests dict =
                 , cfgAdmin = Nothing
                 , cfgSessions = defaultSessionConfig
                 , cfgDetailWal = defaultDetailWalConfig
+                , cfgDynamicDiscovery = defaultDiscoveryConfig
                 }
         Right hop2Srv <- runServerFromConfig hop2Cfg
         let hop2Port = Map.findWithDefault 0 "coa-hop2" (serverBoundPorts hop2Srv)
@@ -10234,3 +10293,206 @@ readProcessWithExitCode cmd args inp = do
   case mRes of
     Just res -> pure res
     Nothing -> ioError (userError (cmd <> " " <> show args <> " timed out after 25s"))
+
+-- ---------------------------------------------------------------------------
+-- Issue #6: RFC 7585 Dynamic Peer Discovery (DNS NAPTR/SRV) Tests
+-- ---------------------------------------------------------------------------
+
+rfc7585DiscoveryTests :: Dictionary -> TestTree
+rfc7585DiscoveryTests dict =
+  testGroup
+    "RFC 7585 Dynamic Peer Discovery (#6)"
+    [ testCase "Pure DNS NAPTR & SRV wire codecs round-trip and fail closed on pointer loops / truncation" $ do
+        qWire <- either (assertFailure . T.unpack) pure (encodeDnsQuery 0x1234 "uni.example" dnsTypeNaptr)
+        assertBool "DNS query must be >= 12 bytes" (BS.length qWire >= 12)
+        -- Reject invalid domain names
+        assertBool "Empty realm rejected" (either (const True) (const False) (encodeDnsQuery 1 "" dnsTypeNaptr))
+        assertBool "Control char rejected" (either (const True) (const False) (encodeDnsQuery 1 "bad\n.example" dnsTypeNaptr))
+        -- NAPTR round-trip
+        let naptrs =
+              [ NaptrRecord 100 10 "s" "aaa+auth:radius.tls.tcp" "" "_radsec._tcp.uni.example" 300
+              , NaptrRecord 200 20 "s" "x-eduroam:radius.tls" "" "_radsec._tcp.backup.uni.example" 600
+              ]
+        nWire <- either (assertFailure . T.unpack) pure (encodeDnsNaptrResponse 0x1234 "uni.example" naptrs)
+        decodeDnsNaptrResponse 0x1234 nWire @?= Right naptrs
+        -- Wrong transaction ID rejected
+        assertBool "Mismatched txid rejected" (either (const True) (const False) (decodeDnsNaptrResponse 0x9999 nWire))
+        -- SRV round-trip
+        let srvs =
+              [ SrvRecord 10 50 2083 "radsec1.uni.example" 300
+              , SrvRecord 20 10 2083 "radsec2.uni.example" 300
+              ]
+        sWire <- either (assertFailure . T.unpack) pure (encodeDnsSrvResponse 0x5678 "_radsec._tcp.uni.example" srvs)
+        decodeDnsSrvResponse 0x5678 sWire @?= Right srvs
+        -- Self-referential DNS compression pointer loop must return Left, never hang
+        let loopPkt =
+              BS.pack
+                [ 0x12, 0x34 -- ID
+                , 0x81, 0x80 -- Flags: standard response
+                , 0x00, 0x01 -- QDCOUNT=1
+                , 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+                , 0xC0, 0x0C -- Compression pointer to offset 12 (self-loop!)
+                , 0x00, 0x23, 0x00, 0x01
+                ]
+        assertBool "Compression pointer loop returns Left" (either (const True) (const False) (decodeDnsNaptrResponse 0x1234 loopPkt))
+
+    , testCase "RFC 7585 NAPTR/SRV selection ordering and realm safety allowlist" $ do
+        let naptrs =
+              [ NaptrRecord 200 10 "s" "aaa+auth:radius.tls.tcp" "" "_radsec._tcp.slow.example" 300
+              , NaptrRecord 50 10 "a" "aaa+auth:radius.tls.tcp" "" "ignored-non-s-flag.example" 300
+              , NaptrRecord 50 10 "s" "x-other:http" "" "_http._tcp.ignored.example" 300
+              , NaptrRecord 100 20 "s" "x-eduroam:radius.tls" "" "_radsec._tcp.eduroam.example" 300
+              , NaptrRecord 100 5 "s" "aaa+auth:radius.tls.tcp" "" "_radsec._tcp.fast.example" 300
+              ]
+            selected = selectNaptrRecords defaultRfc7585Services naptrs
+        map nrReplacement selected @?= ["_radsec._tcp.fast.example", "_radsec._tcp.eduroam.example", "_radsec._tcp.slow.example"]
+
+        let srvs =
+              [ SrvRecord 20 10 2083 "b.example" 300
+              , SrvRecord 10 5 2083 "a-low.example" 300
+              , SrvRecord 10 50 2083 "a-high.example" 300
+              , SrvRecord 1 100 2083 "." 300 -- RFC 2782 "service not available" root target
+              , SrvRecord 1 100 0 "badport.example" 300
+              ]
+        map srTarget (orderSrvRecords srvs) @?= ["a-high.example", "a-low.example", "b.example"]
+
+        -- Realm safety & allowlist
+        assertBool "Valid domain passes with empty allowlist" (isSafeRealmForDiscovery [] "uni.edu")
+        assertBool "Single-label realm rejected" (not (isSafeRealmForDiscovery [] "localhost"))
+        assertBool "IPv4 literal rejected" (not (isSafeRealmForDiscovery [] "192.0.2.1"))
+        assertBool "Leading dot rejected" (not (isSafeRealmForDiscovery [] ".uni.edu"))
+        assertBool "Exact allowlist matches" (isSafeRealmForDiscovery ["uni.edu"] "UNI.EDU")
+        assertBool "Suffix allowlist matches subdomain" (isSafeRealmForDiscovery [".ac.uk"] "ox.ac.uk")
+        assertBool "Disallowed realm rejected" (not (isSafeRealmForDiscovery [".ac.uk"] "evil.com"))
+
+    , testCase "runPolicyPure executes routeDynamicDiscovery and YAML validateConfig enforces PKI & bounds" $ do
+        let reqPkt =
+              either (error . show) id $
+                setAttrByName dict "User-Name" (ValText "home.ac.uk!alice@visited.ac.uk")
+                  (Packet AccessRequest 1 zeroAuthenticator [])
+            okReply =
+              either (error . show) id $
+                setAttrByName dict "Reply-Message" (ValText "roamed-ok")
+                  (Packet AccessAccept 1 zeroAuthenticator [])
+            env =
+              (defaultPureEnv dict sampleContext sampleTime)
+                { peDiscoverForward = \realm _svcs fwdPkt ->
+                    if realm == "visited.ac.uk"
+                      && getAttrByName dict "User-Name" fwdPkt == Right (Just (ValText "alice@home.ac.uk"))
+                      then Right okReply
+                      else Left ("Unexpected realm/user: " <> realm)
+                }
+            (dec, _) = runPolicyPure env (routeDynamicDiscovery [] True) reqPkt
+        case dec of
+          DecisionRespond r -> getAttrByName dict "Reply-Message" r @?= Right (Just (ValText "roamed-ok"))
+          other -> assertFailure ("Expected DecisionRespond, got: " <> show other)
+
+        -- YAML validation: insecure_skip_verify or missing ca_file must fail validateConfig!
+        let badYamlNoCa =
+              T.unlines
+                [ "dynamic_discovery:"
+                , "  enabled: true"
+                , "  tls:"
+                , "    insecure_skip_verify: false"
+                , "routes:"
+                , "  - name: dyn"
+                , "    action:"
+                , "      type: dynamic_discovery"
+                ]
+        case parseConfigYaml (TE.encodeUtf8 badYamlNoCa) of
+          Left err -> assertBool ("Expected ca_file error, got: " <> T.unpack err) ("ca_file" `T.isInfixOf` err)
+          Right cfg1 ->
+            case validateConfig cfg1 of
+              Left err -> assertBool ("Expected ca_file error, got: " <> T.unpack err) ("ca_file" `T.isInfixOf` err)
+              Right () -> assertFailure "Expected validateConfig to reject dynamic_discovery without tls.ca_file"
+
+        let badYamlSkipVerify =
+              T.unlines
+                [ "dynamic_discovery:"
+                , "  enabled: true"
+                , "  tls:"
+                , "    ca_file: /tmp/ca.pem"
+                , "    insecure_skip_verify: true"
+                , "routes:"
+                , "  - name: dyn"
+                , "    action:"
+                , "      type: dynamic_discovery"
+                ]
+        case parseConfigYaml (TE.encodeUtf8 badYamlSkipVerify) of
+          Left err -> assertBool ("Expected insecure_skip_verify error, got: " <> T.unpack err) ("insecure_skip_verify" `T.isInfixOf` err)
+          Right cfg2 ->
+            case validateConfig cfg2 of
+              Left err -> assertBool ("Expected insecure_skip_verify error, got: " <> T.unpack err) ("insecure_skip_verify" `T.isInfixOf` err)
+              Right () -> assertFailure "Expected validateConfig to reject dynamic_discovery with insecure_skip_verify: true"
+
+    , testCase "Live UDP mock DNS server: NAPTR -> SRV discovery, positive TTL cache, negative cache, and realm allowlist" $ do
+        queryCountVar <- newTVarIO (0 :: Int)
+        -- Spin up an in-process mock UDP DNS server on 127.0.0.1:0
+        bracket
+          (do
+            let hints = Sock.defaultHints {Sock.addrFlags = [Sock.AI_PASSIVE], Sock.addrSocketType = Sock.Datagram}
+            ai : _ <- Sock.getAddrInfo (Just hints) (Just "127.0.0.1") (Just "0")
+            sock <- Sock.openSocket ai
+            Sock.bind sock (Sock.addrAddress ai)
+            port <- (fromIntegral <$> Sock.socketPort sock) :: IO Int
+            worker <- async $ forever $ do
+              (raw, peer) <- SB.recvFrom sock 4096
+              when (BS.length raw >= 12) $ do
+                atomically (modifyTVar' queryCountVar (+ 1))
+                let txId = fromIntegral (BS.index raw 0) * 256 + fromIntegral (BS.index raw 1)
+                -- Inspect simple question section to decide NAPTR vs SRV reply
+                let qSection = BS.drop 12 raw
+                if "uni" `BS.isInfixOf` qSection && not ("_radsec" `BS.isInfixOf` qSection)
+                  then do
+                    let naptrs = [NaptrRecord 100 10 "s" "aaa+auth:radius.tls.tcp" "" "_radsec._tcp.uni.example" 300]
+                    either (const (pure ())) (\resp -> SB.sendAllTo sock resp peer) (encodeDnsNaptrResponse txId "uni.example" naptrs)
+                  else
+                    if "_radsec" `BS.isInfixOf` qSection
+                      then do
+                        let srvs = [SrvRecord 10 50 2083 "radsec.uni.example" 300]
+                        either (const (pure ())) (\resp -> SB.sendAllTo sock resp peer) (encodeDnsSrvResponse txId "_radsec._tcp.uni.example" srvs)
+                      else do
+                        -- Empty answer (NXDOMAIN-like) for unknown realms
+                        either (const (pure ())) (\resp -> SB.sendAllTo sock resp peer) (encodeDnsNaptrResponse txId "unknown.example" [])
+            pure (port, sock, worker)
+          )
+          (\(_, sock, worker) -> cancel worker >> Sock.close sock)
+          $ \(dnsPort, _, _) -> do
+            bracket (startTelemetry defaultTelemetryConfig {telSampleRatio = 0.0}) shutdownTelemetry $ \tel -> do
+              let dcfg =
+                    defaultDiscoveryConfig
+                      { ddcEnabled = True
+                      , ddcResolvers = ["127.0.0.1:" <> T.pack (show dnsPort)]
+                      , ddcAllowedRealms = [".example"]
+                      , ddcDnsTimeoutMs = 1000
+                      , ddcMinTtlSeconds = 30
+                      , ddcNegativeTtlSeconds = 30
+                      }
+              bracket (startDynamicPeerManager defaultSecurityConfig dcfg tel) stopDynamicPeerManager $ \dm -> do
+                -- 1. First lookup for uni.example hits mock DNS (NAPTR + SRV = 2 queries)
+                ePeers1 <- discoverRealmPeers dm "uni.example" []
+                peers1 <- either (assertFailure . T.unpack) pure ePeers1
+                map (\p -> (dpHost p, dpPort p)) peers1 @?= [("radsec.uni.example", 2083)]
+                q1 <- readTVarIO queryCountVar
+                q1 @?= 2
+                -- 2. Second lookup for uni.example MUST hit positive TTL cache (no new DNS queries!)
+                ePeers2 <- discoverRealmPeers dm "uni.example" []
+                peers2 <- either (assertFailure . T.unpack) pure ePeers2
+                peers2 @?= peers1
+                q2 <- readTVarIO queryCountVar
+                q2 @?= 2
+                -- 3. Disallowed realm must be rejected BEFORE issuing any DNS query!
+                eDisallowed <- discoverRealmPeers dm "blocked.org" []
+                assertBool "Disallowed realm must fail" (either (const True) (const False) eDisallowed)
+                q3 <- readTVarIO queryCountVar
+                q3 @?= 2
+                -- 4. Unknown allowed realm fails & populates negative cache (2nd lookup must NOT re-query DNS!)
+                eUnk1 <- discoverRealmPeers dm "unknown.example" []
+                assertBool "Unknown realm must fail" (either (const True) (const False) eUnk1)
+                q4 <- readTVarIO queryCountVar
+                assertBool ("Expected 1 DNS query for unknown realm, got " <> show (q4 - q3)) (q4 == q3 + 1)
+                eUnk2 <- discoverRealmPeers dm "unknown.example" []
+                assertBool "Negative-cached unknown realm must fail" (either (const True) (const False) eUnk2)
+                q5 <- readTVarIO queryCountVar
+                q5 @?= q4
+    ]

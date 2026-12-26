@@ -22,6 +22,7 @@ module Airdash.Mux
   , setMuxSecurity
   , setMuxClients
   , setMuxSpoolAccounting
+  , setMuxDiscoverForward
   , executeMux
   , runPolicyIO
   , runPolicyIOWith
@@ -221,6 +222,8 @@ data MuxRuntime = MuxRuntime
   , mrClients :: !(TVar (Map ClientId ClientDef))
   , mrSpoolAccounting :: !(TVar (TargetId -> Packet -> IO (Either Text ())))
   -- ^ Callback persisting an @Accounting-Request@ into the optional durable WAL.
+  , mrDiscoverForward :: !(TVar (Dictionary -> Text -> [Text] -> RequestContext -> Packet -> IO (Either Text Packet)))
+  -- ^ Callback executing RFC 7585 dynamic peer discovery and RadSec forwarding.
   }
 
 -- | Construct a 't:MuxRuntime' with a fresh random instance tag and default security settings.
@@ -238,6 +241,7 @@ newMuxRuntime poolMgr health pinCache tel = do
   revReg <- newReverseCoaRegistry
   clientsVar <- newTVarIO Map.empty
   spoolVar <- newTVarIO (\_ _ -> pure (Left "Durable accounting WAL (detail_wal) is not enabled"))
+  discoverVar <- newTVarIO (\_ _ _ _ _ -> pure (Left "RFC 7585 dynamic peer discovery (dynamic_discovery) is not enabled"))
   pure
     MuxRuntime
       { mrPoolMgr = poolMgr
@@ -250,6 +254,7 @@ newMuxRuntime poolMgr health pinCache tel = do
       , mrReverseCoa = revReg
       , mrClients = clientsVar
       , mrSpoolAccounting = spoolVar
+      , mrDiscoverForward = discoverVar
       }
 
 -- | Atomically update the active 't:SecurityConfig' used during response realization and upstream checks.
@@ -263,6 +268,10 @@ setMuxClients mr cs = atomically (writeTVar (mrClients mr) (Map.fromList [(cdId 
 -- | Atomically install the durable accounting WAL spool callback.
 setMuxSpoolAccounting :: MuxRuntime -> (TargetId -> Packet -> IO (Either Text ())) -> IO ()
 setMuxSpoolAccounting mr fn = atomically (writeTVar (mrSpoolAccounting mr) fn)
+
+-- | Atomically install the RFC 7585 dynamic peer discovery forwarding callback.
+setMuxDiscoverForward :: MuxRuntime -> (Dictionary -> Text -> [Text] -> RequestContext -> Packet -> IO (Either Text Packet)) -> IO ()
+setMuxDiscoverForward mr fn = atomically (writeTVar (mrDiscoverForward mr) fn)
 
 -- | Interpret a standard 'Policy' action (@RadiusM NoExt a@) against live Airdash services.
 runPolicyIO ::
@@ -312,6 +321,10 @@ runPolicyIOWith runExt dict upMap mr backendReg ctx spanCtx attrsVar = go
         SpoolAccounting tid spPkt -> do
           spoolFn <- readTVarIO (mrSpoolAccounting mr)
           res <- spoolFn tid spPkt
+          go (k res)
+        DiscoverForward realm svcs dpPkt -> do
+          discFn <- readTVarIO (mrDiscoverForward mr)
+          res <- discFn dict realm svcs ctx dpPkt
           go (k res)
         LookupUser bid uname -> do
           res <- runBackendOp bid "lookup_user" (\drv -> abdLookupUser drv uname)

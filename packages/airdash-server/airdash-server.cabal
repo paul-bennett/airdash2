@@ -44,6 +44,7 @@ library
         Airdash.Transport.Revocation
         Airdash.Transport.ReverseCoa
         Airdash.Transport.RadSec
+        Airdash.Transport.Discovery
         Airdash.Policy
         Airdash.Pipeline
         Airdash.Mux

@@ -35,6 +35,8 @@ module Airdash.Policy
   , multiplexTo
   , forwardReverseCoa
   , spoolAccounting
+  , discoverAndForward
+  , routeDynamicDiscovery
   , lookupUser
   , verifyExternal
   , queryAttrs
@@ -106,6 +108,7 @@ import Network.Radius'.Auth
   , verifyPasswordHash
   )
 import Network.Radius'.Crypto (md5, setEncryptedAttr, setRadius11PlainAttr)
+import Network.Radius'.NAI (formatNai, naiRoutingRealm, normalizeNai, parseNai, stripDecoration)
 import Network.Radius'.Types
 import Text.Printf (printf)
 import Text.Read (readMaybe)
@@ -139,6 +142,9 @@ data RadiusInstr (ext :: Type -> Type) a where
   -- | RFC 2866 durable accounting WAL: persist an @Accounting-Request@ for
   -- asynchronous store-and-forward delivery to the given upstream 't:TargetId'.
   SpoolAccounting :: !TargetId -> !Packet -> RadiusInstr ext (Either Text ())
+  -- | RFC 7585 dynamic peer discovery: resolve RadSec peers for a realm via DNS
+  -- NAPTR\/SRV and forward the request over mTLS RadSec.
+  DiscoverForward :: !Text -> ![Text] -> !Packet -> RadiusInstr ext (Either Text Packet)
   -- Built-in pluggable directory/auth backend instructions (file, REST, SQL, LDAP):
   LookupUser :: !BackendId -> !Text -> RadiusInstr ext (Either Text (Maybe UserRecord))
   VerifyExternal :: !BackendId -> !ExternalAuthCheck -> RadiusInstr ext (Either Text AuthOutcome)
@@ -241,6 +247,47 @@ multiplexTo = liftInstr . MultiplexTargets
 -- asynchronous store-and-forward delivery to the target upstream.
 spoolAccounting :: TargetId -> Packet -> RadiusM ext (Either Text ())
 spoolAccounting tid pkt = liftInstr (SpoolAccounting tid pkt)
+
+-- | RFC 7585 dynamic peer discovery: discover RadSec peers for @realm@ using
+-- the requested NAPTR service tags (empty uses server defaults) and forward @pkt@.
+discoverAndForward :: Text -> [Text] -> Packet -> RadiusM ext (Either Text Packet)
+discoverAndForward realm services pkt = liftInstr (DiscoverForward realm services pkt)
+
+-- | Pure RFC 7585 dynamic realm discovery policy combinator.
+-- Extracts the NAI routing realm from @User-Name@, optionally strips multi-hop
+-- NAI decoration, and forwards via 'discoverAndForward'.
+routeDynamicDiscovery :: [Text] -> Bool -> PolicyExt ext
+routeDynamicDiscovery services stripDec pkt = do
+  dict <- getDictionary
+  case getAttrByName dict "User-Name" pkt of
+    Right (Just (ValText rawUser)) ->
+      case parseNai rawUser of
+        Right nai ->
+          let norm = normalizeNai nai
+           in case naiRoutingRealm norm of
+                Nothing -> do
+                  logEvent LogWarn "RFC 7585 dynamic discovery requires an NAI with a realm" []
+                  incCounter "airdash.discovery.errors" 1 [("reason", "missing_realm")]
+                  pure (DecisionDrop "dynamic discovery requires User-Name with realm")
+                Just realm -> do
+                  addSpanAttr "airdash.discovery.realm" realm
+                  let fwdPkt =
+                        if stripDec
+                          then either (const pkt) id (setAttrByName dict "User-Name" (ValText (formatNai (stripDecoration norm))) pkt)
+                          else pkt
+                  eResp <- discoverAndForward realm services fwdPkt
+                  case eResp of
+                    Right resp -> pure (DecisionRespond resp)
+                    Left err -> do
+                      logEvent LogWarn ("RFC 7585 dynamic discovery failed: " <> err) [("realm", realm)]
+                      incCounter "airdash.discovery.errors" 1 [("reason", "lookup_or_forward")]
+                      pure (DecisionDrop err)
+        Left _ -> do
+          incCounter "airdash.discovery.errors" 1 [("reason", "invalid_nai")]
+          pure (DecisionDrop "invalid NAI in User-Name")
+    _ -> do
+      incCounter "airdash.discovery.errors" 1 [("reason", "missing_username")]
+      pure (DecisionDrop "dynamic discovery requires User-Name")
 
 -- | Fetch a 't:UserRecord' from a registered backend (file, REST, SQL, LDAP, or pure test mock).
 lookupUser :: BackendId -> Text -> RadiusM ext (Either Text (Maybe UserRecord))
@@ -707,6 +754,7 @@ data PureEnv = PureEnv
   , peMockMux :: MuxPlan -> Either Text Packet
   , peReverseCoa :: Maybe ClientId -> Packet -> Either Text Packet
   , peSpoolAccounting :: TargetId -> Packet -> Either Text ()
+  , peDiscoverForward :: Text -> [Text] -> Packet -> Either Text Packet
   , peLookupUser :: BackendId -> Text -> Either Text (Maybe UserRecord)
   , peVerifyExternal :: BackendId -> ExternalAuthCheck -> Either Text AuthOutcome
   , peQueryAttrs :: BackendId -> Text -> [(Text, Text)] -> Either Text (Map Text Text)
@@ -724,6 +772,7 @@ defaultPureEnv dict ctx ts =
     , peMockMux = \_ -> Left "No mock mux configured"
     , peReverseCoa = \_ _ -> Left "No mock reverse CoA handler configured"
     , peSpoolAccounting = \_ _ -> Right ()
+    , peDiscoverForward = \_ _ _ -> Left "No mock dynamic discovery configured"
     , peLookupUser = \_ _ -> Right Nothing
     , peVerifyExternal = \_ _ -> Right (AuthRejected (Just "No mock verifier configured"))
     , peQueryAttrs = \_ _ _ -> Right Map.empty
@@ -794,6 +843,8 @@ runPolicyPureWith runExt env policy pkt = go (peChallengePins env) emptyPureTrac
           go pins tr (k (peReverseCoa env mCid revPkt))
         SpoolAccounting tid spPkt ->
           go pins tr {ptSpooled = (tid, spPkt) : ptSpooled tr} (k (peSpoolAccounting env tid spPkt))
+        DiscoverForward realm svcs dpPkt ->
+          go pins tr (k (peDiscoverForward env realm svcs dpPkt))
         LookupUser bid u ->
           go pins tr {ptBackendLookups = (bid, u) : ptBackendLookups tr} (k (peLookupUser env bid u))
         VerifyExternal bid chk ->
