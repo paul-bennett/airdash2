@@ -34,6 +34,8 @@ module Airdash.Config
   , defaultDetailWalConfig
   , DiscoveryConfig (..)
   , defaultDiscoveryConfig
+  , ClusterConfig (..)
+  , defaultClusterConfig
   , loadConfigFile
   , parseConfigYaml
   , parseConfigYamlWithSecrets
@@ -84,6 +86,7 @@ import System.Environment (lookupEnv)
 import Airdash.Accounting.Detail (DetailWalConfig (..), defaultDetailWalConfig)
 import Airdash.Admin (isLoopbackHost)
 import Airdash.Auth.Backend
+import Airdash.Cluster.State (ClusterConfig (..), defaultClusterConfig)
 import Airdash.Pipeline
 import Airdash.Policy (Policy, WeightedTarget (..), defaultHashAttrs)
 import Airdash.Telemetry.Prometheus (parseListenHostPort)
@@ -142,6 +145,8 @@ data AirdashConfig = AirdashConfig
   -- ^ Optional named RADIUS attribute filter profiles (#144) attachable per client, route, or upstream.
   , cfgDynamicDiscovery :: !DiscoveryConfig
   -- ^ Optional RFC 7585 dynamic peer discovery (DNS NAPTR\/SRV) configuration (#6).
+  , cfgCluster :: !ClusterConfig
+  -- ^ Optional distributed multi-node Redis\/Valkey shared-state configuration (#169).
   }
   deriving stock (Eq)
 
@@ -177,6 +182,8 @@ instance Show AirdashConfig where
       <> show (cfgAttrFilters cfg)
       <> ", cfgDynamicDiscovery = "
       <> show (cfgDynamicDiscovery cfg)
+      <> ", cfgCluster = "
+      <> show (cfgCluster cfg)
       <> "}"
 
 instance FromJSON AirdashConfig where
@@ -202,6 +209,7 @@ instance FromJSON AirdashConfig where
       <*> o .:? "detail_wal" .!= defaultDetailWalConfig
       <*> o .:? "attr_filters" .!= Map.empty
       <*> o .:? "dynamic_discovery" .!= defaultDiscoveryConfig
+      <*> o .:? "cluster" .!= defaultClusterConfig
 
 -- | Inbound RADIUS listener binding (UDP, TCP, or RadSec) and protocol role.
 --

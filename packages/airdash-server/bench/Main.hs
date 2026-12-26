@@ -105,6 +105,7 @@ main = do
             , cfgDetailWal = defaultDetailWalConfig
             , cfgAttrFilters = Map.empty
             , cfgDynamicDiscovery = defaultDiscoveryConfig
+                      , cfgCluster = defaultClusterConfig
             }
 
     eSrv <- runServerFromConfig cfg

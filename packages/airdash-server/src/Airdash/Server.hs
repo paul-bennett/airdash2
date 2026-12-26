@@ -28,6 +28,8 @@ module Airdash.Server
   , serverBoundPorts
   , serverAdminPort
   , serverSessionTable
+  , serverChallengePinCache
+  , serverClusterStore
   , serverClientStore
   , serverDetailWal
   , serverTelemetry
@@ -74,6 +76,11 @@ import Airdash.ClientStore
   , newClientStore
   , redactManagedClient
   , selectClientSecret
+  )
+import Airdash.Cluster.State
+  ( ClusterStateStore (..)
+  , localOnlyClusterStore
+  , newRedisClusterStateStore
   )
 import Control.Concurrent (MVar, newMVar, threadDelay, withMVar)
 import Control.Concurrent.Async (Async, async, uninterruptibleCancel, waitCatch)
@@ -215,6 +222,7 @@ type PolicyRunner =
 data AirdashServer = AirdashServer
   { srvConfigStore :: !ConfigStore
   , srvClientStore :: !ClientStore
+  , srvCluster :: !ClusterStateStore
   , srvDedup :: !DedupCache
   , srvCoaDedup :: !DedupCache
   , srvChallengePin :: !ChallengePinCache
@@ -258,6 +266,14 @@ serverAdminPort = fmap adminBoundPort . srvAdmin
 -- | Return the server's sharded RFC 5176 accounting 't:SessionTable'.
 serverSessionTable :: AirdashServer -> SessionTable
 serverSessionTable = srvSessions
+
+-- | Return the server's sharded @Access-Challenge@ @State@ pinning cache.
+serverChallengePinCache :: AirdashServer -> ChallengePinCache
+serverChallengePinCache = srvChallengePin
+
+-- | Return the server's active 't:ClusterStateStore' (local-only or Redis\/Valkey; Issue #169).
+serverClusterStore :: AirdashServer -> ClusterStateStore
+serverClusterStore = srvCluster
 
 -- | Return the server's runtime NAS 't:ClientStore' (Issue #168).
 serverClientStore :: AirdashServer -> ClientStore
@@ -638,7 +654,50 @@ startServerWithDict dict cfg mCustomPolicy runner =
         pinCache <- newChallengePinCacheBounded (spShards (cfgStatePin cfg)) (spTtlSeconds (cfgStatePin cfg)) (spMaxEntriesPerShard (cfgStatePin cfg))
         sessionTbl <- newSessionTableBounded (scShards (cfgSessions cfg)) (scTtlSeconds (cfgSessions cfg)) (scMaxEntriesPerShard (cfgSessions cfg))
         authzStore <- newAuthorizeOnlyStore defaultAuthorizeOnlyTtlSec defaultMaxAuthorizeOnlyEntries
-        bracketOnError (startTelemetry (cfgTelemetry cfg)) shutdownTelemetry $ \tel ->
+        clusterStore <-
+          if ccEnabled (cfgCluster cfg)
+            then newRedisClusterStateStore (cfgCluster cfg)
+            else pure localOnlyClusterStore
+        bracketOnError (startTelemetry (cfgTelemetry cfg)) shutdownTelemetry $ \tel -> do
+          when (ccEnabled (cfgCluster cfg)) $ do
+            let onFallback op = recordCounter tel "airdash.cluster.fallback" 1 [("op", op)]
+            attachChallengePinCluster
+              pinCache
+              ( Just
+                  ChallengePinClusterHooks
+                    { cpchPut = \cid st tid ttl -> do
+                        e <- cssPutChallengePin clusterStore cid st tid ttl
+                        case e of
+                          Left _ -> onFallback "put_challenge_pin"
+                          Right () -> recordCounter tel "airdash.cluster.ops" 1 [("op", "put_challenge_pin")]
+                    , cpchLookup = \cid st -> do
+                        e <- cssLookupChallengePin clusterStore cid st
+                        case e of
+                          Left _ -> onFallback "lookup_challenge_pin" >> pure Nothing
+                          Right m -> recordCounter tel "airdash.cluster.ops" 1 [("op", "lookup_challenge_pin")] >> pure m
+                    }
+              )
+            attachSessionCluster
+              sessionTbl
+              ( Just
+                  SessionClusterHooks
+                    { schPut = \rec ttl -> do
+                        e <- cssPutSession clusterStore rec ttl
+                        case e of
+                          Left _ -> onFallback "put_session"
+                          Right () -> recordCounter tel "airdash.cluster.ops" 1 [("op", "put_session")]
+                    , schLookup = \sid -> do
+                        e <- cssLookupSession clusterStore sid
+                        case e of
+                          Left _ -> onFallback "lookup_session" >> pure Nothing
+                          Right m -> recordCounter tel "airdash.cluster.ops" 1 [("op", "lookup_session")] >> pure m
+                    , schDelete = \sid -> do
+                        e <- cssDeleteSession clusterStore sid
+                        case e of
+                          Left _ -> onFallback "delete_session"
+                          Right () -> recordCounter tel "airdash.cluster.ops" 1 [("op", "delete_session")]
+                    }
+              )
           bracketOnError
             ( newUpstreamPoolManagerWithConfig
                 (cfgSecurity cfg)
@@ -731,6 +790,7 @@ startServerWithDict dict cfg mCustomPolicy runner =
                             AirdashServer
                               { srvConfigStore = store
                               , srvClientStore = clientStore
+                              , srvCluster = clusterStore
                               , srvDedup = dedup
                               , srvCoaDedup = coaDedup
                               , srvChallengePin = pinCache
@@ -1044,6 +1104,7 @@ stopServerWithTimeout drainMs srv = do
     atomically (writeTVar (srvForceClose srv) True)
     maybe (pure ()) closeDetailWal (srvDetailWal srv)
     maybe (pure ()) stopDynamicPeerManager (srvDiscovery srv)
+    cssClose (srvCluster srv) `catchSync` (\_ -> pure ())
     uninterruptibleCancel (srvSweeper srv)
     mapM_ uninterruptibleCancel (srvStreamWorkers srv)
     mapM_ closeQuietly (srvUdpSockets srv)

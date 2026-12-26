@@ -16,6 +16,8 @@ module Airdash.Accounting.Session
   , defaultMaxSessionsPerShard
   , newSessionTable
   , newSessionTableBounded
+  , SessionClusterHooks (..)
+  , attachSessionCluster
   , upsertSession
   , deleteSession
   , lookupSession
@@ -41,7 +43,7 @@ module Airdash.Accounting.Session
 
 import Control.Concurrent.STM
 import Crypto.Random (getRandomBytes)
-import Data.Aeson (ToJSON (..), object, (.=))
+import Data.Aeson (FromJSON (..), ToJSON (..), object, withObject, (.:), (.:?), (.=))
 import Data.Bits (shiftL, (.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -122,6 +124,32 @@ instance ToJSON SessionRecord where
       , "last_seen_at" .= srLastSeenAt sr
       ]
 
+instance FromJSON SessionRecord where
+  parseJSON = withObject "SessionRecord" $ \o -> do
+    pHost <- o .: "peer_host"
+    pPort <- o .: "peer_port"
+    cidTxt <- o .: "client_id"
+    SessionRecord
+      <$> o .: "acct_session_id"
+      <*> o .:? "acct_multi_session_id"
+      <*> pure (ClientId cidTxt)
+      <*> pure (PeerAddr pHost pPort)
+      <*> o .:? "user_name"
+      <*> o .:? "nas_identifier"
+      <*> o .:? "nas_ip_address"
+      <*> o .:? "nas_ipv6_address"
+      <*> o .:? "framed_ip_address"
+      <*> o .:? "framed_ipv6_prefix"
+      <*> o .: "started_at"
+      <*> o .: "last_seen_at"
+
+-- | Optional fail-open distributed cluster hooks for cross-node session sharing (#169).
+data SessionClusterHooks = SessionClusterHooks
+  { schPut :: SessionRecord -> Int -> IO ()
+  , schLookup :: Text -> IO (Maybe SessionRecord)
+  , schDelete :: Text -> IO ()
+  }
+
 data SessionEntry = SessionEntry
   { seRecord :: !SessionRecord
   , seExpiryNs :: !Word64
@@ -141,8 +169,10 @@ emptySessionShard = SessionShard Map.empty Set.empty Map.empty
 data SessionTable = SessionTable
   { stShardsVec :: !(Vector (TVar SessionShard))
   , stTtlNs :: !Word64
+  , stTtlSec :: !Int
   , stMaxPerShard :: !Int
   , stHashSalt :: !Int
+  , stCluster :: !(TVar (Maybe SessionClusterHooks))
   }
 
 -- | Default maximum sessions retained per shard (@4096@ entries).
@@ -160,13 +190,27 @@ newSessionTable numShards ttlSec =
 newSessionTableBounded :: Int -> Int -> Int -> IO SessionTable
 newSessionTableBounded numShards ttlSec maxPerShard = do
   let n = max 1 numShards
-      ttlNs = fromIntegral (max 1 ttlSec) * 1_000_000_000
+      effTtlSec = max 1 ttlSec
+      ttlNs = fromIntegral effTtlSec * 1_000_000_000
       cap = max 1 maxPerShard
   saltBytes <- getRandomBytes 8 :: IO ByteString
   let salt64 = BS.foldl' (\acc b -> (acc `shiftL` 8) .|. fromIntegral b) (0 :: Word64) saltBytes
       salt = fromIntegral salt64 :: Int
   shards <- V.replicateM n (newTVarIO emptySessionShard)
-  pure SessionTable {stShardsVec = shards, stTtlNs = ttlNs, stMaxPerShard = cap, stHashSalt = salt}
+  clVar <- newTVarIO Nothing
+  pure
+    SessionTable
+      { stShardsVec = shards
+      , stTtlNs = ttlNs
+      , stTtlSec = effTtlSec
+      , stMaxPerShard = cap
+      , stHashSalt = salt
+      , stCluster = clVar
+      }
+
+-- | Attach optional distributed cluster replication hooks to a 't:SessionTable' (#169).
+attachSessionCluster :: SessionTable -> Maybe SessionClusterHooks -> IO ()
+attachSessionCluster tbl mHooks = atomically (writeTVar (stCluster tbl) mHooks)
 
 shardFor :: SessionTable -> Text -> TVar SessionShard
 shardFor tbl sid =
@@ -198,18 +242,15 @@ removeEntryFromShard sid old sh =
     , ssByUser = removeUserIndex (srUserName (seRecord old)) sid (ssByUser sh)
     }
 
--- | Insert a new session or update an existing session keyed by 'srAcctSessionId'.
--- When updating a non-expired existing session, preserves the original 'srStartedAt'
--- and keeps optional fields when the update omits them; refreshes TTL and evicts
--- expired or oldest sessions if the shard is at capacity.
-upsertSession :: SessionTable -> SessionRecord -> IO ()
-upsertSession tbl rec = do
+upsertSessionLocal :: SessionTable -> SessionRecord -> IO SessionRecord
+upsertSessionLocal tbl rec = do
   now <- getMonotonicTimeNSec
   let sid = srAcctSessionId rec
       expAt = now + stTtlNs tbl
       cap = stMaxPerShard tbl
       var = shardFor tbl sid
-  atomically $ modifyTVar' var $ \sh0 ->
+  atomically $ do
+    sh0 <- readTVar var
     let (mergedRec, sh1) =
           case Map.lookup sid (ssByKey sh0) of
             Nothing -> (rec, sh0)
@@ -232,11 +273,14 @@ upsertSession tbl rec = do
                       else rec
                in (merged, shDel)
         sh2 = evictForInsert now cap sh1
-     in SessionShard
-          { ssByKey = Map.insert sid (SessionEntry mergedRec expAt) (ssByKey sh2)
-          , ssByExpiry = Set.insert (expAt, sid) (ssByExpiry sh2)
-          , ssByUser = addUserIndex (srUserName mergedRec) sid (ssByUser sh2)
-          }
+        sh3 =
+          SessionShard
+            { ssByKey = Map.insert sid (SessionEntry mergedRec expAt) (ssByKey sh2)
+            , ssByExpiry = Set.insert (expAt, sid) (ssByExpiry sh2)
+            , ssByUser = addUserIndex (srUserName mergedRec) sid (ssByUser sh2)
+            }
+    writeTVar var sh3
+    pure mergedRec
   where
     evictForInsert now cap sh
       | Map.size (ssByKey sh) < cap =
@@ -254,11 +298,23 @@ upsertSession tbl rec = do
                 Just old -> evictForInsert now cap (removeEntryFromShard k old sh)
                 Nothing -> evictForInsert now cap sh {ssByExpiry = Set.delete (e, k) (ssByExpiry sh)}
 
+-- | Insert a new session or update an existing session keyed by 'srAcctSessionId'.
+-- When updating a non-expired existing session, preserves the original 'srStartedAt'
+-- and keeps optional fields when the update omits them; refreshes TTL and evicts
+-- expired or oldest sessions if the shard is at capacity.
+upsertSession :: SessionTable -> SessionRecord -> IO ()
+upsertSession tbl rec = do
+  mergedRec <- upsertSessionLocal tbl rec
+  mHooks <- readTVarIO (stCluster tbl)
+  case mHooks of
+    Nothing -> pure ()
+    Just hooks -> schPut hooks mergedRec (stTtlSec tbl)
+
 -- | Remove a session by @Acct-Session-Id@ (e.g. on @Accounting-Stop@).
 -- Returns @True@ if a matching entry existed and was deleted.
 deleteSession :: SessionTable -> Text -> IO Bool
-deleteSession tbl sid =
-  atomically $ do
+deleteSession tbl sid = do
+  existed <- atomically $ do
     let var = shardFor tbl sid
     sh <- readTVar var
     case Map.lookup sid (ssByKey sh) of
@@ -266,13 +322,19 @@ deleteSession tbl sid =
       Just old -> do
         writeTVar var (removeEntryFromShard sid old sh)
         pure True
+  mHooks <- readTVarIO (stCluster tbl)
+  case mHooks of
+    Nothing -> pure ()
+    Just hooks -> schDelete hooks sid
+  pure existed
 
 -- | Look up an active session by @Acct-Session-Id@, lazily removing it if expired.
+-- Falls back to the optional cluster store on local miss and warms local STM on hit.
 lookupSession :: SessionTable -> Text -> IO (Maybe SessionRecord)
 lookupSession tbl sid = do
   now <- getMonotonicTimeNSec
   let var = shardFor tbl sid
-  atomically $ do
+  mLocal <- atomically $ do
     sh <- readTVar var
     case Map.lookup sid (ssByKey sh) of
       Just entry | seExpiryNs entry > now -> pure (Just (seRecord entry))
@@ -280,6 +342,19 @@ lookupSession tbl sid = do
         writeTVar var (removeEntryFromShard sid old sh)
         pure Nothing
       Nothing -> pure Nothing
+  case mLocal of
+    Just r -> pure (Just r)
+    Nothing -> do
+      mHooks <- readTVarIO (stCluster tbl)
+      case mHooks of
+        Nothing -> pure Nothing
+        Just hooks -> do
+          mRemote <- schLookup hooks sid
+          case mRemote of
+            Nothing -> pure Nothing
+            Just rec -> do
+              _ <- upsertSessionLocal tbl rec
+              pure (Just rec)
 
 -- | Look up all active (non-expired) sessions belonging to a @User-Name@ across every shard.
 lookupSessionsByUser :: SessionTable -> Text -> IO [SessionRecord]
