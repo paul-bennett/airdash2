@@ -163,7 +163,7 @@ import Airdash.Transport.ReverseCoa
   )
 import Airdash.Transport.Stream (StreamListenerLimits (..))
 import Airdash.Transport.TCP (startTcpListenerWithLimits)
-import Airdash.Transport.UDP (startUdpListenerWithCounter)
+import Airdash.Transport.UDP (startUdpListenerReusePort)
 import Airdash.Transport.Discovery
   ( DynamicPeerManager
   , discoverAndSendRadSec
@@ -1325,14 +1325,14 @@ startAllListeners store clientStore dedup coaDedup sessionTbl authzStore muxRt r
         Left err -> do
           cleanupPartial udpSocks streamSocks udpWorkers streamWorkers
           pure (Left err)
-        Right (boundPort, sock, worker, mTlsVar) ->
+        Right (boundPort, socks, workers, mTlsVar) ->
           let tlsVars' = maybe tlsVars (\v -> Map.insert (lcName lc) v tlsVars) mTlsVar
               ports' = Map.insert (lcName lc) boundPort ports
            in case lcTransport lc of
                 TransportUDP ->
-                  go restore ports' tlsVars' (sock : udpSocks) streamSocks (worker : udpWorkers) streamWorkers rest
+                  go restore ports' tlsVars' (socks <> udpSocks) streamSocks (workers <> udpWorkers) streamWorkers rest
                 _ ->
-                  go restore ports' tlsVars' udpSocks (sock : streamSocks) udpWorkers (worker : streamWorkers) rest
+                  go restore ports' tlsVars' udpSocks (socks <> streamSocks) udpWorkers (workers <> streamWorkers) rest
 
 startOneListener ::
   ConfigStore ->
@@ -1350,7 +1350,7 @@ startOneListener ::
   TrafficControl ->
   PolicyRunner ->
   ListenerConfig ->
-  IO (Either Text (Int, Socket, Async (), Maybe (TVar RadSecServerContext)))
+  IO (Either Text (Int, [Socket], [Async ()], Maybe (TVar RadSecServerContext)))
 startOneListener store clientStore dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar udpInFlightVar shutdownVars@(drainingVar, _) trafficCtl runner lc =
   let handler peer raw = handleRawPacketWithCert store clientStore dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar trafficCtl runner lc peer Nothing raw
       radSecHandler peer sessInfo raw =
@@ -1420,15 +1420,17 @@ startOneListener store clientStore dedup coaDedup sessionTbl authzStore muxRt re
             }
    in case lcTransport lc of
         TransportUDP -> do
-          eRes <- try @IOException (startUdpListenerWithCounter (lcIpv6Only lc) allowUdpPeer udpInFlightVar (lcHost lc) (lcPort lc) handler)
+          rcfg <- readConfigStore store
+          let udpWorkers = secUdpListenerWorkers (cfgSecurity (rcfgRaw rcfg))
+          eRes <- try @IOException (startUdpListenerReusePort (lcIpv6Only lc) udpWorkers allowUdpPeer udpInFlightVar (lcHost lc) (lcPort lc) handler)
           pure $ case eRes of
             Left ex -> Left ("UDP listener " <> lcName lc <> " failed to start: " <> T.pack (show ex))
-            Right (p, s, w) -> Right (p, s, w, Nothing)
+            Right (p, socks, ws) -> Right (p, socks, ws, Nothing)
         TransportTCP -> do
           eRes <- try @IOException (startTcpListenerWithLimits (lcHost lc) (lcPort lc) getLimits handler)
           pure $ case eRes of
             Left ex -> Left ("TCP listener " <> lcName lc <> " failed to start: " <> T.pack (show ex))
-            Right (p, s, w) -> Right (p, s, w, Nothing)
+            Right (p, s, w) -> Right (p, [s], [w], Nothing)
         TransportRadSec ->
           case lcTls lc of
             Nothing -> pure (Left ("RadSec listener " <> lcName lc <> " missing tls configuration"))
@@ -1441,7 +1443,7 @@ startOneListener store clientStore dedup coaDedup sessionTbl authzStore muxRt re
                   eStarted <-
                     startRadSecListenerBidirectional (lcHost lc) (lcPort lc) tlsVar getLimits allowRadSecPeerSession onRadSecSession radSecHandler
                       `catch` (\(ex :: IOException) -> pure (Left ("RadSec listener " <> lcName lc <> " failed to start: " <> T.pack (show ex))))
-                  pure (fmap (\(p, s, w) -> (p, s, w, Just tlsVar)) eStarted)
+                  pure (fmap (\(p, s, w) -> (p, [s], [w], Just tlsVar)) eStarted)
 
 maxBucketsPerShard :: Int
 maxBucketsPerShard = 4096

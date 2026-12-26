@@ -16,6 +16,7 @@ module Airdash.Transport.UDP
   , startUdpListenerWithOptions
   , startUdpListenerWithFilter
   , startUdpListenerWithCounter
+  , startUdpListenerReusePort
   , sockAddrToPeer
 
     -- * Auto-Scaling Multi-Socket UDP Upstream Pool (>256 concurrent IDs)
@@ -30,11 +31,11 @@ module Airdash.Transport.UDP
   , udpPoolSlotCount
   ) where
 
-import Control.Concurrent (myThreadId)
-import Control.Concurrent.Async (Async, async, asyncThreadId, asyncWithUnmask, cancel)
+import Control.Concurrent (getNumCapabilities, myThreadId)
+import Control.Concurrent.Async (Async, async, asyncOn, asyncThreadId, asyncWithUnmask, cancel)
 import Control.Concurrent.STM
 import Control.Exception (SomeAsyncException, SomeException, bracket, bracketOnError, catch, finally, fromException, mask, mask_, onException, throwIO, try)
-import Control.Monad (unless)
+import Control.Monad (unless, when)
 import Data.Bits (shiftR, (.&.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -133,7 +134,7 @@ startUdpListenerWithCounter mIpv6Only allowPeer inFlightVar host port onDatagram
         pure (boundPort, sock, worker)
   where
     maxUdpInFlight :: Int
-    maxUdpInFlight = 4096
+    maxUdpInFlight = 16384
 
     loop sock = do
       (raw, peerSa) <- SB.recvFrom sock 4096
@@ -167,6 +168,98 @@ startUdpListenerWithCounter mIpv6Only allowPeer inFlightVar host port onDatagram
                 )
                   `onException` atomically (modifyTVar' inFlightVar (\c -> max 0 (c - 1)))
           loop sock
+
+-- | Multi-core @SO_REUSEPORT@ UDP listener binding @N@ independent receive
+-- sockets to the same port and pinning one worker per GHC capability (#170).
+--
+-- Passing @numWorkers <= 0@ automatically matches 'getNumCapabilities'. Falls
+-- back transparently to a single socket if the OS does not support @SO_REUSEPORT@
+-- or @effWorkers <= 1@.
+startUdpListenerReusePort ::
+  Maybe Bool ->
+  Int ->
+  (PeerAddr -> IO Bool) ->
+  TVar Int ->
+  String ->
+  Int ->
+  (PeerAddr -> ByteString -> IO (Maybe ByteString)) ->
+  IO (Int, [Socket], [Async ()])
+startUdpListenerReusePort mIpv6Only reqWorkers allowPeer inFlightVar host port onDatagram = do
+  caps <- getNumCapabilities
+  let effWorkers = if reqWorkers <= 0 then max 1 caps else reqWorkers
+      canReusePort = Sock.isSupportedSocketOption Sock.ReusePort
+  if effWorkers <= 1 || not canReusePort
+    then do
+      (p, s, w) <- startUdpListenerWithCounter mIpv6Only allowPeer inFlightVar host port onDatagram
+      pure (p, [s], [w])
+    else do
+      let hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Datagram}
+      addrs <- Sock.getAddrInfo (Just hints) (Just host) (Just (show port))
+      case addrs of
+        [] -> ioError (userError ("Cannot resolve UDP listener address: " <> host))
+        (ai0 : _) -> do
+          let openBound targetAi =
+                bracketOnError (Sock.openSocket targetAi) closeUdpSocketQuietly $ \sock -> do
+                  Sock.setSocketOption sock Sock.ReuseAddr 1
+                  when canReusePort (Sock.setSocketOption sock Sock.ReusePort 1)
+                  applyIpv6OnlyOption sock targetAi mIpv6Only
+                  tuneUdpSocket sock
+                  Sock.bind sock (addrAddress targetAi)
+                  pure sock
+          s0 <- openBound ai0
+          boundPort <- fromIntegral <$> Sock.socketPort s0
+          addrsFixed <- Sock.getAddrInfo (Just hints) (Just host) (Just (show boundPort))
+          let aiFixed = case addrsFixed of
+                (a : _) -> a
+                [] -> ai0
+              openRest 0 acc = pure (reverse acc)
+              openRest k acc = do
+                sk <- openBound aiFixed `onException` mapM_ closeUdpSocketQuietly acc
+                openRest (k - 1) (sk : acc)
+          restSocks <- openRest (effWorkers - 1) [] `onException` closeUdpSocketQuietly s0
+          let allSocks = s0 : restSocks
+          workers <-
+            mapM
+              (\(idx, s) -> asyncOn idx (udpLoop s))
+              (zip [0 ..] allSocks)
+              `onException` mapM_ closeUdpSocketQuietly allSocks
+          pure (boundPort, allSocks, workers)
+  where
+    maxUdpInFlight :: Int
+    maxUdpInFlight = 16384
+
+    udpLoop sock = do
+      (raw, peerSa) <- SB.recvFrom sock 4096
+      let peer = sockAddrToPeer peerSa
+      peerOk <- allowPeer peer `catchSync` (\_ -> pure False)
+      if not peerOk
+        then udpLoop sock
+        else do
+          mask_ $ do
+            admitted <- atomically $ do
+              cur <- readTVar inFlightVar
+              if cur >= maxUdpInFlight
+                then pure False
+                else do
+                  writeTVar inFlightVar (cur + 1)
+                  pure True
+            if not admitted
+              then pure ()
+              else
+                ( do
+                    _ <- asyncWithUnmask $ \restore ->
+                      ( restore $ do
+                          mReply <- onDatagram peer raw `catchSync` (\_ -> pure Nothing)
+                          case mReply of
+                            Nothing -> pure ()
+                            Just replyBytes ->
+                              SB.sendAllTo sock replyBytes peerSa `catchSync` (\_ -> pure ())
+                      )
+                        `finally` atomically (modifyTVar' inFlightVar (\c -> max 0 (c - 1)))
+                    pure ()
+                )
+                  `onException` atomically (modifyTVar' inFlightVar (\c -> max 0 (c - 1)))
+          udpLoop sock
 
 -- | Convert a 'SockAddr' (IPv4, IPv6, or IPv4-mapped IPv6) into a 't:PeerAddr'.
 sockAddrToPeer :: SockAddr -> PeerAddr

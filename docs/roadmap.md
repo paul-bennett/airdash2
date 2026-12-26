@@ -10,7 +10,7 @@ flowchart LR
     P2["Phase 2: Modern RadSec & RADIUS/1.1 ✓"]
     P3["Phase 3: Carrier Acct & Dynamic Auth ✓"]
     P4["Phase 4: Roaming, Hardening & v0.1.0 ✓"]
-    P5["Phase 5: Enterprise Identity & Scale-Out (#168, #169, #170, #140)"]
+    P5["Phase 5: Enterprise Identity & Scale-Out ✓"]
     P6["Phase 6: Local EAP IdP - Optional (#9, #10)"]
 
     P1 --> P2 --> P3 --> P4
@@ -20,7 +20,7 @@ flowchart LR
 
 ---
 
-## Completed Phases (Phases 1–4)
+## Completed Phases (Phases 1–5)
 
 ### [Phase 1 — Production Proxy & Observability](https://github.com/paul-bennett/airdash2/milestone/1) *(Completed — 12/12 closed)*
 
@@ -77,7 +77,7 @@ flowchart LR
 
 ---
 
-## [Phase 5 — Enterprise Identity & Scale-Out](https://github.com/paul-bennett/airdash2/milestone/5)
+### [Phase 5 — Enterprise Identity & Scale-Out](https://github.com/paul-bennett/airdash2/milestone/5) *(Completed — 4/4 closed)*
 
 *Independent scale-out and enterprise tracks—prioritize based on target deployment (Cloud/SaaS multi-tenant vs. Carrier density vs. Enterprise directory).*
 
