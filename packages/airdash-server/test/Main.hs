@@ -74,7 +74,7 @@ import Airdash.Transport.RadSec
 import Airdash.Transport.Revocation
 import Airdash.Transport.Stream
 import Airdash.Transport.TCP (startTcpListenerWithLimits)
-import Airdash.Transport.UDP (sockAddrToPeer, startUdpListenerWithFilter, startUdpListenerWithOptions)
+import Airdash.Transport.UDP (sockAddrToPeer, startUdpListenerReusePort, startUdpListenerWithFilter, startUdpListenerWithOptions)
 import Airdash.Types
 
 main :: IO ()
@@ -11698,4 +11698,88 @@ roamingFederationTests dict =
                   eAttrs @?= Right (Map.fromList [("Session-Timeout", "7200")])
                 )
                 `finally` (cancel pgWorker >> (Sock.close listenSock `catch` (\(_ :: SomeException) -> pure ())))
+    , testCase "Issue #170: SO_REUSEPORT multi-worker UDP listener scales across sockets and drains cleanly" $ do
+        -- 1. Direct SO_REUSEPORT socket fan-out test
+        inFlight <- newTVarIO (0 :: Int)
+        (rawPort, socks, workers) <-
+          startUdpListenerReusePort Nothing 4 (\_ -> pure True) inFlight "127.0.0.1" 0 (\_ bs -> pure (Just ("echo:" <> bs)))
+        ( do
+            let expectedSockets = if Sock.isSupportedSocketOption Sock.ReusePort then 4 else 1
+            length socks @?= expectedSockets
+            length workers @?= expectedSockets
+            replies <-
+              mapConcurrently
+                ( \i -> do
+                    let hints = Sock.defaultHints {addrSocketType = Datagram}
+                    addrs <- Sock.getAddrInfo (Just hints) (Just "127.0.0.1") (Just (show rawPort))
+                    case addrs of
+                      [] -> assertFailure "Failed to resolve 127.0.0.1"
+                      (ai : _) ->
+                        bracket (Sock.openSocket ai) Sock.close $ \cSock -> do
+                          Sock.connect cSock (addrAddress ai)
+                          let msg = BS8.pack ("ping-" <> show (i :: Int))
+                          SB.sendAll cSock msg
+                          SB.recv cSock 256
+                )
+                [1 .. 16 :: Int]
+            replies @?= [BS8.pack ("echo:ping-" <> show i) | i <- [1 .. 16 :: Int]]
+          )
+          `finally` do
+            mapM_ (\s -> Sock.close s `catch` (\(_ :: SomeException) -> pure ())) socks
+            mapM_ cancel workers
+
+        -- 2. Live AirdashServer with secUdpListenerWorkers = 4
+        let cliSec = SharedSecret "reuseport-secret-170"
+            cfg =
+              AirdashConfig
+                { cfgDictionaries = []
+                , cfgListeners = [ListenerConfig "udp-rp" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]
+                , cfgClients = [ClientDef (ClientId "rp-nas") "RP NAS" "127.0.0.1" cliSec Nothing False Nothing Nothing Nothing]
+                , cfgUpstreams = []
+                , cfgBackends = []
+                , cfgRoutes =
+                    [ RouteConfig
+                        "rp-accept"
+                        (RouteMatchConfig Nothing Nothing Nothing Nothing [] Map.empty)
+                        []
+                        (ActionAccept [])
+                        Nothing
+                    ]
+                , cfgDedup = defaultDedupConfig
+                , cfgStatePin = defaultStatePinConfig
+                , cfgSecurity = defaultSecurityConfig {secUdpListenerWorkers = 4}
+                , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                , cfgAdmin = Nothing
+                , cfgSessions = defaultSessionConfig
+                , cfgDetailWal = defaultDetailWalConfig
+                , cfgAttrFilters = Map.empty
+                , cfgDynamicDiscovery = defaultDiscoveryConfig
+                , cfgCluster = defaultClusterConfig
+                }
+        eSrv <- runServerFromConfig cfg
+        srv <- either (\e -> assertFailure ("Server start failed: " <> T.unpack e)) pure eSrv
+        ( do
+            let srvPort = serverBoundPorts srv Map.! "udp-rp"
+            results <-
+              mapConcurrently
+                ( \i -> do
+                    let hints = Sock.defaultHints {addrSocketType = Datagram}
+                    addrs <- Sock.getAddrInfo (Just hints) (Just "127.0.0.1") (Just (show srvPort))
+                    case addrs of
+                      [] -> assertFailure "Failed to resolve 127.0.0.1"
+                      (ai : _) ->
+                        bracket (Sock.openSocket ai) Sock.close $ \cSock -> do
+                          Sock.connect cSock (addrAddress ai)
+                          let auth = Authenticator (putWord32BE (fromIntegral (i :: Int)) <> BS.replicate 12 0x70)
+                              pkt = finalizeRequest dict cliSec True (Packet AccessRequest (fromIntegral i) auth [])
+                          SB.sendAll cSock (encodePacket pkt)
+                          rawResp <- SB.recv cSock 4096
+                          pure (decodePacket rawResp)
+                )
+                [1 .. 32 :: Int]
+            assertBool
+              "All 32 concurrent Access-Requests succeeded across SO_REUSEPORT workers"
+              (all (\r -> case r of Right p -> pktCode p == AccessAccept; Left _ -> False) results)
+          )
+          `finally` stopServer srv
     ]

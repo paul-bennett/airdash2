@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Phase 5 — Enterprise Identity & Scale-Out (100% pure Haskell, zero new C-FFI dependencies):**
+  - Dynamic Control Plane (`Airdash.ClientStore`): STM-backed runtime NAS client overlay, dual-secret rotation overlap (`SecondarySecret` with UTC expiry), opt-in Admin API (`GET/PUT/DELETE /v1/clients*`, `POST /v1/clients/<id>/rotate-secret` gated by `admin.allow_client_mutations`), and `airdash-ctl client list|get|upsert|rotate-secret|delete` (`#168`).
+  - Distributed Multi-Node Clustering (`Airdash.Cluster.Redis`, `Airdash.Cluster.State`): pure-Haskell RESP2 Redis/Valkey wire client with TLS and circuit breaker, plus fail-open shared `ChallengePinCache` and `SessionTable` hooks (`#169`).
+  - Native pure-Haskell RFC 4511 LDAPv3/LDAPS/StartTLS (`Airdash.Auth.LDAP`) and PostgreSQL v3.0 (`Airdash.Auth.Postgres`) `AuthBackendDriver`s (`#140`).
+  - Carrier-scale performance engineering (`#170`): multi-core `SO_REUSEPORT` UDP listeners (`startUdpListenerReusePort`, `security.udp_listener_workers`), expanded 4-workload `airdash-bench` (`udp-proxy`, `mux-fanout`, `local-auth`, `acct-ingest`) with p99.9 latency reporting, and reproducible benchmarks & RTS tuning guide (`docs/benchmarks.md`).
+
 ## [0.1.0] - 2026-12-26
 
 ### Added

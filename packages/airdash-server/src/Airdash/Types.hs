@@ -204,6 +204,8 @@ data SecurityConfig = SecurityConfig
   -- ^ @draft-ietf-radext-radiusdtls-bis@ port separation: reject RadSec listeners bound to legacy plaintext ports 1812/1813/3799 (default @False@; @True@ in strict profile).
   , secFipsMode :: !Bool
   -- ^ RFC 9765 zero-MD5 FIPS 140-3 mode: forbids UDP/TCP/RADIUS-1.0, requires TLS 1.3 + @require_alpn: true@ + @alpn_protocols: [\"radius/1.1\"]@ on all listeners and upstreams, and rejects local CHAP-MD5 authentication (default @False@).
+  , secUdpListenerWorkers :: !Int
+  -- ^ Number of @SO_REUSEPORT@ UDP listener sockets\/workers per UDP listener (@1@ = single socket default; @0@ = auto-match CPU capabilities; Issue #170).
   }
   deriving stock (Eq, Show)
 
@@ -236,6 +238,7 @@ defaultSecurityConfig =
     , secForbidPlaintextFallback = False
     , secStrictRadSecPorts = False
     , secFipsMode = False
+    , secUdpListenerWorkers = 1
     }
 
 -- | Opt-in strict @draft-ietf-radext-deprecating-radius@ & @draft-ietf-radext-radiusdtls-bis@
@@ -284,6 +287,7 @@ instance FromJSON SecurityConfig where
       <*> o .:? "forbid_plaintext_fallback" .!= secForbidPlaintextFallback baseCfg
       <*> o .:? "strict_radsec_ports" .!= secStrictRadSecPorts baseCfg
       <*> o .:? "fips_mode" .!= secFipsMode baseCfg
+      <*> o .:? "udp_listener_workers" .!= secUdpListenerWorkers baseCfg
 
 instance ToJSON SecurityConfig where
   toJSON sc =
@@ -313,6 +317,7 @@ instance ToJSON SecurityConfig where
       , "forbid_plaintext_fallback" .= secForbidPlaintextFallback sc
       , "strict_radsec_ports" .= secStrictRadSecPorts sc
       , "fips_mode" .= secFipsMode sc
+      , "udp_listener_workers" .= secUdpListenerWorkers sc
       ]
 
 -- | Pure X.509 peer leaf certificate identity matcher for RadSec 't:ClientDef' entries.
