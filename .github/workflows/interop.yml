@@ -1,0 +1,49 @@
+name: Interop (FreeRADIUS & radsecproxy)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: interop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  interop:
+    name: Cross-Implementation Interop (FreeRADIUS + radsecproxy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install FreeRADIUS, radclient, and radsecproxy
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends freeradius freeradius-utils radsecproxy
+
+      - uses: haskell-actions/setup@v2
+        id: setup-haskell
+        with:
+          ghc-version: "9.10.3"
+          cabal-version: "3.14"
+
+      - name: Cache cabal store
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ steps.setup-haskell.outputs.cabal-store }}
+            dist-newstyle
+          key: ${{ runner.os }}-interop-ghc-9.10.3-${{ hashFiles('cabal.project', 'packages/*/*.cabal') }}
+          restore-keys: |
+            ${{ runner.os }}-interop-ghc-9.10.3-
+
+      - name: Update cabal package index
+        run: cabal update
+
+      - name: Build airdash-server and airdash-client
+        run: cabal build exe:airdash-server exe:airdash-client --ghc-options="-Werror"
+
+      - name: Run FreeRADIUS & radsecproxy interop suite
+        run: bash tests/interop/run-interop.sh
