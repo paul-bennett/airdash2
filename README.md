@@ -69,6 +69,7 @@ cabal run exe:airdash-ctl -- -u http://127.0.0.1:9091 status
 ## Documentation
 
 - [Operations Guide](docs/operations-guide.md) — Production operation of `airdash-server` (`systemd`, signals, Admin API, sessions/CoA, Prometheus), `airdash-client`, and `airdash-ctl`, plus day-2 runbooks.
+- [Migration Guide](docs/migration-guide.md) — Side-by-side FreeRADIUS and `radsecproxy` configuration mappings plus a zero-risk traffic-shadowing canary cutover recipe.
 - [Local Full-Feature Demo](demo/README.md) — One-command macOS/Linux demo with UDP/TCP/RadSec fan-out, local auth, client walkthrough, and pre-built Grafana metrics/logs/traces dashboard.
 - [User Guide](docs/user-guide.md) — CLI usage, YAML configuration reference (including `backends:` and `type: authenticate`), library usage, benchmarking, and troubleshooting.
 - [Developer's Guide](docs/developers-guide.md) — Eight approaches to writing RADIUS policies (YAML, Pipeline combinators, TH bindings, multi-step `RadiusM`, built-in `AuthBackend` end-server auth, custom SQL/LDAP drivers, open `PolicyExt ext` GADTs, custom streaming reducers, and pure/Hedgehog testing).
