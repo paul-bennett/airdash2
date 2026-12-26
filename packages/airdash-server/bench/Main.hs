@@ -65,6 +65,7 @@ main = do
               , udRetransmit = Nothing
               , udMaxPacketLength = Nothing
               , udReverseCoa = False
+                , udAttrFilter = Nothing
               }
           | (i, (port, _, _)) <- zip ([1 ..] :: [Int]) upstreams
           ]
@@ -73,7 +74,7 @@ main = do
           AirdashConfig
             { cfgDictionaries = []
             , cfgListeners = [ListenerConfig "udp-bench" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]
-            , cfgClients = [ClientDef (ClientId "bench-nas") "Bench NAS" "127.0.0.1" clientSecret Nothing False Nothing Nothing]
+            , cfgClients = [ClientDef (ClientId "bench-nas") "Bench NAS" "127.0.0.1" clientSecret Nothing False Nothing Nothing Nothing]
             , cfgUpstreams = upDefs
             , cfgBackends = []
             , cfgRoutes =
@@ -92,6 +93,7 @@ main = do
                             , facUseStatePinning = False
                             , facAddProxyState = False
                             }
+                    , rcAttrFilter = Nothing
                     }
                 ]
             , cfgDedup = DedupConfig 16 30 8192
@@ -101,6 +103,7 @@ main = do
             , cfgAdmin = Nothing
             , cfgSessions = defaultSessionConfig
             , cfgDetailWal = defaultDetailWalConfig
+            , cfgAttrFilters = Map.empty
             }
 
     eSrv <- runServerFromConfig cfg

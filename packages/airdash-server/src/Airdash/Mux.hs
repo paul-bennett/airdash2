@@ -22,6 +22,7 @@ module Airdash.Mux
   , setMuxSecurity
   , setMuxClients
   , setMuxSpoolAccounting
+  , setMuxAttrFilters
   , executeMux
   , runPolicyIO
   , runPolicyIOWith
@@ -77,6 +78,7 @@ import Airdash.Transport.ReverseCoa
   , newReverseCoaRegistry
   , sendReverseCoaPacket
   )
+import Airdash.AttrFilter
 import Airdash.Types
 
 -- | Pure streaming reducer for 'ResponsePolicy'.
@@ -221,6 +223,8 @@ data MuxRuntime = MuxRuntime
   , mrClients :: !(TVar (Map ClientId ClientDef))
   , mrSpoolAccounting :: !(TVar (TargetId -> Packet -> IO (Either Text ())))
   -- ^ Callback persisting an @Accounting-Request@ into the optional durable WAL.
+  , mrAttrFilters :: !(TVar (Map Text AttrFilterProfile))
+  -- ^ Active named 't:AttrFilterProfile' map for upstream request\/reply attribute filtering (#144).
   }
 
 -- | Construct a 't:MuxRuntime' with a fresh random instance tag and default security settings.
@@ -238,6 +242,7 @@ newMuxRuntime poolMgr health pinCache tel = do
   revReg <- newReverseCoaRegistry
   clientsVar <- newTVarIO Map.empty
   spoolVar <- newTVarIO (\_ _ -> pure (Left "Durable accounting WAL (detail_wal) is not enabled"))
+  filtersVar <- newTVarIO Map.empty
   pure
     MuxRuntime
       { mrPoolMgr = poolMgr
@@ -250,6 +255,7 @@ newMuxRuntime poolMgr health pinCache tel = do
       , mrReverseCoa = revReg
       , mrClients = clientsVar
       , mrSpoolAccounting = spoolVar
+      , mrAttrFilters = filtersVar
       }
 
 -- | Atomically update the active 't:SecurityConfig' used during response realization and upstream checks.
@@ -263,6 +269,10 @@ setMuxClients mr cs = atomically (writeTVar (mrClients mr) (Map.fromList [(cdId 
 -- | Atomically install the durable accounting WAL spool callback.
 setMuxSpoolAccounting :: MuxRuntime -> (TargetId -> Packet -> IO (Either Text ())) -> IO ()
 setMuxSpoolAccounting mr fn = atomically (writeTVar (mrSpoolAccounting mr) fn)
+
+-- | Atomically update the active named 't:AttrFilterProfile' map used for upstream filtering.
+setMuxAttrFilters :: MuxRuntime -> Map Text AttrFilterProfile -> IO ()
+setMuxAttrFilters mr fs = atomically (writeTVar (mrAttrFilters mr) fs)
 
 -- | Interpret a standard 'Policy' action (@RadiusM NoExt a@) against live Airdash services.
 runPolicyIO ::
@@ -693,11 +703,25 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
                 $ do
                   t0 <- getMonotonicTimeNSec
                   secCfg <- readTVarIO (mrSecurity mr)
-                  let upSec = upstreamSecret ud
+                  attrFilters <- readTVarIO (mrAttrFilters mr)
+                  let mUpFilter = udAttrFilter ud >>= \pname -> fmap (pname,) (Map.lookup pname attrFilters)
+                      upSec = upstreamSecret ud
                       clientSec = cdSecret (rcClient ctx)
                       clientReqAuth = pktAuthenticator reqPkt
                       retxPolicy = effectiveRetransmitPolicy ud
-                  res <- dispatchWithPolicy tel tidTxt reqCodeTxt secCfg retxPolicy upSec clientSec clientReqAuth reqPkt
+                  filteredReqPkt <-
+                    case mUpFilter >>= \(pname, prof) -> fmap (pname,) (afpRequest prof) of
+                      Nothing -> pure reqPkt
+                      Just (pname, rs) -> do
+                        let (fp, stripped) = applyAttrFilter dict rs reqPkt
+                        when (not (null stripped)) $
+                          recordCounter
+                            tel
+                            "airdash.attr_filter.stripped"
+                            (fromIntegral (length stripped))
+                            [("profile", pname), ("direction", "request"), ("scope", "upstream")]
+                        pure fp
+                  res <- dispatchWithPolicy tel tidTxt reqCodeTxt secCfg retxPolicy upSec clientSec clientReqAuth mUpFilter filteredReqPkt
                   t1 <- getMonotonicTimeNSec
                   let durMs = if t1 >= t0 then fromIntegral (t1 - t0) / 1_000_000.0 else 0.0
                   case res of
@@ -728,7 +752,7 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
       | "malformed" `T.isInfixOf` T.toLower err = "malformed"
       | otherwise = "transport_error"
 
-    dispatchWithPolicy tel tidTxt reqCodeTxt secCfg retxPolicy upSec clientSec clientReqAuth pkt = do
+    dispatchWithPolicy tel tidTxt reqCodeTxt secCfg retxPolicy upSec clientSec clientReqAuth mUpFilter pkt = do
       upReqAuth <- generateRequestAuthenticator
       sentAuthVar <- newTVarIO upReqAuth
       sentOutMaVar <- newTVarIO False
@@ -833,7 +857,19 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
                               else Right upResp
                       case eStripped of
                         Left errPair -> pure (Left errPair)
-                        Right strippedResp ->
+                        Right strippedResp0 -> do
+                          strippedResp <-
+                            case mUpFilter >>= \(pname, prof) -> fmap (pname,) (afpReply prof) of
+                              Nothing -> pure strippedResp0
+                              Just (pname, rs) -> do
+                                let (fp, stripped) = applyAttrFilter dict rs strippedResp0
+                                when (not (null stripped)) $
+                                  recordCounter
+                                    tel
+                                    "airdash.attr_filter.stripped"
+                                    (fromIntegral (length stripped))
+                                    [("profile", pname), ("direction", "reply"), ("scope", "upstream")]
+                                pure fp
                           case (outVer, inVer) of
                             (Radius11, Radius11) ->
                               pure (Right (finalizeRadius11Response dict clientReqAuth strippedResp, retxCount))
