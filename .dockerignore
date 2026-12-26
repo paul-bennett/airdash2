@@ -1,0 +1,9 @@
+.git
+.github
+dist-newstyle
+demo
+docs
+tests
+*.log
+*.swp
+.DS_Store

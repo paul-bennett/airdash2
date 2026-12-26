@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-26
+
 ### Added
 - **Phase 1 — Production Proxy & Observability:**
   - Weighted and consistent-hash load-balancing `Policy` combinators (`#2`).
@@ -26,3 +28,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Bounded HTTP/HTTPS(mTLS) Admin Control API (`#141`) and standalone `airdash-ctl` operator CLI (`#174`).
   - Six-package workspace split (`proto-dict`, `radius-prime`, `airdash-common`, `airdash-client`, `airdash-ctl`, `airdash-server`) (`#175`, `#176`).
   - Operations Guide (`docs/operations-guide.md`) and Market Analysis (`docs/market-analysis.md`).
+- **Phase 4 — Roaming Federations, Hardening & Release:**
+  - Declarative inbound/outbound RADIUS attribute filtering (`Airdash.AttrFilter`, `attr_filters:`) attachable per client, route, and upstream with `airdash.attr_filter.stripped` telemetry (`#144`).
+  - Constant-time length-hiding PAP comparison and Argon2id, scrypt, PBKDF2-SHA256/SHA512, and bcrypt password KDF verification in `Network.Radius'.Auth` (`#178`).
+  - RFC 7585 Dynamic Peer Discovery via DNS NAPTR/SRV (`Airdash.Transport.Discovery`, `type: dynamic_discovery`) with TTL/negative caching and bounded dynamic RadSec pool (`#6`).
+  - WBA OpenRoaming / Passpoint and eduroam roaming federation policy profiles (`Airdash.Roaming`, RFC 5580 `Operator-Name`, RFC 7542 anonymous outer NAI, RFC 4372 CUI correlation/pseudonyms, and validated `examples/eduroam-proxy.yaml` / `examples/openroaming-proxy.yaml`) (`#24`).
+  - Admin API (`GET /v1/acct-wal`, `POST /v1/acct-wal/flush`) and `airdash-ctl acct-wal status|flush` observability and replay control for the durable accounting WAL (`#181`).
+  - Automated cross-implementation interoperability test suite (`tests/interop/run-interop.sh`, `.github/workflows/interop.yml`) verified against FreeRADIUS 3.2.5 (`freeradius` + `radclient`) and `radsecproxy` 1.10.0 (`#180`).
+  - FreeRADIUS and `radsecproxy` migration guide (`docs/migration-guide.md`) with side-by-side configs and zero-risk traffic-shadowing canary cutover recipe (`#182`).
+  - Distribution packaging: multi-stage non-root `Dockerfile`, hardened `packaging/airdash-server.service` systemd unit, and `.github/workflows/release.yml` for Linux/macOS tarballs, SHA-256 checksums, GitHub Releases, and GHCR images (`#179`).
