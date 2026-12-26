@@ -99,6 +99,7 @@ renderCtlCommandList =
     , "  upstream      Drain or undrain upstream RADIUS targets (drain, undrain)"
     , "  session       List or inspect active accounting sessions (list, get)"
     , "  coa           Originate RFC 5176 CoA, Disconnect, or Authorize-Only requests"
+    , "  acct-wal      Inspect or flush the durable accounting WAL queue (status, flush)"
     , "  metrics       Fetch Prometheus /metrics exposition output"
     , "  raw           Send an authenticated raw HTTP request to the Admin API"
     , ""
@@ -377,6 +378,19 @@ actionParser =
               )
           )
         <> command
+          "acct-wal"
+          ( info
+              acctWalParser
+              ( fullDesc
+                  <> header "airdash-ctl acct-wal — Durable accounting WAL queue management"
+                  <> progDesc "Inspect or flush the durable RFC 2866 accounting WAL queue"
+                  <> footer
+                    "Subcommands: 'status' (GET /v1/acct-wal) reports queue depth, disk usage, and \
+                    \segment/checkpoint state; 'flush' (POST /v1/acct-wal/flush) triggers an immediate \
+                    \synchronous replay pass."
+              )
+          )
+        <> command
           "metrics"
           ( info
               metricsParser
@@ -598,3 +612,28 @@ rawCmdParser =
                   )
               )
         )
+
+acctWalParser :: Parser CliAction
+acctWalParser =
+  hsubparser
+    ( command
+        "status"
+        ( info
+            (pure (CliExec CmdAcctWalStatus))
+            ( fullDesc
+                <> header "airdash-ctl acct-wal status — Inspect durable accounting WAL status (GET /v1/acct-wal)"
+                <> progDesc "Inspect durable accounting WAL queue depth, disk usage, and checkpoint state"
+                <> footer "Sends GET /v1/acct-wal and prints queue depth, spooled bytes, and active segment/checkpoint offsets."
+            )
+        )
+        <> command
+          "flush"
+          ( info
+              (pure (CliExec CmdAcctWalFlush))
+              ( fullDesc
+                  <> header "airdash-ctl acct-wal flush — Trigger immediate WAL replay pass (POST /v1/acct-wal/flush)"
+                  <> progDesc "Trigger an immediate synchronous replay pass of queued accounting WAL records"
+                  <> footer "Sends POST /v1/acct-wal/flush and reports how many queued records were replayed and how many remain."
+              )
+          )
+    )

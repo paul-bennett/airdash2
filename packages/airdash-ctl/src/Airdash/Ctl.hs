@@ -44,6 +44,7 @@ module Airdash.Ctl
   , formatSessionsHuman
   , formatSessionDetailHuman
   , formatCoaHuman
+  , formatAcctWalHuman
   ) where
 
 import Control.Concurrent (threadDelay)
@@ -164,6 +165,10 @@ data CtlCommand
   -- ^ @GET \/v1\/sessions\/\<acct-session-id\>@
   | CmdCoa !CoaAction !CoaTarget ![Text] !Bool !Int
   -- ^ @POST \/v1\/coa\/\<action\>@ with repeatable @-a \"Attr=Value\"@, @--dry-run@, and @--timeout-ms@.
+  | CmdAcctWalStatus
+  -- ^ @GET \/v1\/acct-wal@ — inspect durable accounting WAL queue depth and disk usage.
+  | CmdAcctWalFlush
+  -- ^ @POST \/v1\/acct-wal\/flush@ — trigger an immediate WAL replay flush pass.
   | CmdMetrics !(Maybe Text)
   -- ^ Fetch Prometheus @\/metrics@ exposition output (optional @--metrics-url@ override).
   | CmdRaw !Text !Text !(Maybe Text)
@@ -364,6 +369,12 @@ executeCtlCommand mgr cfg cmd =
           let path = "/v1/sessions/" <> encodePathSeg sid
           eResp <- sendApiRequest mgr cfg "GET" path True Nothing
           pure (handleNotFoundAwareJson cfg formatSessionDetailHuman eResp)
+        CmdAcctWalStatus -> do
+          eResp <- sendApiRequest mgr cfg "GET" "/v1/acct-wal" True Nothing
+          pure (handleJsonResponse cfg formatAcctWalHuman eResp)
+        CmdAcctWalFlush -> do
+          eResp <- sendApiRequest mgr cfg "POST" "/v1/acct-wal/flush" True (Just "")
+          pure (handleJsonResponse cfg formatAcctWalHuman eResp)
         CmdCoa action target rawAttrs dryRun timeoutMs ->
           case traverse parseAvpPair rawAttrs of
             Left err -> pure (CtlOutcome 1 "" err)
@@ -706,3 +717,27 @@ formatCoaHuman (Object obj) =
           _ -> ""
    in headerLine <> rowsSection
 formatCoaHuman v = valueToCell v
+
+-- | Format @GET \/v1\/acct-wal@ or @POST \/v1\/acct-wal\/flush@ JSON response for human operators.
+formatAcctWalHuman :: Value -> Text
+formatAcctWalHuman (Object o) =
+  let valText (String t) = t
+      valText (Bool True) = "true"
+      valText (Bool False) = "false"
+      valText other = TE.decodeUtf8 (BL.toStrict (encode other))
+      rows =
+        concat
+          [ maybe [] (\v -> [("Enabled", valText v)]) (AKM.lookup (AKey.fromText "enabled") o)
+          , maybe [] (\v -> [("Directory", valText v)]) (AKM.lookup (AKey.fromText "directory") o)
+          , maybe [] (\v -> [("Queue Depth", valText v)]) (AKM.lookup (AKey.fromText "queue_depth") o)
+          , maybe [] (\v -> [("Spooled Bytes", valText v)]) (AKM.lookup (AKey.fromText "spooled_bytes") o)
+          , maybe [] (\v -> [("Max Disk Bytes", valText v)]) (AKM.lookup (AKey.fromText "max_disk_bytes") o)
+          , maybe [] (\v -> [("Write Segment", valText v)]) (AKM.lookup (AKey.fromText "write_segment") o)
+          , maybe [] (\v -> [("Read Segment", valText v)]) (AKM.lookup (AKey.fromText "read_segment") o)
+          , maybe [] (\v -> [("Read Offset", valText v)]) (AKM.lookup (AKey.fromText "read_offset") o)
+          , maybe [] (\v -> [("Flushed", valText v)]) (AKM.lookup (AKey.fromText "flushed") o)
+          ]
+   in if null rows
+        then TE.decodeUtf8 (BL.toStrict (encode (Object o)))
+        else renderAlignedTable ["FIELD", "VALUE"] [[k, v] | (k, v) <- rows]
+formatAcctWalHuman other = TE.decodeUtf8 (BL.toStrict (encode other))
