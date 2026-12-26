@@ -169,6 +169,16 @@ data CtlCommand
   -- ^ @GET \/v1\/acct-wal@ — inspect durable accounting WAL queue depth and disk usage.
   | CmdAcctWalFlush
   -- ^ @POST \/v1\/acct-wal\/flush@ — trigger an immediate WAL replay flush pass.
+  | CmdClientList
+  -- ^ @GET \/v1\/clients@ — list all active NAS clients (secrets redacted).
+  | CmdClientGet !Text
+  -- ^ @GET \/v1\/clients\/\<id\>@ — inspect a single NAS client (secrets redacted).
+  | CmdClientUpsert !Text !Text !Text !(Maybe Text) !(Maybe Text)
+  -- ^ @PUT \/v1\/clients\/\<id\>@ — create or update a runtime NAS client (id, address, secret, optional name, optional attr_filter).
+  | CmdClientRotateSecret !Text !Text !(Maybe Int)
+  -- ^ @POST \/v1\/clients\/\<id\>\/rotate-secret@ — rotate a client's shared secret with optional grace window in seconds.
+  | CmdClientDelete !Text
+  -- ^ @DELETE \/v1\/clients\/\<id\>@ — delete a NAS client at runtime.
   | CmdMetrics !(Maybe Text)
   -- ^ Fetch Prometheus @\/metrics@ exposition output (optional @--metrics-url@ override).
   | CmdRaw !Text !Text !(Maybe Text)
@@ -375,6 +385,40 @@ executeCtlCommand mgr cfg cmd =
         CmdAcctWalFlush -> do
           eResp <- sendApiRequest mgr cfg "POST" "/v1/acct-wal/flush" True (Just "")
           pure (handleJsonResponse cfg formatAcctWalHuman eResp)
+        CmdClientList -> do
+          eResp <- sendApiRequest mgr cfg "GET" "/v1/clients" True Nothing
+          pure (handleJsonResponse cfg formatSimpleResultHuman eResp)
+        CmdClientGet cid -> do
+          let path = "/v1/clients/" <> encodePathSeg cid
+          eResp <- sendApiRequest mgr cfg "GET" path True Nothing
+          pure (handleNotFoundAwareJson cfg formatSimpleResultHuman eResp)
+        CmdClientUpsert cid addr sec mName mFilter -> do
+          let path = "/v1/clients/" <> encodePathSeg cid
+              payload =
+                BL.toStrict $
+                  encode $
+                    object $
+                      [ "address" .= addr
+                      , "secret" .= sec
+                      ]
+                        <> maybe [] (\n -> ["name" .= n]) mName
+                        <> maybe [] (\f -> ["attr_filter" .= f]) mFilter
+          eResp <- sendApiRequest mgr cfg "PUT" path True (Just payload)
+          pure (handleJsonResponse cfg formatSimpleResultHuman eResp)
+        CmdClientRotateSecret cid newSec mGrace -> do
+          let path = "/v1/clients/" <> encodePathSeg cid <> "/rotate-secret"
+              payload =
+                BL.toStrict $
+                  encode $
+                    object $
+                      ["secret" .= newSec]
+                        <> maybe [] (\g -> ["grace_seconds" .= g]) mGrace
+          eResp <- sendApiRequest mgr cfg "POST" path True (Just payload)
+          pure (handleNotFoundAwareJson cfg formatSimpleResultHuman eResp)
+        CmdClientDelete cid -> do
+          let path = "/v1/clients/" <> encodePathSeg cid
+          eResp <- sendApiRequest mgr cfg "DELETE" path True Nothing
+          pure (handleNotFoundAwareJson cfg formatSimpleResultHuman eResp)
         CmdCoa action target rawAttrs dryRun timeoutMs ->
           case traverse parseAvpPair rawAttrs of
             Left err -> pure (CtlOutcome 1 "" err)

@@ -100,6 +100,7 @@ renderCtlCommandList =
     , "  session       List or inspect active accounting sessions (list, get)"
     , "  coa           Originate RFC 5176 CoA, Disconnect, or Authorize-Only requests"
     , "  acct-wal      Inspect or flush the durable accounting WAL queue (status, flush)"
+    , "  client        Manage NAS clients and secret rotation at runtime (list, get, upsert, rotate-secret, delete)"
     , "  metrics       Fetch Prometheus /metrics exposition output"
     , "  raw           Send an authenticated raw HTTP request to the Admin API"
     , ""
@@ -391,6 +392,16 @@ actionParser =
               )
           )
         <> command
+          "client"
+          ( info
+              clientParser
+              ( fullDesc
+                  <> header "airdash-ctl client — Manage NAS clients at runtime"
+                  <> progDesc "List, inspect, upsert, rotate secrets for, or delete NAS clients via /v1/clients"
+                  <> footer "Requires admin.allow_client_mutations: true on the server for upsert, rotate-secret, and delete."
+              )
+          )
+        <> command
           "metrics"
           ( info
               metricsParser
@@ -634,6 +645,75 @@ acctWalParser =
                   <> header "airdash-ctl acct-wal flush — Trigger immediate WAL replay pass (POST /v1/acct-wal/flush)"
                   <> progDesc "Trigger an immediate synchronous replay pass of queued accounting WAL records"
                   <> footer "Sends POST /v1/acct-wal/flush and reports how many queued records were replayed and how many remain."
+              )
+          )
+    )
+
+clientParser :: Parser CliAction
+clientParser =
+  hsubparser
+    ( command
+        "list"
+        ( info
+            (pure (CliExec CmdClientList))
+            ( fullDesc
+                <> header "airdash-ctl client list — List active NAS clients (GET /v1/clients)"
+                <> progDesc "List all active static and runtime NAS clients with secrets redacted"
+                <> footer "Sends GET /v1/clients."
+            )
+        )
+        <> command
+          "get"
+          ( info
+              (CliExec . CmdClientGet <$> strArgument (metavar "CLIENT_ID" <> help "NAS client identifier"))
+              ( fullDesc
+                  <> header "airdash-ctl client get — Inspect a NAS client (GET /v1/clients/<id>)"
+                  <> progDesc "Fetch redacted metadata for a single NAS client"
+                  <> footer "Sends GET /v1/clients/<id> (returns exit code 2 if not found)."
+              )
+          )
+        <> command
+          "upsert"
+          ( info
+              ( CliExec
+                  <$> ( CmdClientUpsert
+                          <$> strArgument (metavar "CLIENT_ID" <> help "NAS client identifier")
+                          <*> strOption (long "address" <> metavar "IP_OR_CIDR" <> help "Client IP address, CIDR, or '*'")
+                          <*> strOption (long "secret" <> metavar "SECRET" <> help "Shared secret for this NAS client")
+                          <*> optional (strOption (long "name" <> metavar "NAME" <> help "Optional human-readable client name"))
+                          <*> optional (strOption (long "attr-filter" <> metavar "PROFILE" <> help "Optional named attr_filter profile"))
+                      )
+              )
+              ( fullDesc
+                  <> header "airdash-ctl client upsert — Create or update a runtime NAS client (PUT /v1/clients/<id>)"
+                  <> progDesc "Create or update a NAS client atomically at runtime"
+                  <> footer "Sends PUT /v1/clients/<id>. Requires admin.allow_client_mutations: true."
+              )
+          )
+        <> command
+          "rotate-secret"
+          ( info
+              ( CliExec
+                  <$> ( CmdClientRotateSecret
+                          <$> strArgument (metavar "CLIENT_ID" <> help "NAS client identifier")
+                          <*> strOption (long "secret" <> metavar "NEW_SECRET" <> help "New primary shared secret")
+                          <*> optional (option auto (long "grace-seconds" <> metavar "SEC" <> help "Optional dual-secret grace overlap window in seconds"))
+                      )
+              )
+              ( fullDesc
+                  <> header "airdash-ctl client rotate-secret — Rotate a client shared secret (POST /v1/clients/<id>/rotate-secret)"
+                  <> progDesc "Promote a new primary shared secret while retaining the previous secret during an optional grace window"
+                  <> footer "Sends POST /v1/clients/<id>/rotate-secret. Requires admin.allow_client_mutations: true."
+              )
+          )
+        <> command
+          "delete"
+          ( info
+              (CliExec . CmdClientDelete <$> strArgument (metavar "CLIENT_ID" <> help "NAS client identifier"))
+              ( fullDesc
+                  <> header "airdash-ctl client delete — Delete a NAS client at runtime (DELETE /v1/clients/<id>)"
+                  <> progDesc "Remove an active NAS client atomically at runtime"
+                  <> footer "Sends DELETE /v1/clients/<id>. Requires admin.allow_client_mutations: true."
               )
           )
     )

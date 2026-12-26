@@ -28,6 +28,7 @@ module Airdash.Server
   , serverBoundPorts
   , serverAdminPort
   , serverSessionTable
+  , serverClientStore
   , serverDetailWal
   , serverTelemetry
   , serverHealthTracker
@@ -59,12 +60,27 @@ module Airdash.Server
   , checkPacketRealmAllowlist
   ) where
 
+import Airdash.ClientStore
+  ( ClientStore
+  , SecondarySecret (..)
+  , csDeleteClient
+  , csGetClient
+  , csListClientDefs
+  , csListClients
+  , csLookupClient
+  , csRotateClientSecret
+  , csSetStaticClients
+  , csUpsertClient
+  , newClientStore
+  , redactManagedClient
+  , selectClientSecret
+  )
 import Control.Concurrent (MVar, newMVar, threadDelay, withMVar)
 import Control.Concurrent.Async (Async, async, uninterruptibleCancel, waitCatch)
 import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, retry, writeTVar)
 import Control.Exception (IOException, SomeAsyncException, SomeException, bracket, bracketOnError, catch, finally, fromException, mask, mask_, onException, throwIO, try)
 import Control.Monad (unless, when)
-import Data.Aeson (FromJSON (..), ToJSON (..), Value (..), eitherDecodeStrict', object, withObject, (.!=), (.:?), (.=))
+import Data.Aeson (FromJSON (..), ToJSON (..), Value (..), eitherDecodeStrict', object, withObject, (.!=), (.:), (.:?), (.=))
 import Data.Aeson.Key qualified as AKey
 import Data.Aeson.KeyMap qualified as AKM
 import Data.ByteString (ByteString)
@@ -81,7 +97,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
-import Data.Time (UTCTime, getCurrentTime)
+import Data.Time (NominalDiffTime, UTCTime, addUTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import Data.Vector qualified as V
 import Data.Word (Word32, Word64)
@@ -198,6 +214,7 @@ type PolicyRunner =
 -- | Opaque handle to a running Airdash RADIUS server instance.
 data AirdashServer = AirdashServer
   { srvConfigStore :: !ConfigStore
+  , srvClientStore :: !ClientStore
   , srvDedup :: !DedupCache
   , srvCoaDedup :: !DedupCache
   , srvChallengePin :: !ChallengePinCache
@@ -241,6 +258,10 @@ serverAdminPort = fmap adminBoundPort . srvAdmin
 -- | Return the server's sharded RFC 5176 accounting 't:SessionTable'.
 serverSessionTable :: AirdashServer -> SessionTable
 serverSessionTable = srvSessions
+
+-- | Return the server's runtime NAS 't:ClientStore' (Issue #168).
+serverClientStore :: AirdashServer -> ClientStore
+serverClientStore = srvClientStore
 
 -- | Return the server's optional durable disk-backed RFC 2866 accounting WAL ('t:DetailWal').
 serverDetailWal :: AirdashServer -> Maybe DetailWal
@@ -612,6 +633,7 @@ startServerWithDict dict cfg mCustomPolicy runner =
         store <- newConfigStore dict cfg mCustomPolicy
         dedup <- newDedupCache (dcShards (cfgDedup cfg)) (dcTtlSeconds (cfgDedup cfg)) (dcMaxEntriesPerShard (cfgDedup cfg))
         let coaDedupTtl = max (dcTtlSeconds (cfgDedup cfg)) (2 * max 1 (secCoaReplayWindowSec (cfgSecurity cfg)))
+        clientStore <- newClientStore (cfgClients cfg)
         coaDedup <- newDedupCache (dcShards (cfgDedup cfg)) coaDedupTtl (dcMaxEntriesPerShard (cfgDedup cfg))
         pinCache <- newChallengePinCacheBounded (spShards (cfgStatePin cfg)) (spTtlSeconds (cfgStatePin cfg)) (spMaxEntriesPerShard (cfgStatePin cfg))
         sessionTbl <- newSessionTableBounded (scShards (cfgSessions cfg)) (scTtlSeconds (cfgSessions cfg)) (scMaxEntriesPerShard (cfgSessions cfg))
@@ -671,12 +693,13 @@ startServerWithDict dict cfg mCustomPolicy runner =
                           , lcIpv6Only = Nothing
                           , lcMaxPacketLength = udMaxPacketLength ud
                           }
-                   in handleRawPacketWithContext store dedup coaDedup sessionTbl authzStore muxRt backendReg tel inFlightVar trafficCtl runner upLc upPeer Nothing Radius10 (Just upCtx) raw
+                   in handleRawPacketWithContext store clientStore dedup coaDedup sessionTbl authzStore muxRt backendReg tel inFlightVar trafficCtl runner upLc upPeer Nothing Radius10 (Just upCtx) raw
                 startNs <- getMonotonicTimeNSec
                 bracketOnError (async (cacheSweeperLoop tel startNs dedup coaDedup pinCache sessionTbl authzStore)) uninterruptibleCancel $ \sweeper -> do
                   eListeners <-
                     startAllListeners
                       store
+                      clientStore
                       dedup
                       coaDedup
                       sessionTbl
@@ -707,6 +730,7 @@ startServerWithDict dict cfg mCustomPolicy runner =
                           buildBaseServer mAdmin mWal mDisc =
                             AirdashServer
                               { srvConfigStore = store
+                              , srvClientStore = clientStore
                               , srvDedup = dedup
                               , srvCoaDedup = coaDedup
                               , srvChallengePin = pinCache
@@ -1082,13 +1106,15 @@ reloadServerLocked srv newCfg = do
                                 -- and rate-limiter client table.
                                 atomically $ mapM_ (uncurry writeTVar) srvTlsUpdates
                                 replaceBackendRegistry (srvBackends srv) newBackendsMap
+                                csSetStaticClients (srvClientStore srv) (cfgClients newCfg)
+                                activeClients <- csListClientDefs (srvClientStore srv)
                                 setMuxSecurity (srvMux srv) (cfgSecurity newCfg)
-                                setMuxClients (srvMux srv) (cfgClients newCfg)
+                                setMuxClients (srvMux srv) activeClients
                                 setMuxAttrFilters (srvMux srv) (cfgAttrFilters newCfg)
                                 syncUpstreamPoolsWithConfig (srvPoolMgr srv) (cfgSecurity newCfg) (cfgUpstreams newCfg) cliTlsMap
                                 syncHealthTracker (srvHealth srv) (cfgUpstreams newCfg)
                                 flushDedup (srvDedup srv)
-                                let activeClientIds = Map.fromList [(cdId c, ()) | c <- cfgClients newCfg]
+                                let activeClientIds = Map.fromList [(cdId c, ()) | c <- activeClients]
                                     pruneShards sb =
                                       mapM_
                                         (\tv -> atomically (modifyTVar' tv (Map.filterWithKey (\(cid, _) _ -> Map.member cid activeClientIds))))
@@ -1203,6 +1229,7 @@ cacheSweeperLoop tel startNs dedup coaDedup pinCache sessionTbl authzStore = go
 
 startAllListeners ::
   ConfigStore ->
+  ClientStore ->
   DedupCache ->
   DedupCache ->
   SessionTable ->
@@ -1217,7 +1244,7 @@ startAllListeners ::
   PolicyRunner ->
   [ListenerConfig] ->
   IO (Either Text (Map Text Int, Map Text (TVar RadSecServerContext), [Socket], [Socket], [Async ()], [Async ()]))
-startAllListeners store dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar udpInFlightVar shutdownVars@(stopVar, forceVar) trafficCtl runner lcs =
+startAllListeners store clientStore dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar udpInFlightVar shutdownVars@(stopVar, forceVar) trafficCtl runner lcs =
   mask $ \restore -> go restore Map.empty Map.empty [] [] [] [] lcs
   where
     cleanupPartial udpSocks streamSocks udpWorkers streamWorkers = do
@@ -1231,7 +1258,7 @@ startAllListeners store dedup coaDedup sessionTbl authzStore muxRt reg tel inFli
       pure (Right (ports, tlsVars, udpSocks, streamSocks, udpWorkers, streamWorkers))
     go restore ports tlsVars udpSocks streamSocks udpWorkers streamWorkers (lc : rest) = do
       eOne <-
-        restore (startOneListener store dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar udpInFlightVar shutdownVars trafficCtl runner lc)
+        restore (startOneListener store clientStore dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar udpInFlightVar shutdownVars trafficCtl runner lc)
           `onException` cleanupPartial udpSocks streamSocks udpWorkers streamWorkers
       case eOne of
         Left err -> do
@@ -1248,6 +1275,7 @@ startAllListeners store dedup coaDedup sessionTbl authzStore muxRt reg tel inFli
 
 startOneListener ::
   ConfigStore ->
+  ClientStore ->
   DedupCache ->
   DedupCache ->
   SessionTable ->
@@ -1262,10 +1290,10 @@ startOneListener ::
   PolicyRunner ->
   ListenerConfig ->
   IO (Either Text (Int, Socket, Async (), Maybe (TVar RadSecServerContext)))
-startOneListener store dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar udpInFlightVar shutdownVars@(drainingVar, _) trafficCtl runner lc =
-  let handler peer raw = handleRawPacketWithCert store dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar trafficCtl runner lc peer Nothing raw
+startOneListener store clientStore dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar udpInFlightVar shutdownVars@(drainingVar, _) trafficCtl runner lc =
+  let handler peer raw = handleRawPacketWithCert store clientStore dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar trafficCtl runner lc peer Nothing raw
       radSecHandler peer sessInfo raw =
-        handleRawPacketWithContext store dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar trafficCtl runner lc peer (rsiPeerLeafCert sessInfo) (radSecProtocolVersion sessInfo) Nothing raw
+        handleRawPacketWithContext store clientStore dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar trafficCtl runner lc peer (rsiPeerLeafCert sessInfo) (radSecProtocolVersion sessInfo) Nothing raw
       transportLabel :: Text
       transportLabel =
         case lcTransport lc of
@@ -1276,21 +1304,19 @@ startOneListener store dedup coaDedup sessionTbl authzStore muxRt reg tel inFlig
         if draining
           then pure False
           else do
-            rcfg <- readConfigStore store
-            let ok = isJust (matchClient (cfgClients (rcfgRaw rcfg)) peer TransportUDP (lcRole lc))
+            ok <- isJust <$> csLookupClient clientStore Nothing peer TransportUDP (lcRole lc)
             when (not ok) $ do
               recordCounter tel "airdash.packets.unknown_client" 1 [("transport", "TransportUDP"), ("role", T.pack (show (lcRole lc)))]
               recordCounter tel "airdash.packets.dropped" 1 [("client", "unknown"), ("code", "unknown"), ("reason", "unknown_client")]
             pure ok
       allowRadSecPeerSession peer sessInfo = do
-        rcfg <- readConfigStore store
-        let ok = isJust (matchClientCert (cfgClients (rcfgRaw rcfg)) (rsiPeerLeafCert sessInfo) peer TransportRadSec (lcRole lc))
+        ok <- isJust <$> csLookupClient clientStore (rsiPeerLeafCert sessInfo) peer TransportRadSec (lcRole lc)
         when (not ok) $ recordCounter tel "airdash.connections.unauthorized" 1 []
         pure ok
       onRadSecSession peer sessInfo handle = do
-        rcfg <- readConfigStore store
-        case matchClientCert (cfgClients (rcfgRaw rcfg)) (rsiPeerLeafCert sessInfo) peer TransportRadSec (lcRole lc) of
-          Just rc | cdReverseCoa (rcClient rc) -> do
+        mMatched <- csLookupClient clientStore (rsiPeerLeafCert sessInfo) peer TransportRadSec (lcRole lc)
+        case mMatched of
+          Just (rc, _) | cdReverseCoa (rcClient rc) -> do
             let cid = cdId (rcClient rc)
             connId <- registerReverseCoaConn (mrReverseCoa muxRt) cid handle
             recordUpDownCounter tel "airdash.reverse_coa.connections" 1 [("client", unClientId cid)]
@@ -1300,8 +1326,8 @@ startOneListener store dedup coaDedup sessionTbl authzStore muxRt reg tel inFlig
           _ -> pure (pure ())
       getLimits = do
         rcfg <- readConfigStore store
+        clients <- csListClientDefs clientStore
         let sec = cfgSecurity (rcfgRaw rcfg)
-            clients = cfgClients (rcfgRaw rcfg)
             activeLc = maybe lc id (find (\l -> lcName l == lcName lc) (cfgListeners (rcfgRaw rcfg)))
         pure
           StreamListenerLimits
@@ -1314,14 +1340,14 @@ startOneListener store dedup coaDedup sessionTbl authzStore muxRt reg tel inFlig
             , sllIpv6Only = lcIpv6Only lc
             , sllShutdown = Just shutdownVars
             , sllAllowPeer = \peer -> do
-                let ok =
-                      case lcTransport lc of
-                        -- On RadSec, allow any peer whose IP matches at least one ClientDef
-                        -- (including cert-matched clients with address: "*") so the TLS
-                        -- handshake can proceed; full certificate-identity authorization
-                        -- runs immediately post-handshake in allowRadSecPeerSession.
-                        TransportRadSec -> any (\c -> addressMatches (cdAddress c) (paHost peer)) clients
-                        _ -> isJust (matchClient clients peer (lcTransport lc) (lcRole lc))
+                ok <-
+                  case lcTransport lc of
+                    -- On RadSec, allow any peer whose IP matches at least one ClientDef
+                    -- (including cert-matched clients with address: "*") so the TLS
+                    -- handshake can proceed; full certificate-identity authorization
+                    -- runs immediately post-handshake in allowRadSecPeerSession.
+                    TransportRadSec -> pure (any (\c -> addressMatches (cdAddress c) (paHost peer)) clients)
+                    _ -> isJust <$> csLookupClient clientStore Nothing peer (lcTransport lc) (lcRole lc)
                 when (not ok) $ recordCounter tel "airdash.connections.unauthorized" 1 []
                 pure ok
             , sllOnConnOpen =
@@ -1480,6 +1506,7 @@ applyNonBlockingRejectDelay delayedVar delayMs
 -- | Shared hot-path packet pipeline for UDP, TCP (RFC 6613), RadSec (RFC 6614), and RADIUS/1.1 (RFC 9765).
 handleRawPacketWithCert ::
   ConfigStore ->
+  ClientStore ->
   DedupCache ->
   DedupCache ->
   SessionTable ->
@@ -1495,11 +1522,12 @@ handleRawPacketWithCert ::
   Maybe X509.SignedCertificate ->
   ByteString ->
   IO (Maybe ByteString)
-handleRawPacketWithCert store dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar trafficCtl runner lc peer mLeafCert =
-  handleRawPacketWithContext store dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar trafficCtl runner lc peer mLeafCert Radius10 Nothing
+handleRawPacketWithCert store clientStore dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar trafficCtl runner lc peer mLeafCert =
+  handleRawPacketWithContext store clientStore dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar trafficCtl runner lc peer mLeafCert Radius10 Nothing
 
 handleRawPacketWithContext ::
   ConfigStore ->
+  ClientStore ->
   DedupCache ->
   DedupCache ->
   SessionTable ->
@@ -1517,7 +1545,7 @@ handleRawPacketWithContext ::
   Maybe RequestContext ->
   ByteString ->
   IO (Maybe ByteString)
-handleRawPacketWithContext store dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar trafficCtl runner lc peer mLeafCert protoVer mExplicitCtx raw = do
+handleRawPacketWithContext store clientStore dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar trafficCtl runner lc peer mLeafCert protoVer mExplicitCtx raw = do
   rcfg <- readConfigStore store
   let secCfg = cfgSecurity (rcfgRaw rcfg)
       maxInFlight = secMaxInFlightRequests secCfg
@@ -1538,7 +1566,7 @@ handleRawPacketWithContext store dedup coaDedup sessionTbl authzStore muxRt reg 
       else
         ( do
             recordUpDownCounter tel "airdash.server.inflight_requests" 1 []
-            restore (handleRawPacketBody rcfg dedup coaDedup sessionTbl authzStore muxRt reg tel trafficCtl runner lc peer mLeafCert protoVer mExplicitCtx raw)
+            restore (handleRawPacketBody rcfg clientStore dedup coaDedup sessionTbl authzStore muxRt reg tel trafficCtl runner lc peer mLeafCert protoVer mExplicitCtx raw)
               `finally` recordUpDownCounter tel "airdash.server.inflight_requests" (-1) []
         )
           `finally` atomically (modifyTVar' inFlightVar (\n -> max 0 (n - 1)))
@@ -1551,6 +1579,7 @@ handleRawPacketWithContext store dedup coaDedup sessionTbl authzStore muxRt reg 
 
 handleRawPacketBody ::
   RuntimeConfig ->
+  ClientStore ->
   DedupCache ->
   DedupCache ->
   SessionTable ->
@@ -1567,33 +1596,31 @@ handleRawPacketBody ::
   Maybe RequestContext ->
   ByteString ->
   IO (Maybe (ByteString, Bool))
-handleRawPacketBody rcfg dedup coaDedup sessionTbl authzStore muxRt reg tel trafficCtl runner lc peer mLeafCert protoVer mExplicitCtx raw = do
+handleRawPacketBody rcfg clientStore dedup coaDedup sessionTbl authzStore muxRt reg tel trafficCtl runner lc peer mLeafCert protoVer mExplicitCtx raw = do
   tStart <- getMonotonicTimeNSec
   let dict = rcfgDictionary rcfg
-      clients = cfgClients (rcfgRaw rcfg)
       secCfg = cfgSecurity (rcfgRaw rcfg)
       transport = lcTransport lc
       role = lcRole lc
       activeLc = maybe lc id (find (\l -> lcName l == lcName lc) (cfgListeners (rcfgRaw rcfg)))
       maxPktLen = effectiveListenerMaxPacketLen secCfg activeLc
       allowProtocolError = transport /= TransportUDP && secEnableProtocolError secCfg
-      resolvedCtx =
-        case mExplicitCtx of
-          Just explicitCtx ->
-            Just explicitCtx {rcProtocolVersion = protoVer, rcFipsMode = secFipsMode secCfg}
-          Nothing ->
-            (\c -> c {rcProtocolVersion = protoVer, rcFipsMode = secFipsMode secCfg})
-              <$> matchClientCert clients mLeafCert peer transport role
-  case resolvedCtx of
+  resolvedPair <-
+    case mExplicitCtx of
+      Just explicitCtx ->
+        pure (Just (explicitCtx {rcProtocolVersion = protoVer, rcFipsMode = secFipsMode secCfg}, Nothing))
+      Nothing -> do
+        mFound <- csLookupClient clientStore mLeafCert peer transport role
+        pure $ fmap (\(c, mSec) -> (c {rcProtocolVersion = protoVer, rcFipsMode = secFipsMode secCfg}, mSec)) mFound
+  case resolvedPair of
     Nothing -> do
       recordCounter tel "airdash.packets.unknown_client" 1 [("transport", T.pack (show transport)), ("role", T.pack (show role))]
       recordCounter tel "airdash.packets.dropped" 1 [("client", "unknown"), ("code", "unknown"), ("reason", "unknown_client")]
       pure Nothing
-    Just ctx -> do
-      let cid = cdId (rcClient ctx)
+    Just (ctx0, mSecondary) -> do
+      let cid = cdId (rcClient ctx0)
           cidTxt = unClientId cid
-          secret = cdSecret (rcClient ctx)
-          isR11 = rcProtocolVersion ctx == Radius11
+          isR11 = rcProtocolVersion ctx0 == Radius11
           decodeIn =
             if isR11
               then decodeRadius11PacketWithMaxLen maxPktLen
@@ -1602,23 +1629,6 @@ handleRawPacketBody rcfg dedup coaDedup sessionTbl authzStore muxRt reg tel traf
             if isR11
               then encodeRadius11PacketWithMaxLen maxPktLen
               else encodePacketWithMaxLen maxPktLen
-          finalizeOut needMa reqPkt respPkt =
-            if isR11
-              then finalizeRadius11Response dict (pktAuthenticator reqPkt) respPkt
-              else finalizeResponse dict secret (pktAuthenticator reqPkt) needMa respPkt
-          isRequestAuthenticated pkt
-            | isR11 = True
-            | otherwise =
-                let authOk = verifyRequestAuth secret pkt
-                    authForHmac =
-                      if usesZeroAuthRequestHash (pktCode pkt)
-                        then zeroAuthenticator
-                        else pktAuthenticator pkt
-                    maOk =
-                      case validateStrictMessageAuthenticator dict secret authForHmac (secRequireMessageAuthenticator secCfg) (secRequireMessageAuthenticatorAll secCfg) (secLimitProxyState secCfg) pkt of
-                        Right () -> True
-                        Left _ -> False
-                 in authOk && maOk
       withinRate <- allowClientPacket (tcRateLimiter trafficCtl) secCfg cid (paHost peer) tStart
       if not withinRate
         then do
@@ -1630,10 +1640,25 @@ handleRawPacketBody rcfg dedup coaDedup sessionTbl authzStore muxRt reg tel traf
             recordCounter tel "airdash.packets.malformed" 1 [("client", cidTxt)]
             recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", "unknown"), ("reason", "malformed")]
             pure Nothing
-          Right rawPkt ->
+          Right rawPkt -> do
+            nowAuth <- getCurrentTime
             let maxAvps = secMaxAvpsPerPacket secCfg
                 pkt = if isR11 then stripMessageAuthenticator dict rawPkt else rawPkt
                 reqCodeTxt = packetCodeMetricLabel (pktCode pkt)
+                mAuthMatch =
+                  if isR11
+                    then Just (cdSecret (rcClient ctx0), False)
+                    else selectClientSecret dict secCfg nowAuth (rcClient ctx0) mSecondary pkt
+                (secret, usedSecondary, isReqAuthOk) =
+                  case mAuthMatch of
+                    Just (secUsed, isSec) -> (secUsed, isSec, True)
+                    Nothing -> (cdSecret (rcClient ctx0), False, False)
+                ctx = ctx0 {rcClient = (rcClient ctx0) {cdSecret = secret}}
+                finalizeOut needMa reqPkt respPkt =
+                  if isR11
+                    then finalizeRadius11Response dict (pktAuthenticator reqPkt) respPkt
+                    else finalizeResponse dict secret (pktAuthenticator reqPkt) needMa respPkt
+                isRequestAuthenticated _ = isReqAuthOk
                 emitProtocolError spanCtx errorCause =
                   let pePkt =
                         if isR11
@@ -1648,22 +1673,24 @@ handleRawPacketBody rcfg dedup coaDedup sessionTbl authzStore muxRt reg tel traf
                           let latMs = if tEnd >= tStart then fromIntegral (tEnd - tStart) / 1_000_000.0 else 0.0
                           emitAccessLog tel (cfgTelemetry (rcfgRaw rcfg)) dict ctx spanCtx pkt ProtocolError latMs Nothing
                           pure (Just encodedPe)
-             in if maxAvps > 0 && length (pktAvps rawPkt) > maxAvps
-                  then do
-                    recordCounter tel "airdash.packets.too_many_avps" 1 [("client", cidTxt)]
-                    recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "too_many_avps")]
-                    pure Nothing
-                  else
-                    withSpan
-                      tel
-                      Nothing
-                      "radius.handle_packet"
-                      SpanKindServer
-                      [ ("radius.code", reqCodeTxt)
-                      , ("radius.client", cidTxt)
-                      , ("radius.transport", T.pack (show transport))
-                      ]
-            $ \spanCtx attrsVar -> do
+            when usedSecondary $
+              recordCounter tel "airdash.client_store.secondary_secret_used" 1 [("client", cidTxt)]
+            if maxAvps > 0 && length (pktAvps rawPkt) > maxAvps
+              then do
+                recordCounter tel "airdash.packets.too_many_avps" 1 [("client", cidTxt)]
+                recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "too_many_avps")]
+                pure Nothing
+              else
+                withSpan
+                  tel
+                  Nothing
+                  "radius.handle_packet"
+                  SpanKindServer
+                  [ ("radius.code", reqCodeTxt)
+                  , ("radius.client", cidTxt)
+                  , ("radius.transport", T.pack (show transport))
+                  ]
+                  $ \spanCtx attrsVar -> do
               recordCounter tel "airdash.packets.received" 1 [("client", cidTxt), ("code", reqCodeTxt)]
               if not (isPacketAllowedForRole role (pktCode pkt))
                 then do
@@ -2309,6 +2336,114 @@ handleAdminSessionCoaRoute srv method segs query body =
           pure (Just (404, object ["error" .= ("session not found" :: Text), "acct_session_id" .= sid]))
         Just rec ->
           pure (Just (200, toJSON rec))
+    ("GET", ["v1", "clients"]) -> do
+      clients <- csListClients (srvClientStore srv)
+      pure $
+        Just
+          ( 200
+          , object
+              [ "count" .= length clients
+              , "clients" .= map redactManagedClient clients
+              ]
+          )
+    ("GET", ["v1", "clients", cidTxt]) -> do
+      mClient <- csGetClient (srvClientStore srv) (ClientId cidTxt)
+      pure $ case mClient of
+        Nothing -> Just (404, object ["error" .= ("client not found" :: Text), "id" .= cidTxt])
+        Just mc -> Just (200, redactManagedClient mc)
+    ("PUT", ["v1", "clients", cidTxt]) -> do
+      rcfg <- readConfigStore (srvConfigStore srv)
+      let allowed = maybe False acAllowClientMutations (cfgAdmin (rcfgRaw rcfg))
+      if not allowed
+        then pure (Just (403, object ["error" .= ("runtime client mutations are disabled (set admin.allow_client_mutations: true)" :: Text)]))
+        else case eitherDecodeStrict' @ClientUpsertBody body of
+          Left err ->
+            pure (Just (400, object ["error" .= ("Invalid JSON client body: " <> T.pack err)]))
+          Right ub ->
+            if T.null (T.strip (cubAddress ub)) || T.null (cubSecret ub)
+              then pure (Just (400, object ["error" .= ("client address and secret must be non-empty" :: Text)]))
+              else case cubAttrFilter ub of
+                Just pname | not (Map.member pname (cfgAttrFilters (rcfgRaw rcfg))) ->
+                  pure (Just (400, object ["error" .= ("unknown attr_filter: " <> pname)]))
+                _ -> do
+                  let cid = ClientId cidTxt
+                      cdef =
+                        ClientDef
+                          { cdId = cid
+                          , cdName = fromMaybe cidTxt (cubName ub)
+                          , cdAddress = cubAddress ub
+                          , cdSecret = SharedSecret (TE.encodeUtf8 (cubSecret ub))
+                          , cdCertMatch = cubCertMatch ub
+                          , cdReverseCoa = fromMaybe False (cubReverseCoa ub)
+                          , cdCoaPort = cubCoaPort ub
+                          , cdCoaSecret = fmap (SharedSecret . TE.encodeUtf8) (cubCoaSecret ub)
+                          , cdAttrFilter = cubAttrFilter ub
+                          }
+                      mSec = fmap (\s -> SecondarySecret (SharedSecret (TE.encodeUtf8 s)) (cubSecondaryExpiresAt ub)) (cubSecondarySecret ub)
+                  existed <- csUpsertClient (srvClientStore srv) cdef mSec
+                  activeDefs <- csListClientDefs (srvClientStore srv)
+                  setMuxClients (srvMux srv) activeDefs
+                  recordCounter (srvTelemetry srv) "airdash.client_store.mutations" 1 [("op", if existed then "update" else "create")]
+                  emitLog (srvTelemetry srv) Nothing LogInfo ("Admin API client " <> (if existed then "updated" else "created") <> ": " <> cidTxt) [("client", cidTxt)]
+                  mStored <- csGetClient (srvClientStore srv) cid
+                  pure $
+                    Just
+                      ( if existed then 200 else 201
+                      , object
+                          [ "status" .= (if existed then "updated" else "created" :: Text)
+                          , "client" .= fmap redactManagedClient mStored
+                          ]
+                      )
+    ("POST", ["v1", "clients", cidTxt, "rotate-secret"]) -> do
+      rcfg <- readConfigStore (srvConfigStore srv)
+      let allowed = maybe False acAllowClientMutations (cfgAdmin (rcfgRaw rcfg))
+      if not allowed
+        then pure (Just (403, object ["error" .= ("runtime client mutations are disabled (set admin.allow_client_mutations: true)" :: Text)]))
+        else case eitherDecodeStrict' @ClientRotateBody body of
+          Left err ->
+            pure (Just (400, object ["error" .= ("Invalid JSON rotate-secret body: " <> T.pack err)]))
+          Right rb ->
+            if T.null (crbSecret rb)
+              then pure (Just (400, object ["error" .= ("new secret must be non-empty" :: Text)]))
+              else do
+                now <- getCurrentTime
+                let mExp =
+                      case (crbExpiresAt rb, crbGraceSeconds rb) of
+                        (Just t, _) -> Just t
+                        (Nothing, Just secs) | secs > 0 -> Just (addUTCTime (fromIntegral secs :: NominalDiffTime) now)
+                        _ -> Nothing
+                eRot <- csRotateClientSecret (srvClientStore srv) (ClientId cidTxt) (SharedSecret (TE.encodeUtf8 (crbSecret rb))) mExp
+                case eRot of
+                  Left notFound ->
+                    pure (Just (404, object ["error" .= notFound, "id" .= cidTxt]))
+                  Right mc -> do
+                    activeDefs <- csListClientDefs (srvClientStore srv)
+                    setMuxClients (srvMux srv) activeDefs
+                    recordCounter (srvTelemetry srv) "airdash.client_store.mutations" 1 [("op", "rotate_secret")]
+                    emitLog (srvTelemetry srv) Nothing LogInfo ("Admin API rotated shared secret for client: " <> cidTxt) [("client", cidTxt)]
+                    pure $
+                      Just
+                        ( 200
+                        , object
+                            [ "status" .= ("rotated" :: Text)
+                            , "client" .= redactManagedClient mc
+                            ]
+                        )
+    ("DELETE", ["v1", "clients", cidTxt]) -> do
+      rcfg <- readConfigStore (srvConfigStore srv)
+      let allowed = maybe False acAllowClientMutations (cfgAdmin (rcfgRaw rcfg))
+      if not allowed
+        then pure (Just (403, object ["error" .= ("runtime client mutations are disabled (set admin.allow_client_mutations: true)" :: Text)]))
+        else do
+          removed <- csDeleteClient (srvClientStore srv) (ClientId cidTxt)
+          if not removed
+            then pure (Just (404, object ["error" .= ("client not found" :: Text), "id" .= cidTxt]))
+            else do
+              activeDefs <- csListClientDefs (srvClientStore srv)
+              setMuxClients (srvMux srv) activeDefs
+              recordCounter (srvTelemetry srv) "airdash.client_store.mutations" 1 [("op", "delete")]
+              emitLog (srvTelemetry srv) Nothing LogInfo ("Admin API deleted client: " <> cidTxt) [("client", cidTxt)]
+              pure (Just (200, object ["status" .= ("deleted" :: Text), "id" .= cidTxt]))
     ("POST", ["v1", "coa", "disconnect"]) ->
       Just <$> handleCoaPost CoaKindDisconnect
     ("POST", ["v1", "coa", "change"]) ->
@@ -2387,3 +2522,43 @@ handleAdminSessionCoaRoute srv method segs query body =
               , "results" .= results
               ]
           )
+
+data ClientUpsertBody = ClientUpsertBody
+  { cubName :: !(Maybe Text)
+  , cubAddress :: !Text
+  , cubSecret :: !Text
+  , cubSecondarySecret :: !(Maybe Text)
+  , cubSecondaryExpiresAt :: !(Maybe UTCTime)
+  , cubCertMatch :: !(Maybe CertMatchConfig)
+  , cubReverseCoa :: !(Maybe Bool)
+  , cubCoaPort :: !(Maybe Int)
+  , cubCoaSecret :: !(Maybe Text)
+  , cubAttrFilter :: !(Maybe Text)
+  }
+
+instance FromJSON ClientUpsertBody where
+  parseJSON = withObject "ClientUpsertBody" $ \o ->
+    ClientUpsertBody
+      <$> o .:? "name"
+      <*> o .: "address"
+      <*> o .: "secret"
+      <*> o .:? "secondary_secret"
+      <*> o .:? "secondary_secret_expires_at"
+      <*> o .:? "cert_match"
+      <*> o .:? "reverse_coa"
+      <*> o .:? "coa_port"
+      <*> o .:? "coa_secret"
+      <*> o .:? "attr_filter"
+
+data ClientRotateBody = ClientRotateBody
+  { crbSecret :: !Text
+  , crbGraceSeconds :: !(Maybe Int)
+  , crbExpiresAt :: !(Maybe UTCTime)
+  }
+
+instance FromJSON ClientRotateBody where
+  parseJSON = withObject "ClientRotateBody" $ \o ->
+    ClientRotateBody
+      <$> o .: "secret"
+      <*> o .:? "grace_seconds"
+      <*> o .:? "expires_at"

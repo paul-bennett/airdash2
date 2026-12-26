@@ -20,7 +20,7 @@ import Data.Maybe (isJust)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
-import Data.Time (UTCTime (..), fromGregorian, getCurrentTime)
+import Data.Time (NominalDiffTime, UTCTime (..), addUTCTime, fromGregorian, getCurrentTime)
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import Data.Word (Word32)
 import Data.X509 qualified as X509
@@ -47,6 +47,7 @@ import Airdash.Accounting.Detail
 import Airdash.Accounting.Session
 import Airdash.Auth.Backend
 import Airdash.Client
+import Airdash.ClientStore
 import Airdash.Config
 import Airdash.Mux
 import Airdash.Mux.ChallengePin
@@ -11183,4 +11184,133 @@ roamingFederationTests dict =
                 assertBool ("POST /v1/acct-wal/flush expected queue_depth:0:\n" <> T.unpack flBody) ("\"queue_depth\":0" `T.isInfixOf` flBody)
                 replayed <- readTVarIO replayedVar
                 assertBool ("Expected >= 1 replayed accounting packet, got " <> show replayed) (replayed >= 1)
+          , testCase "Issue #168: ClientStore dynamic TTL/negative cache, dual-secret expiry, and redaction" $ do
+              now <- getCurrentTime
+              let past = addUTCTime (-60 :: NominalDiffTime) now
+                  future = addUTCTime (300 :: NominalDiffTime) now
+                  secPrimary = SharedSecret "primary-secret-168-very-strong"
+                  secSecondary = SharedSecret "secondary-secret-168-very-strong"
+                  cdef = ClientDef (ClientId "dyn-168") "Dynamic NAS" "10.99.0.1" secPrimary Nothing False Nothing Nothing Nothing
+                  mc = ManagedClient cdef (Just (SecondarySecret secSecondary (Just future))) ClientRuntime
+                  redactedJson = TE.decodeUtf8 (BL.toStrict (Aeson.encode (redactManagedClient mc)))
+              assertBool "redactManagedClient must never leak primary secret" (not ("primary-secret-168" `T.isInfixOf` redactedJson))
+              assertBool "redactManagedClient must never leak secondary secret" (not ("secondary-secret-168" `T.isInfixOf` redactedJson))
+              assertBool "redactManagedClient must report has_secondary_secret:true" ("\"has_secondary_secret\":true" `T.isInfixOf` redactedJson)
+              -- Dual-secret verification: unexpired secondary works, expired secondary rejected
+              reqAuth <- generateRequestAuthenticator
+              let pktOld = finalizeRequest dict secSecondary True (Packet AccessRequest 1 reqAuth [RawAvp 1 "alice@example.com"])
+                  pktNew = finalizeRequest dict secPrimary True (Packet AccessRequest 2 reqAuth [RawAvp 1 "alice@example.com"])
+              selectClientSecret dict defaultSecurityConfig now cdef (Just (SecondarySecret secSecondary (Just future))) pktNew @?= Just (secPrimary, False)
+              selectClientSecret dict defaultSecurityConfig now cdef (Just (SecondarySecret secSecondary (Just future))) pktOld @?= Just (secSecondary, True)
+              selectClientSecret dict defaultSecurityConfig now cdef (Just (SecondarySecret secSecondary (Just past))) pktOld @?= Nothing
+              -- Negative-lookup cache bounds external resolver calls for unknown IPs
+              callsVar <- newTVarIO (0 :: Int)
+              let resolver peer = do
+                    atomically (modifyTVar' callsVar (+ 1))
+                    if paHost peer == "10.99.0.1"
+                      then pure (Just (ManagedClient cdef Nothing ClientDynamic))
+                      else pure Nothing
+              store <- newDynamicClientStore [] (defaultDynamicClientCacheConfig {dccMaxEntries = 8}) resolver
+              r1 <- csLookupClient store Nothing (PeerAddr "10.99.0.1" 1812) TransportUDP RoleAuth
+              r2 <- csLookupClient store Nothing (PeerAddr "10.99.0.1" 1812) TransportUDP RoleAuth
+              n1 <- csLookupClient store Nothing (PeerAddr "10.99.0.99" 1812) TransportUDP RoleAuth
+              n2 <- csLookupClient store Nothing (PeerAddr "10.99.0.99" 1812) TransportUDP RoleAuth
+              assertBool "Expected dynamic hit" (isJust r1 && isJust r2)
+              assertBool "Expected dynamic miss" (not (isJust n1) && not (isJust n2))
+              calls <- readTVarIO callsVar
+              calls @?= 2
+              met <- csGetMetrics store
+              csmCacheHits met @?= 1
+              csmNegativeHits met @?= 1
+          , testCase "Issue #168: Admin API /v1/clients CRUD, opt-in 403 guard, and live dual-secret rotation" $ do
+              let admToken = "test-admin-token-168"
+                  secV1 = SharedSecret "client-secret-v1-168-strong"
+                  secV2 = SharedSecret "client-secret-v2-168-strong"
+                  mkCfg allowMut =
+                    AirdashConfig
+                      { cfgDictionaries = []
+                      , cfgListeners = [ListenerConfig "udp-auth" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]
+                      , cfgClients = []
+                      , cfgUpstreams = []
+                      , cfgBackends = []
+                      , cfgRoutes =
+                          [ RouteConfig
+                              { rcName = "accept-all"
+                              , rcMatch = RouteMatchConfig (Just ["access-request"]) Nothing Nothing Nothing [] Map.empty
+                              , rcTransforms = []
+                              , rcAction = ActionAccept []
+                              , rcAttrFilter = Nothing
+                              }
+                          ]
+                      , cfgDedup = defaultDedupConfig
+                      , cfgStatePin = defaultStatePinConfig
+                      , cfgSecurity = defaultSecurityConfig
+                      , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                      , cfgAdmin = Just (defaultAdminConfig {acListen = "127.0.0.1:0", acBearerToken = Just admToken, acAllowClientMutations = allowMut})
+                      , cfgSessions = defaultSessionConfig
+                      , cfgDetailWal = defaultDetailWalConfig
+                      , cfgAttrFilters = Map.empty
+                      , cfgDynamicDiscovery = defaultDiscoveryConfig
+                      }
+                  adminReqWithBody admPort method path bodyBs = do
+                    let hints = Sock.defaultHints {addrSocketType = Stream}
+                    ai <- resolveAddrOne hints "127.0.0.1" (show admPort)
+                    bracket (Sock.openSocket ai) Sock.close $ \sock -> do
+                      Sock.connect sock (addrAddress ai)
+                      SB.sendAll
+                        sock
+                        ( method
+                            <> " "
+                            <> path
+                            <> " HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer "
+                            <> TE.encodeUtf8 admToken
+                            <> "\r\nContent-Type: application/json\r\nContent-Length: "
+                            <> BS8.pack (show (BS.length bodyBs))
+                            <> "\r\nConnection: close\r\n\r\n"
+                            <> bodyBs
+                        )
+                      let recvAll acc = do
+                            chunk <- SB.recv sock 4096
+                            if BS.null chunk then pure acc else recvAll (acc <> chunk)
+                      TE.decodeUtf8 <$> recvAll BS.empty
+              -- 1. Opt-in guard: mutations return 403 when allow_client_mutations = False
+              bracket (runServerFromConfig (mkCfg False) >>= either (fail . T.unpack) pure) stopServer $ \srv -> do
+                admPort <- maybe (assertFailure "Expected admin port") pure (serverAdminPort srv)
+                resp403 <- adminReqWithBody admPort "PUT" "/v1/clients/dyn-nas" "{\"address\":\"127.0.0.1\",\"secret\":\"client-secret-v1-168-strong\"}"
+                assertBool ("Expected 403 Forbidden when mutations disabled:\n" <> T.unpack resp403) ("HTTP/1.1 403" `T.isPrefixOf` resp403)
+              -- 2. Full runtime CRUD + live dual-secret rotation overlap
+              bracket (runServerFromConfig (mkCfg True) >>= either (fail . T.unpack) pure) stopServer $ \srv -> do
+                let authPort = serverBoundPorts srv Map.! "udp-auth"
+                admPort <- maybe (assertFailure "Expected admin port") pure (serverAdminPort srv)
+                -- Create client at runtime
+                resp201 <- adminReqWithBody admPort "PUT" "/v1/clients/dyn-nas" "{\"name\":\"Dynamic NAS\",\"address\":\"127.0.0.1\",\"secret\":\"client-secret-v1-168-strong\"}"
+                assertBool ("Expected 201 Created:\n" <> T.unpack resp201) ("HTTP/1.1 201" `T.isPrefixOf` resp201)
+                assertBool "PUT response must redact secret" (not ("client-secret-v1-168-strong" `T.isInfixOf` resp201))
+                -- Authenticate live over UDP with secret v1
+                let pol = RetransmitPolicy 1000 1000 0 1000 1.0 0.0 False
+                    tV1 = ClientTarget "127.0.0.1" authPort secV1 TransportUDP Nothing
+                    tV2 = ClientTarget "127.0.0.1" authPort secV2 TransportUDP Nothing
+                e1 <- sendClientRequest dict tV1 pol (Just 10) True AccessRequest [("User-Name", "alice@example.com")] (\_ _ -> pure ())
+                res1 <- either (assertFailure . T.unpack) pure e1
+                pktCode (cerResponse res1) @?= AccessAccept
+                -- Rotate secret to v2 with 300s grace window
+                respRot <- adminReqWithBody admPort "POST" "/v1/clients/dyn-nas/rotate-secret" "{\"secret\":\"client-secret-v2-168-strong\",\"grace_seconds\":300}"
+                assertBool ("Expected 200 OK on rotate:\n" <> T.unpack respRot) ("HTTP/1.1 200" `T.isPrefixOf` respRot)
+                assertBool "Rotate response must show has_secondary_secret:true" ("\"has_secondary_secret\":true" `T.isInfixOf` respRot)
+                assertBool "Rotate response must redact new secret" (not ("client-secret-v2-168-strong" `T.isInfixOf` respRot))
+                -- Both v1 (secondary) and v2 (primary) must succeed live!
+                e1b <- sendClientRequest dict tV1 pol (Just 11) True AccessRequest [("User-Name", "alice@example.com")] (\_ _ -> pure ())
+                res1b <- either (assertFailure . T.unpack) pure e1b
+                pktCode (cerResponse res1b) @?= AccessAccept
+                e2 <- sendClientRequest dict tV2 pol (Just 12) True AccessRequest [("User-Name", "alice@example.com")] (\_ _ -> pure ())
+                res2 <- either (assertFailure . T.unpack) pure e2
+                pktCode (cerResponse res2) @?= AccessAccept
+                -- Delete client at runtime and confirm UDP request is now rejected/dropped
+                respDel <- adminReqWithBody admPort "DELETE" "/v1/clients/dyn-nas" ""
+                assertBool ("Expected 200 OK on delete:\n" <> T.unpack respDel) ("HTTP/1.1 200" `T.isPrefixOf` respDel)
+                let fastPol = RetransmitPolicy 300 300 0 300 1.0 0.0 False
+                eAfterDel <- sendClientRequest dict tV2 fastPol (Just 13) True AccessRequest [("User-Name", "alice@example.com")] (\_ _ -> pure ())
+                case eAfterDel of
+                  Left _ -> pure ()
+                  Right r -> assertFailure ("Expected timeout/drop after DELETE, got: " <> show (pktCode (cerResponse r)))
     ]

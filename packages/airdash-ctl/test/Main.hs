@@ -205,6 +205,11 @@ tests =
               , (["acct-wal", "--help"], ["status", "flush"])
               , (["acct-wal", "status", "--help"], ["/v1/acct-wal", "queue"])
               , (["acct-wal", "flush", "--help"], ["/v1/acct-wal/flush", "replay"])
+              , (["client", "--help"], ["list", "get", "upsert", "rotate-secret", "delete"])
+              , (["client", "list", "--help"], ["/v1/clients"])
+              , (["client", "upsert", "--help"], ["--address", "--secret", "/v1/clients"])
+              , (["client", "rotate-secret", "--help"], ["--secret", "--grace-seconds", "rotate-secret"])
+              , (["client", "delete", "--help"], ["CLIENT_ID", "DELETE"])
               , (["metrics", "--help"], ["--metrics-url", "Prometheus"])
               , (["raw", "--help"], ["METHOD", "PATH", "--body"])
               ]
