@@ -27,6 +27,7 @@ library
     hs-source-dirs:     src
     exposed-modules:
         Airdash.Types
+        Airdash.AttrFilter
         Airdash.Accounting.Detail
         Airdash.Accounting.Session
         Airdash.Auth.Backend

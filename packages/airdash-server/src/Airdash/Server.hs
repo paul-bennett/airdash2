@@ -629,6 +629,7 @@ startServerWithDict dict cfg mCustomPolicy runner =
                 muxRt <- newMuxRuntime poolMgr health pinCache tel
                 setMuxSecurity muxRt (cfgSecurity cfg)
                 setMuxClients muxRt (cfgClients cfg)
+                setMuxAttrFilters muxRt (cfgAttrFilters cfg)
 
                 inFlightVar <- newTVarIO (0 :: Int)
                 udpInFlightVar <- newTVarIO (0 :: Int)
@@ -648,6 +649,7 @@ startServerWithDict dict cfg mCustomPolicy runner =
                           , cdReverseCoa = True
                           , cdCoaPort = Nothing
                           , cdCoaSecret = Nothing
+                          , cdAttrFilter = Nothing
                           }
                       upCtx =
                         RequestContext
@@ -1082,6 +1084,7 @@ reloadServerLocked srv newCfg = do
                                 replaceBackendRegistry (srvBackends srv) newBackendsMap
                                 setMuxSecurity (srvMux srv) (cfgSecurity newCfg)
                                 setMuxClients (srvMux srv) (cfgClients newCfg)
+                                setMuxAttrFilters (srvMux srv) (cfgAttrFilters newCfg)
                                 syncUpstreamPoolsWithConfig (srvPoolMgr srv) (cfgSecurity newCfg) (cfgUpstreams newCfg) cliTlsMap
                                 syncHealthTracker (srvHealth srv) (cfgUpstreams newCfg)
                                 flushDedup (srvDedup srv)

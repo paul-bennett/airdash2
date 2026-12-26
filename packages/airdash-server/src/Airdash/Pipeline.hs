@@ -21,12 +21,16 @@ module Airdash.Pipeline
   , applyTransforms
   , applyReplyTransforms
   , applyReplyTransformsFor
+  , applyAttrFilterPolicy
   , compileRoutes
+  , compileRoutesWithFilters
+  , module Airdash.AttrFilter
   ) where
 
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import Data.ByteString qualified as BS
 import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -52,6 +56,7 @@ import Network.Radius'.Crypto
 import Network.Radius'.NAI (formatNai, naiRoutingRealm, normalizeNai, parseNai, stripDecoration)
 import Network.Radius'.Types
 import Text.Read (readMaybe)
+import Airdash.AttrFilter
 import Airdash.Policy
 import Airdash.Types
 
@@ -137,6 +142,8 @@ data Route = Route
   , routePredicate :: !Predicate
   , routeTransforms :: ![AttrTransform]
   , routeAction :: !RouteAction
+  , routeAttrFilter :: !(Maybe (Text, AttrFilterProfile))
+  -- ^ Optional named 't:AttrFilterProfile' applied to requests matched by and replies produced by this route.
   }
   deriving stock (Show)
 
@@ -289,26 +296,109 @@ applyReplyTransformsFor protoVer dict secret reqAuth trs pkt0 = snd (foldl step 
           maybe (idx, applyTransform dict tr p) id (applyEncrypted addEncryptedAttr addRadius11PlainAttr idx p aName raw)
         _ -> (idx, applyTransform dict tr p)
 
+-- | Pure 'RadiusM' policy combinator wrapping an inner 'PolicyExt' with a named
+-- 't:AttrFilterProfile' (request filtering before the inner policy, reply filtering
+-- after, and @airdash.attr_filter.stripped@ counter telemetry).
+applyAttrFilterPolicy :: Text -> Text -> AttrFilterProfile -> PolicyExt ext -> PolicyExt ext
+applyAttrFilterPolicy scope profileName profile inner pkt = do
+  dict <- getDictionary
+  reqPkt <-
+    case afpRequest profile of
+      Nothing -> pure pkt
+      Just rs -> do
+        let (filteredReq, stripped) = applyAttrFilter dict rs pkt
+        if null stripped
+          then pure filteredReq
+          else do
+            incCounter
+              "airdash.attr_filter.stripped"
+              (fromIntegral (length stripped))
+              [("profile", profileName), ("direction", "request"), ("scope", scope)]
+            logEvent
+              LogDebug
+              "Stripped disallowed request attributes"
+              [("profile", profileName), ("scope", scope), ("count", T.pack (show (length stripped)))]
+            pure filteredReq
+  dec <- inner reqPkt
+  case afpReply profile of
+    Nothing -> pure dec
+    Just rs -> filterDecision dict rs reqPkt dec
+  where
+    recordReplyStripped stripped =
+      if null stripped
+        then pure ()
+        else do
+          incCounter
+            "airdash.attr_filter.stripped"
+            (fromIntegral (length stripped))
+            [("profile", profileName), ("direction", "reply"), ("scope", scope)]
+          logEvent
+            LogDebug
+            "Stripped disallowed reply attributes"
+            [("profile", profileName), ("scope", scope), ("count", T.pack (show (length stripped)))]
+
+    filterAvps dict rs reqPkt code avps = do
+      let (filteredPkt, stripped) = applyAttrFilter dict rs (Packet code (pktId reqPkt) (pktAuthenticator reqPkt) avps)
+      recordReplyStripped stripped
+      pure (pktAvps filteredPkt)
+
+    filterDecision dict rs reqPkt dec =
+      case dec of
+        DecisionDrop reason -> pure (DecisionDrop reason)
+        DecisionAccept avps -> DecisionAccept <$> filterAvps dict rs reqPkt AccessAccept avps
+        DecisionReject avps -> DecisionReject <$> filterAvps dict rs reqPkt AccessReject avps
+        DecisionRespond respPkt -> do
+          let (filteredResp, stripped) = applyAttrFilter dict rs respPkt
+          recordReplyStripped stripped
+          pure (DecisionRespond filteredResp)
+        DecisionMux plan -> do
+          eResp <- multiplexTo plan
+          case eResp of
+            Left err -> do
+              logEvent LogWarn ("Multiplexing failed inside attribute filter: " <> err) [("profile", profileName), ("scope", scope)]
+              pure (DecisionDrop err)
+            Right respPkt -> do
+              let (filteredResp, stripped) = applyAttrFilter dict rs respPkt
+              recordReplyStripped stripped
+              pure (DecisionRespond filteredResp)
+
 -- | Compile an ordered list of declarative 't:Route's directly into a pure 'PolicyExt'.
 compileRoutes :: [Route] -> PolicyExt ext
-compileRoutes routes pkt = do
-  dict <- getDictionary
+compileRoutes = compileRoutesWithFilters Map.empty
+
+-- | Compile an ordered list of declarative 't:Route's with named client-level
+-- 't:AttrFilterProfile' lookup into a pure 'PolicyExt'.
+compileRoutesWithFilters :: Map Text AttrFilterProfile -> [Route] -> PolicyExt ext
+compileRoutesWithFilters filterProfiles routes pkt0 = do
   ctx <- getRequestContext
-  go dict ctx routes
+  let runRoutes pkt = do
+        dict <- getDictionary
+        go dict ctx pkt routes
+  case cdAttrFilter (rcClient ctx) >>= \pname -> fmap (pname,) (Map.lookup pname filterProfiles) of
+    Just (pname, prof) -> applyAttrFilterPolicy "client" pname prof runRoutes pkt0
+    Nothing -> runRoutes pkt0
   where
-    go _ _ [] = do
+    go _ _ _ [] = do
       logEvent LogWarn "No matching route; dropping packet" []
       incCounter "airdash.policy.no_route" 1 []
       pure (DecisionDrop "no matching route")
-    go dict ctx (r : rs)
-      | evalPredicate dict ctx pkt (routePredicate r) = do
-          addSpanAttr "airdash.route" (routeName r)
-          incCounter "airdash.policy.route_matched" 1 [("route", routeName r)]
-          let transformed = applyTransforms dict (routeTransforms r) pkt
-              clientSec = cdSecret (rcClient ctx)
-              reqAuth = pktAuthenticator pkt
-              ver = rcProtocolVersion ctx
-          case routeAction r of
+    go dict ctx pkt (r : rs)
+      | evalPredicate dict ctx pkt (routePredicate r) =
+          let execMatched p = do
+                addSpanAttr "airdash.route" (routeName r)
+                incCounter "airdash.policy.route_matched" 1 [("route", routeName r)]
+                let transformed = applyTransforms dict (routeTransforms r) p
+                    clientSec = cdSecret (rcClient ctx)
+                    reqAuth = pktAuthenticator p
+                    ver = rcProtocolVersion ctx
+                execRouteAction dict clientSec reqAuth ver p transformed (routeAction r)
+           in case routeAttrFilter r of
+                Just (pname, prof) -> applyAttrFilterPolicy "route" pname prof execMatched pkt
+                Nothing -> execMatched pkt
+      | otherwise = go dict ctx pkt rs
+
+    execRouteAction dict clientSec reqAuth ver pkt transformed action =
+      case action of
             RouteAccept replyTrs -> do
               let replyPkt = applyReplyTransformsFor ver dict clientSec reqAuth replyTrs (Packet AccessAccept (pktId pkt) reqAuth [])
               pure (DecisionAccept (pktAvps replyPkt))
@@ -439,4 +529,3 @@ compileRoutes routes pkt = do
                             pure (DecisionDrop err)
             RouteDynamicDiscovery services stripDec ->
               routeDynamicDiscovery services stripDec transformed
-      | otherwise = go dict ctx rs

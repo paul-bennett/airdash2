@@ -771,6 +771,7 @@ getOrCreateDynamicPool dm peer = do
                   , udRetransmit = Nothing
                   , udMaxPacketLength = Nothing
                   , udReverseCoa = False
+                  , udAttrFilter = Nothing
                   }
           pm <-
             newUpstreamPoolManagerWithConfig

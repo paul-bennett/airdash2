@@ -394,6 +394,8 @@ data ClientDef = ClientDef
   -- ^ Optional RFC 5176 UDP CoA\/Disconnect target port on this NAS (default @3799@ when @Nothing@).
   , cdCoaSecret :: !(Maybe SharedSecret)
   -- ^ Optional RFC 5176 CoA\/Disconnect shared secret override for this NAS (defaults to 'cdSecret' when @Nothing@).
+  , cdAttrFilter :: !(Maybe Text)
+  -- ^ Optional named 'Airdash.AttrFilter.AttrFilterProfile' applied to inbound requests from and outbound replies to this client.
   }
   deriving stock (Eq, Show)
 
@@ -452,6 +454,7 @@ instance FromJSON ClientDef where
       <*> o .:? "reverse_coa" .!= False
       <*> o .:? "coa_port"
       <*> pure coaSecMaybe
+      <*> o .:? "attr_filter"
 
 -- | Configured upstream RADIUS server target (UDP, TCP, or RadSec) with pooling,
 -- health probing, and RFC 5080 retransmission settings.
@@ -474,6 +477,8 @@ data UpstreamDef = UpstreamDef
   -- ^ Optional RFC 7930 maximum packet length override in octets for TCP/RadSec upstreams (@4096..65535@; @Nothing@ inherits @security.max_stream_packet_length@). UDP is always locked at @4096@.
   , udReverseCoa :: !Bool
   -- ^ @draft-ietf-radext-reverse-coa-08@: accept upstream-initiated reverse @CoA-Request@ / @Disconnect-Request@ frames arriving over this RadSec client pool (RadSec only; default @False@).
+  , udAttrFilter :: !(Maybe Text)
+  -- ^ Optional named 'Airdash.AttrFilter.AttrFilterProfile' applied to outbound requests sent to and inbound replies received from this upstream.
   }
   deriving stock (Eq, Show)
 
@@ -508,6 +513,7 @@ instance FromJSON UpstreamDef where
       <*> o .:? "retransmit"
       <*> o .:? "max_packet_length"
       <*> o .:? "reverse_coa" .!= False
+      <*> o .:? "attr_filter"
 
 -- | Resolve the effective RFC 2865 / RFC 7930 maximum packet length in octets
 -- for an upstream target: strictly @4096@ for UDP, and @udMaxPacketLength@
