@@ -9,7 +9,7 @@ flowchart LR
     P1["Phase 1: Production Proxy & Ops ✓"]
     P2["Phase 2: Modern RadSec & RADIUS/1.1 ✓"]
     P3["Phase 3: Carrier Acct & Dynamic Auth ✓"]
-    P4["Phase 4: Roaming, Hardening & v0.1.0 (#144, #178, #6, #24, #181, #180, #182, #179)"]
+    P4["Phase 4: Roaming, Hardening & v0.1.0 ✓"]
     P5["Phase 5: Enterprise Identity & Scale-Out (#168, #169, #170, #140)"]
     P6["Phase 6: Local EAP IdP - Optional (#9, #10)"]
 
@@ -20,7 +20,7 @@ flowchart LR
 
 ---
 
-## Completed Phases (Phases 1–3)
+## Completed Phases (Phases 1–4)
 
 ### [Phase 1 — Production Proxy & Observability](https://github.com/paul-bennett/airdash2/milestone/1) *(Completed — 12/12 closed)*
 
@@ -60,7 +60,7 @@ flowchart LR
 
 ---
 
-## [Phase 4 — Roaming Federations, Hardening & Release](https://github.com/paul-bennett/airdash2/milestone/4) *(Active)*
+### [Phase 4 — Roaming Federations, Hardening & Release](https://github.com/paul-bennett/airdash2/milestone/4) *(Completed — 8/8 closed)*
 
 *Completes the roaming proxy niche (eduroam & WBA OpenRoaming), hardens local auth & day-2 operations, verifies wire interoperability against FreeRADIUS and `radsecproxy`, and ships `v0.1.0`.*
 
