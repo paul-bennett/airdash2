@@ -46,6 +46,8 @@ import Test.Tasty.HUnit
 import Airdash.Accounting.Detail
 import Airdash.Accounting.Session
 import Airdash.Auth.Backend
+import Airdash.Auth.LDAP
+import Airdash.Auth.Postgres
 import Airdash.Client
 import Airdash.ClientStore
 import Airdash.Cluster.Redis
@@ -11521,4 +11523,179 @@ roamingFederationTests dict =
                       assertBool "Circuit breaker should be open after Redis outage" (not healthyAfterOutage)
                 )
                 `finally` (cancel redisWorker >> killMockRedis)
+          , testCase "Issue #140: Pure LDAP RFC 4514/4515 escaping, BER codec, and Postgres v3 codec + secret redaction" $ do
+              -- RFC 4515 filter escaping prevents injection
+              escapeLdapFilter "admin)(|(uid=*)" @?= "admin\\29\\28|\\28uid=\\2a\\29"
+              escapeLdapFilter "a\\b\NULc" @?= "a\\5cb\\00c"
+              -- RFC 4514 DN value escaping
+              escapeLdapDnValue " alice,cn=admin " @?= "\\ alice\\,cn\\=admin\\ "
+              escapeLdapDnValue "#lead+semi;quote\"" @?= "\\#lead\\+semi\\;quote\\\""
+              -- BER TLV round-trip
+              let tlv = encodeBerTlv 0x04 "hello-ldap"
+              decodeBerTlv tlv @?= Right (Just (0x04, "hello-ldap", BS.empty))
+              decodeBerTlv (BS.take 3 tlv) @?= Right Nothing
+              -- Secret redaction in Show
+              let lcfg = defaultLdapBackendConfig {lbcBindPassword = Just "SUPER_LDAP_PW_140"}
+                  pcfg = defaultPostgresBackendConfig {pbcPassword = Just "SUPER_PG_PW_140"}
+              assertBool "LdapBackendConfig Show must redact bind_password" (not ("SUPER_LDAP_PW_140" `T.isInfixOf` T.pack (show lcfg)))
+              assertBool "PostgresBackendConfig Show must redact password" (not ("SUPER_PG_PW_140" `T.isInfixOf` T.pack (show pcfg)))
+              -- PostgreSQL v3 wire codec round-trip
+              let pgAuthOk = BS.pack [82, 0, 0, 0, 8, 0, 0, 0, 0]
+                  pgReady = BS.pack [90, 0, 0, 0, 5, 73]
+              decodePgMessage pgAuthOk @?= Right (Just (PgAuthOk, BS.empty))
+              decodePgMessage pgReady @?= Right (Just (PgReadyForQuery 73, BS.empty))
+          , testCase "Issue #140: Live pure-Haskell LDAPv3 driver (LookupUser, VerifyExternal simple bind, QueryAttrs)" $ do
+              -- Minimal in-process mock LDAPv3 server
+              let hints = Sock.defaultHints {addrSocketType = Stream, addrFlags = [Sock.AI_PASSIVE]}
+              ai <- resolveAddrOne hints "127.0.0.1" "0"
+              listenSock <- Sock.openSocket ai
+              Sock.setSocketOption listenSock Sock.ReuseAddr 1
+              Sock.bind listenSock (addrAddress ai)
+              Sock.listen listenSock 16
+              ldapPort <- fromIntegral <$> Sock.socketPort listenSock
+              let mkBerInt :: Int -> ByteString
+                  mkBerInt n = encodeBerTlv 0x02 (BS.singleton (fromIntegral n))
+                  mkBerEnum :: Int -> ByteString
+                  mkBerEnum n = encodeBerTlv 0x0A (BS.singleton (fromIntegral n))
+                  mkLdapMsg mid op = encodeBerTlv 0x30 (mkBerInt mid <> op)
+                  mkBindResp mid rc =
+                    mkLdapMsg mid (encodeBerTlv 0x61 (mkBerEnum rc <> encodeBerTlv 0x04 "" <> encodeBerTlv 0x04 ""))
+                  mkSearchEntry mid dn attrs =
+                    let encAttr (k, vs) =
+                          encodeBerTlv 0x30 (encodeBerTlv 0x04 k <> encodeBerTlv 0x31 (BS.concat (map (encodeBerTlv 0x04) vs)))
+                     in mkLdapMsg mid (encodeBerTlv 0x64 (encodeBerTlv 0x04 dn <> encodeBerTlv 0x30 (BS.concat (map encAttr attrs))))
+                  mkSearchDone mid rc =
+                    mkLdapMsg mid (encodeBerTlv 0x65 (mkBerEnum rc <> encodeBerTlv 0x04 "" <> encodeBerTlv 0x04 ""))
+                  serveLdap cSock =
+                    let loop buf =
+                          case decodeBerTlv buf of
+                            Right (Just (0x30, body, rest)) ->
+                              case decodeBerTlv body of
+                                Right (Just (0x02, idBs, afterId)) ->
+                                  let mid = if BS.null idBs then 1 else fromIntegral (BS.index idBs 0)
+                                   in case decodeBerTlv afterId of
+                                        Right (Just (0x60, bindBody, _)) -> do
+                                          -- Accept service bind or alice's correct password
+                                          let ok = "svc-secret" `BS.isInfixOf` bindBody || "alice-ldap-pw" `BS.isInfixOf` bindBody
+                                          SB.sendAll cSock (mkBindResp mid (if ok then 0 else 49))
+                                          loop rest
+                                        Right (Just (0x63, searchBody, _)) -> do
+                                          when ("alice" `BS.isInfixOf` searchBody) $
+                                            SB.sendAll
+                                              cSock
+                                              ( mkSearchEntry
+                                                  mid
+                                                  "uid=alice,ou=users,dc=example,dc=com"
+                                                  [ ("userPassword", ["$argon2id$mockhash"])
+                                                  , ("radiusFilterId", ["ldap-vlan-200"])
+                                                  ]
+                                              )
+                                          SB.sendAll cSock (mkSearchDone mid 0)
+                                          loop rest
+                                        _ -> pure ()
+                                _ -> pure ()
+                            _ -> do
+                              chunk <- SB.recv cSock 4096
+                              unless (BS.null chunk) (loop (buf <> chunk))
+                     in (loop BS.empty `catch` (\(_ :: SomeException) -> pure ())) `finally` Sock.close cSock
+                  acceptLoop = forever $ do
+                    (cSock, _) <- Sock.accept listenSock
+                    void (async (serveLdap cSock))
+              ldapWorker <- async (acceptLoop `catch` (\(_ :: SomeException) -> pure ()))
+              ( do
+                  let lcfg =
+                        defaultLdapBackendConfig
+                          { lbcHost = "127.0.0.1"
+                          , lbcPort = ldapPort
+                          , lbcUseTls = False
+                          , lbcBindDn = Just "cn=svc,dc=example,dc=com"
+                          , lbcBindPassword = Just "svc-secret"
+                          , lbcBaseDn = "ou=users,dc=example,dc=com"
+                          , lbcAttrMap = Map.fromList [("radiusFilterId", "Filter-Id")]
+                          }
+                  drv <- newLdapAuthBackend lcfg
+                  -- 1. LookupUser
+                  eRec <- abdLookupUser drv "alice"
+                  case eRec of
+                    Right (Just ur) -> do
+                      urPasswordHash ur @?= Just "$argon2id$mockhash"
+                      Map.lookup "Filter-Id" (urReplyAttrs ur) @?= Just "ldap-vlan-200"
+                    other -> assertFailure ("Expected Just UserRecord from LDAP, got: " <> show other)
+                  -- 2. VerifyExternal (valid + invalid password)
+                  eOk <- abdVerifyExternal drv (CheckPapPassword "alice" "alice-ldap-pw")
+                  eOk @?= Right (AuthAccepted (Map.fromList [("Filter-Id", "ldap-vlan-200")]))
+                  eBad <- abdVerifyExternal drv (CheckPapPassword "alice" "wrong-pw")
+                  case eBad of
+                    Right (AuthRejected _) -> pure ()
+                    other -> assertFailure ("Expected AuthRejected on bad LDAP password, got: " <> show other)
+                  -- 3. QueryAttrs
+                  eAttrs <- abdQueryAttrs drv "alice" []
+                  eAttrs @?= Right (Map.fromList [("Filter-Id", "ldap-vlan-200")])
+                )
+                `finally` (cancel ldapWorker >> (Sock.close listenSock `catch` (\(_ :: SomeException) -> pure ())))
+          , testCase "Issue #140: Live pure-Haskell PostgreSQL v3 driver (LookupUser & QueryAttrs parameterized queries)" $ do
+              -- Minimal in-process mock PostgreSQL v3 server
+              let hints = Sock.defaultHints {addrSocketType = Stream, addrFlags = [Sock.AI_PASSIVE]}
+              ai <- resolveAddrOne hints "127.0.0.1" "0"
+              listenSock <- Sock.openSocket ai
+              Sock.setSocketOption listenSock Sock.ReuseAddr 1
+              Sock.bind listenSock (addrAddress ai)
+              Sock.listen listenSock 16
+              pgPort <- fromIntegral <$> Sock.socketPort listenSock
+              let mkBe32 :: Int -> ByteString
+                  mkBe32 n = BS.pack [fromIntegral ((n `div` 16777216) `mod` 256), fromIntegral ((n `div` 65536) `mod` 256), fromIntegral ((n `div` 256) `mod` 256), fromIntegral (n `mod` 256)]
+                  mkBe16 :: Int -> ByteString
+                  mkBe16 n = BS.pack [fromIntegral ((n `div` 256) `mod` 256), fromIntegral (n `mod` 256)]
+                  mkDataRow cols =
+                    let encCol c = mkBe32 (BS.length c) <> c
+                        body = mkBe16 (length cols) <> BS.concat (map encCol cols)
+                     in BS.cons 68 (mkBe32 (BS.length body + 4)) <> body
+                  pgAuthClear = BS.pack [82, 0, 0, 0, 8, 0, 0, 0, 3]
+                  pgAuthOk = BS.pack [82, 0, 0, 0, 8, 0, 0, 0, 0]
+                  pgReady = BS.pack [90, 0, 0, 0, 5, 73]
+                  servePg cSock =
+                    ( do
+                        -- Read StartupMessage
+                        _ <- SB.recv cSock 4096
+                        SB.sendAll cSock pgAuthClear
+                        -- Read PasswordMessage
+                        pwMsg <- SB.recv cSock 4096
+                        when ("pg-secret-140" `BS.isInfixOf` pwMsg) $ do
+                          SB.sendAll cSock (pgAuthOk <> pgReady)
+                          let qLoop = do
+                                qMsg <- SB.recv cSock 4096
+                                unless (BS.null qMsg || BS.index qMsg 0 == 88) $ do
+                                  if "radius_users" `BS.isInfixOf` qMsg && "bob" `BS.isInfixOf` qMsg
+                                    then SB.sendAll cSock (mkDataRow ["$scrypt$mockhash"] <> pgReady)
+                                    else
+                                      if "radius_reply_attrs" `BS.isInfixOf` qMsg && "bob" `BS.isInfixOf` qMsg
+                                        then SB.sendAll cSock (mkDataRow ["Session-Timeout", "7200"] <> pgReady)
+                                        else SB.sendAll cSock pgReady
+                                  qLoop
+                          qLoop
+                    )
+                      `catch` (\(_ :: SomeException) -> pure ())
+                      `finally` Sock.close cSock
+                  acceptLoop = forever $ do
+                    (cSock, _) <- Sock.accept listenSock
+                    void (async (servePg cSock))
+              pgWorker <- async (acceptLoop `catch` (\(_ :: SomeException) -> pure ()))
+              ( do
+                  let pcfg =
+                        defaultPostgresBackendConfig
+                          { pbcHost = "127.0.0.1"
+                          , pbcPort = pgPort
+                          , pbcPassword = Just "pg-secret-140"
+                          }
+                  drv <- newPostgresAuthBackend pcfg
+                  eRec <- abdLookupUser drv "bob"
+                  case eRec of
+                    Right (Just ur) -> do
+                      urPasswordHash ur @?= Just "$scrypt$mockhash"
+                      Map.lookup "Session-Timeout" (urReplyAttrs ur) @?= Just "7200"
+                    other -> assertFailure ("Expected Just UserRecord from Postgres, got: " <> show other)
+                  eAttrs <- abdQueryAttrs drv "bob" []
+                  eAttrs @?= Right (Map.fromList [("Session-Timeout", "7200")])
+                )
+                `finally` (cancel pgWorker >> (Sock.close listenSock `catch` (\(_ :: SomeException) -> pure ())))
     ]

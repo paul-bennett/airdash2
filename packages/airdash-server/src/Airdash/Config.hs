@@ -86,6 +86,8 @@ import System.Environment (lookupEnv)
 import Airdash.Accounting.Detail (DetailWalConfig (..), defaultDetailWalConfig)
 import Airdash.Admin (isLoopbackHost)
 import Airdash.Auth.Backend
+import Airdash.Auth.LDAP (LdapBackendConfig (..), newLdapAuthBackend)
+import Airdash.Auth.Postgres (PostgresBackendConfig (..), newPostgresAuthBackend)
 import Airdash.Cluster.State (ClusterConfig (..), defaultClusterConfig)
 import Airdash.Pipeline
 import Airdash.Policy (Policy, WeightedTarget (..), defaultHashAttrs)
@@ -99,11 +101,15 @@ import Airdash.Types
 data BackendConfig
   = BackendFile !BackendId !FilePath
   | BackendRest !BackendId !RestBackendConfig
+  | BackendLdap !BackendId !LdapBackendConfig
+  | BackendPostgres !BackendId !PostgresBackendConfig
   deriving stock (Eq, Show)
 
 backendConfigId :: BackendConfig -> BackendId
 backendConfigId (BackendFile bid _) = bid
 backendConfigId (BackendRest bid _) = bid
+backendConfigId (BackendLdap bid _) = bid
+backendConfigId (BackendPostgres bid _) = bid
 
 instance FromJSON BackendConfig where
   parseJSON = withObject "BackendConfig" $ \o -> do
@@ -119,6 +125,10 @@ instance FromJSON BackendConfig where
                   <*> o .:? "timeout_ms" .!= 2000
                   <*> o .:? "tls"
               )
+      "ldap" -> BackendLdap bid <$> parseJSON (Object o)
+      "ldaps" -> BackendLdap bid <$> parseJSON (Object o)
+      "postgres" -> BackendPostgres bid <$> parseJSON (Object o)
+      "postgresql" -> BackendPostgres bid <$> parseJSON (Object o)
       other -> fail ("Unknown backend type: " <> T.unpack other)
 
 -- | Top-level Airdash server configuration parsed from YAML.
@@ -715,6 +725,14 @@ resolveConfigSecrets cfg = do
     resolveBackend (BackendRest bid rcfg) = do
       eHdrs <- resolveHeaderMap (rbcHeaders rcfg)
       pure (fmap (\hs -> BackendRest bid (rcfg {rbcHeaders = hs})) eHdrs)
+    resolveBackend (BackendLdap bid lcfg) =
+      case lbcBindPassword lcfg of
+        Nothing -> pure (Right (BackendLdap bid lcfg))
+        Just pw -> fmap (\p -> BackendLdap bid (lcfg {lbcBindPassword = Just p})) <$> resolveSecretText pw
+    resolveBackend (BackendPostgres bid pcfg) =
+      case pbcPassword pcfg of
+        Nothing -> pure (Right (BackendPostgres bid pcfg))
+        Just pw -> fmap (\p -> BackendPostgres bid (pcfg {pbcPassword = Just p})) <$> resolveSecretText pw
     resolveBackend other = pure (Right other)
 
     resolveTelemetry tel = do
@@ -1381,6 +1399,12 @@ buildConfiguredBackends cfgs = Exc.mask $ \restore ->
             case eDrv of
               Left ex -> closeAll acc >> pure (Left ("Failed to initialize REST backend " <> unBackendId bid <> ": " <> T.pack (show ex)))
               Right drv -> go (Map.insert bid drv acc) rest
+          BackendLdap bid ldapCfg -> do
+            drv <- restore (newLdapAuthBackend ldapCfg) `onException` closeAll acc
+            go (Map.insert bid drv acc) rest
+          BackendPostgres bid pgCfg -> do
+            drv <- restore (newPostgresAuthBackend pgCfg) `onException` closeAll acc
+            go (Map.insert bid drv acc) rest
    in go Map.empty cfgs
   where
     catchSync act handler =
