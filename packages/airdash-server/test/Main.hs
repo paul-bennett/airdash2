@@ -54,6 +54,7 @@ import Airdash.Mux.Dedup
 import Airdash.Pipeline
 import Airdash.Policy
 import Airdash.Retransmit
+import Airdash.Roaming
 import Airdash.Server
 import Airdash.StatusServer
 import Airdash.Telemetry
@@ -82,6 +83,7 @@ main = do
         [ pureCoreTests dict
         , attrFilterTests dict
         , rfc7585DiscoveryTests dict
+        , roamingFederationTests dict
         , configAndReloadTests dict
         , cacheTests
         , propertyTests
@@ -10963,4 +10965,122 @@ rfc7585DiscoveryTests dict =
                 assertBool "Negative-cached unknown realm must fail" (either (const True) (const False) eUnk2)
                 q5 <- readTVarIO queryCountVar
                 q5 @?= q4
+    ]
+
+-- ---------------------------------------------------------------------------
+-- Issue #24: WBA OpenRoaming / Passpoint & eduroam Federation Profile Tests
+-- ---------------------------------------------------------------------------
+
+roamingFederationTests :: Dictionary -> TestTree
+roamingFederationTests dict =
+  testGroup
+    "Roaming Federation Profiles (#24 OpenRoaming & eduroam)"
+    [ testCase "RFC 5580 Operator-Name validation enforces namespace 1 (eduroam FQDN) and 4 (WBAID)" $ do
+        validateOperatorName FederationEduroam "1uni.ac.uk" @?= Right ('1', "uni.ac.uk")
+        validateOperatorName FederationOpenRoaming "4wba-hotspot.example" @?= Right ('4', "wba-hotspot.example")
+        validateOperatorName FederationOpenRoaming "1carrier.example" @?= Right ('1', "carrier.example")
+        assertBool "Empty Operator-Name rejected" (either (const True) (const False) (validateOperatorName FederationEduroam ""))
+        assertBool "Invalid namespace '9' rejected" (either (const True) (const False) (validateOperatorName FederationEduroam "9uni.ac.uk"))
+        assertBool "Single-label FQDN rejected" (either (const True) (const False) (validateOperatorName FederationEduroam "1localhost"))
+        assertBool "Namespace 4 rejected for eduroam" (either (const True) (const False) (validateOperatorName FederationEduroam "4wba.example"))
+
+    , testCase "RFC 7542 anonymous outer NAI check and RFC 4372 CUI pseudonym determinism & privacy" $ do
+        assertBool "@uni.edu is anonymous" (isAnonymousOuterNai "@uni.edu")
+        assertBool "anonymous@uni.edu is anonymous" (isAnonymousOuterNai "anonymous@uni.edu")
+        assertBool "anon@uni.edu is anonymous" (isAnonymousOuterNai "anon@uni.edu")
+        assertBool "alice@uni.edu is NOT anonymous" (not (isAnonymousOuterNai "alice@uni.edu"))
+        let c1 = generateCuiPseudonym "salt-secret-1" "1uni.ac.uk" "alice@home.edu"
+            c2 = generateCuiPseudonym "salt-secret-1" "1uni.ac.uk" "alice@home.edu"
+            c3 = generateCuiPseudonym "salt-secret-1" "1other.ac.uk" "alice@home.edu"
+        assertBool "CUI pseudonym is non-empty" (not (BS.null c1))
+        c1 @?= c2
+        assertBool "CUI pseudonym differs across visited operators (unlinkable)" (c1 /= c3)
+        assertBool "CUI pseudonym does not leak raw username" (not ("alice" `BS.isInfixOf` c1))
+
+    , testCase "eduroamPolicy injects Operator-Name & NUL CUI, filters disallowed AVPs, and generates CUI pseudonym on Accept" $ do
+        let prof =
+              (defaultEduroamProfile (Just "1visited.ac.uk"))
+                { rpCuiSalt = Just "home-cui-salt"
+                , rpRequireAnonymousOuter = True
+                }
+            reqPkt =
+              either (error . show) id $
+                setAttrByName dict "User-Name" (ValText "anonymous@home.ac.uk")
+                  =<< setAttrByName dict "Framed-Pool" (ValText "injected-pool")
+                  (Packet AccessRequest 1 zeroAuthenticator [])
+            innerPol :: Policy
+            innerPol p = do
+              -- Inner policy sees injected Operator-Name & NUL CUI and stripped Framed-Pool
+              if getAttrByName dict "Operator-Name" p == Right (Just (ValText "1visited.ac.uk"))
+                && isCuiRequestAvp p
+                && getAttrByName dict "Framed-Pool" p == Right Nothing
+                then do
+                  let resp =
+                        either (error . show) id $
+                          setAttrByName dict "Reply-Message" (ValText "ok")
+                            =<< setAttrByName dict "Framed-Pool" (ValText "upstream-injected-pool")
+                            =<< setAttrByName dict "Class" (ValOctets "ok-class")
+                            (Packet AccessAccept 1 zeroAuthenticator [])
+                  pure (DecisionRespond resp)
+                else pure (DecisionDrop "inner policy did not observe expected filtered/injected request")
+            env = defaultPureEnv dict sampleContext sampleTime
+            (dec, _) = runPolicyPure env (applyRoamingProfile prof innerPol) reqPkt
+        case dec of
+          DecisionRespond r -> do
+            getAttrByName dict "Class" r @?= Right (Just (ValOctets "ok-class"))
+            getAttrByName dict "Framed-Pool" r @?= Right Nothing
+            -- CUI pseudonym must be generated on Access-Accept because CUI was requested!
+            case getAttrByName dict "Chargeable-User-Identity" r of
+              Right (Just (ValOctets cui)) -> assertBool "Generated CUI must not be NUL" (cui /= BS.singleton 0 && not (BS.null cui))
+              other -> assertFailure ("Expected generated CUI on Access-Accept, got: " <> show other)
+          other -> assertFailure ("Expected DecisionRespond, got: " <> show other)
+
+        -- Non-anonymous outer identity must be rejected when rpRequireAnonymousOuter = True
+        let personalReq =
+              either (error . show) id $
+                setAttrByName dict "User-Name" (ValText "alice@home.ac.uk")
+                  (Packet AccessRequest 2 zeroAuthenticator [])
+            (dec2, _) = runPolicyPure env (applyRoamingProfile prof innerPol) personalReq
+        case dec2 of
+          DecisionReject _ -> pure ()
+          other -> assertFailure ("Expected DecisionReject for non-anonymous outer NAI, got: " <> show other)
+
+    , testCase "openRoamingPolicy strips unsolicited CUI on Access-Accept and preserves RFC 5580 location attributes" $ do
+        let prof =
+              (defaultOpenRoamingProfile (Just "4wba-venue.example"))
+                { rpRequestCui = False
+                }
+            reqPkt =
+              either (error . show) id $
+                setAttrByName dict "User-Name" (ValText "anonymous@idp.openroaming.org")
+                  =<< setAttrByName dict "Location-Information" (ValOctets "loc-info-bytes")
+                  (Packet AccessRequest 3 zeroAuthenticator [])
+            innerPol :: Policy
+            innerPol p =
+              if getAttrByName dict "Operator-Name" p == Right (Just (ValText "4wba-venue.example"))
+                && getAttrByName dict "Location-Information" p == Right (Just (ValOctets "loc-info-bytes"))
+                then do
+                  let resp =
+                        either (error . show) id $
+                          setAttrByName dict "Chargeable-User-Identity" (ValOctets "unsolicited-cui")
+                            =<< setAttrByName dict "Session-Timeout" (ValWord32 3600)
+                            (Packet AccessAccept 3 zeroAuthenticator [])
+                  pure (DecisionRespond resp)
+                else pure (DecisionDrop "missing Operator-Name or Location-Information")
+            env = defaultPureEnv dict sampleContext sampleTime
+            (dec, _) = runPolicyPure env (applyRoamingProfile prof innerPol) reqPkt
+        case dec of
+          DecisionRespond r -> do
+            getAttrByName dict "Session-Timeout" r @?= Right (Just (ValWord32 3600))
+            -- Unsolicited CUI must be stripped per RFC 4372!
+            getAttrByName dict "Chargeable-User-Identity" r @?= Right Nothing
+          other -> assertFailure ("Expected DecisionRespond, got: " <> show other)
+
+    , testCase "Example eduroam-proxy.yaml and openroaming-proxy.yaml parse and pass validateConfig" $ do
+        edRaw <- BS.readFile "../../examples/eduroam-proxy.yaml"
+        edCfg <- either (assertFailure . T.unpack) pure (parseConfigYaml edRaw)
+        either (assertFailure . T.unpack) pure (validateConfig edCfg)
+        orRaw <- BS.readFile "../../examples/openroaming-proxy.yaml"
+        orCfg <- either (assertFailure . T.unpack) pure (parseConfigYaml orRaw)
+        either (assertFailure . T.unpack) pure (validateConfig orCfg)
     ]

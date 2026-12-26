@@ -1,0 +1,92 @@
+# Example eduroam (RFC 7593) RadSec Edge Proxy Configuration
+# Combines RFC 7585 dynamic peer discovery (#6), declarative attribute filtering (#144),
+# and strict RadSec TLS hardening.
+
+listeners:
+  - name: radsec-eduroam
+    host: "0.0.0.0"
+    port: 2083
+    transport: radsec
+    role: radsec
+    tls:
+      cert_file: /etc/airdash/certs/eduroam-server.crt
+      key_file: /etc/airdash/certs/eduroam-server.key
+      ca_file: /etc/airdash/certs/eduroam-federation-ca.crt
+      require_client_cert: true
+      min_version: tls12
+
+security:
+  strict_profile: true
+  require_message_authenticator: true
+  forbid_plaintext_fallback: true
+  strict_radsec_ports: true
+
+attr_filters:
+  eduroam-boundary:
+    request:
+      allow_attrs:
+        - User-Name
+        - EAP-Message
+        - State
+        - Calling-Station-Id
+        - Called-Station-Id
+        - NAS-IP-Address
+        - NAS-IPv6-Address
+        - NAS-Identifier
+        - Framed-MTU
+        - Operator-Name
+        - Chargeable-User-Identity
+        - Message-Authenticator
+        - Proxy-State
+    reply:
+      allow_attrs:
+        - User-Name
+        - EAP-Message
+        - State
+        - Class
+        - Chargeable-User-Identity
+        - attr: Session-Timeout
+          min: 60
+          max: 86400
+        - MS-MPPE-Send-Key
+        - MS-MPPE-Recv-Key
+        - Message-Authenticator
+        - Proxy-State
+
+dynamic_discovery:
+  enabled: true
+  services:
+    - "x-eduroam:radius.tls"
+    - "aaa+auth:radius.tls.tcp"
+  min_ttl_seconds: 60
+  max_ttl_seconds: 3600
+  negative_ttl_seconds: 60
+  max_dynamic_peers: 64
+  peer_idle_timeout_seconds: 300
+  tls:
+    cert_file: /etc/airdash/certs/eduroam-client.crt
+    key_file: /etc/airdash/certs/eduroam-client.key
+    ca_file: /etc/airdash/certs/eduroam-federation-ca.crt
+    insecure_skip_verify: false
+
+clients:
+  - id: campus-wlc
+    name: Campus Wireless Controller
+    address: "10.0.0.0/8"
+    secret: "radsec"
+    cert_san_dns: ["*.campus.example.edu"]
+    attr_filter: eduroam-boundary
+
+routes:
+  - name: eduroam-dynamic-roaming
+    match:
+      packet_codes: [access-request]
+    transforms:
+      - op: set
+        attr: Operator-Name
+        value: "1campus.example.edu"
+    attr_filter: eduroam-boundary
+    action:
+      type: dynamic_discovery
+      services: ["x-eduroam:radius.tls", "aaa+auth:radius.tls.tcp"]
+      strip_decoration: true

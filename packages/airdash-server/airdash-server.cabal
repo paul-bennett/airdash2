@@ -48,6 +48,7 @@ library
         Airdash.Transport.Discovery
         Airdash.Policy
         Airdash.Pipeline
+        Airdash.Roaming
         Airdash.Mux
         Airdash.Mux.Dedup
         Airdash.Mux.ChallengePin
