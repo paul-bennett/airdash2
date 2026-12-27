@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# OPTIONS_GHC -O2 #-}
 
 -- |
 -- Module      : Airdash.ClientStore
@@ -57,6 +58,7 @@ import Data.Map.Strict qualified as Map
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
+import Data.Text qualified as T
 import Data.Time.Clock (NominalDiffTime, UTCTime, addUTCTime, getCurrentTime)
 import Data.X509 qualified as X509
 import Network.ProtoDict (Dictionary)
@@ -145,7 +147,13 @@ data ClientStoreState = ClientStoreState
   , cssMerged :: ![ManagedClient]
   , cssMergedDefs :: ![ClientDef]
   , cssSecondaryById :: !(Map ClientId SecondarySecret)
+  , cssExactByHost :: !(Map Text [ClientDef])
+  , cssHasWildcardOrCidr :: !Bool
   }
+
+isExactHostAddr :: Text -> Bool
+isExactHostAddr addr =
+  addr /= "*" && not (T.isInfixOf "/" addr)
 
 rebuildMerged :: [ClientDef] -> Map ClientId ManagedClient -> Set ClientId -> ClientStoreState
 rebuildMerged statics overlay deleted =
@@ -169,6 +177,11 @@ rebuildMerged statics overlay deleted =
           | mc <- merged
           , Just sec <- [mcSecondary mc]
           ]
+      hasWildOrCidr = any (not . isExactHostAddr . cdAddress) mergedDefs
+      exactMap =
+        if hasWildOrCidr
+          then Map.empty
+          else foldr (\c -> Map.insertWith (<>) (cdAddress c) [c]) Map.empty mergedDefs
    in ClientStoreState
         { cssStatic = statics
         , cssOverlay = overlay
@@ -176,6 +189,8 @@ rebuildMerged statics overlay deleted =
         , cssMerged = merged
         , cssMergedDefs = mergedDefs
         , cssSecondaryById = secMap
+        , cssExactByHost = exactMap
+        , cssHasWildcardOrCidr = hasWildOrCidr
         }
 
 -- | Concurrent STM-backed NAS client store supporting static YAML clients,
@@ -315,7 +330,11 @@ csLookupClient ::
   IO (Maybe (RequestContext, Maybe SecondarySecret))
 csLookupClient store mLeaf peer transport role = do
   st <- readTVarIO (csState store)
-  case matchClientCert (cssMergedDefs st) mLeaf peer transport role of
+  let candidates =
+        if cssHasWildcardOrCidr st
+          then cssMergedDefs st
+          else Map.findWithDefault [] (paHost peer) (cssExactByHost st)
+  case matchClientCert candidates mLeaf peer transport role of
     Just ctx -> do
       let cid = cdId (rcClient ctx)
       pure (Just (ctx, Map.lookup cid (cssSecondaryById st)))

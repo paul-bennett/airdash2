@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# OPTIONS_GHC -O2 #-}
 
 -- |
 -- Module      : Network.Radius'.Wire
@@ -52,9 +53,14 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Builder (Builder)
 import Data.ByteString.Builder qualified as B
+import Data.ByteString.Internal qualified as BSI
 import Data.ByteString.Lazy qualified as BL
+import Data.ByteString.Unsafe qualified as BSU
 import Data.Text qualified as T
 import Data.Word (Word16, Word32, Word64, Word8)
+import Foreign.Marshal.Utils (copyBytes)
+import Foreign.Ptr (castPtr, plusPtr)
+import Foreign.Storable (poke, pokeByteOff)
 import Network.ProtoDict.Types (VendorFormat (..))
 import Network.Radius'.Types
 
@@ -191,18 +197,23 @@ encodePacket pkt =
 
 encodePacketValidated :: Int -> Packet -> ByteString
 encodePacketValidated totalLen pkt =
-  BL.toStrict $
-    B.toLazyByteString $
-      B.word8 (codeToWord8 (pktCode pkt))
-        <> B.word8 (pktId pkt)
-        <> B.word16BE (fromIntegral totalLen)
-        <> B.byteString (unAuthenticator (pktAuthenticator pkt))
-        <> foldMap encodeAvpBuilder (pktAvps pkt)
+  BSI.unsafeCreate totalLen $ \ptr -> do
+    pokeByteOff ptr 0 (codeToWord8 (pktCode pkt))
+    pokeByteOff ptr 1 (pktId pkt)
+    pokeByteOff ptr 2 (fromIntegral (totalLen `shiftR` 8) :: Word8)
+    pokeByteOff ptr 3 (fromIntegral (totalLen .&. 0xFF) :: Word8)
+    BSU.unsafeUseAsCStringLen (unAuthenticator (pktAuthenticator pkt)) $ \(authPtr, _) ->
+      copyBytes (ptr `plusPtr` 4) (castPtr authPtr) 16
+    writeAvps (ptr `plusPtr` 20) (pktAvps pkt)
   where
-    encodeAvpBuilder (RawAvp ty val) =
-      B.word8 ty
-        <> B.word8 (fromIntegral (BS.length val + 2))
-        <> B.byteString val
+    writeAvps _ [] = pure ()
+    writeAvps !p (RawAvp ty val : rest) = do
+      let !vlen = BS.length val
+      poke p ty
+      pokeByteOff p 1 (fromIntegral (vlen + 2) :: Word8)
+      BSU.unsafeUseAsCStringLen val $ \(vPtr, _) ->
+        copyBytes (p `plusPtr` 2) (castPtr vPtr) vlen
+      writeAvps (p `plusPtr` (vlen + 2)) rest
 
 -- | Extract the leading 4-byte IANA enterprise ID from a Vendor-Specific (Attr 26) body.
 extractVsaVendorId :: ByteString -> Maybe Word32
