@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# OPTIONS_GHC -O2 #-}
 
 -- |
 -- Module      : Airdash.Transport.UDP
@@ -17,6 +18,13 @@ module Airdash.Transport.UDP
   , startUdpListenerWithFilter
   , startUdpListenerWithCounter
   , startUdpListenerReusePort
+  , startUdpListenerReusePortResolved
+  , ShardedCounter
+  , newShardedCounter
+  , shardedTryAcquire
+  , shardedTryAcquireOn
+  , shardedRelease
+  , shardedReadTotal
   , sockAddrToPeer
 
     -- * Auto-Scaling Multi-Socket UDP Upstream Pool (>256 concurrent IDs)
@@ -31,20 +39,24 @@ module Airdash.Transport.UDP
   , udpPoolSlotCount
   ) where
 
-import Control.Concurrent (getNumCapabilities, myThreadId)
-import Control.Concurrent.Async (Async, async, asyncOn, asyncThreadId, asyncWithUnmask, cancel)
+import Control.Concurrent (forkIOWithUnmask, getNumCapabilities, myThreadId, threadCapability)
+import Control.Concurrent.Async (Async, async, asyncOn, asyncThreadId, cancel)
 import Control.Concurrent.STM
 import Control.Exception (SomeAsyncException, SomeException, bracket, bracketOnError, catch, finally, fromException, mask, mask_, onException, throwIO, try)
 import Control.Monad (unless, when)
 import Data.Bits (shiftR, (.&.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
-import Data.IORef (atomicModifyIORef', newIORef)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.IntMap.Strict (IntMap)
 import Data.IntMap.Strict qualified as IntMap
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Vector (Vector)
+import Data.Vector qualified as V
 import Data.Word (Word64, Word8)
+import Foreign.Marshal.Alloc (allocaBytes)
+import Foreign.Ptr (castPtr)
 import GHC.Clock (getMonotonicTimeNSec)
 import Network.Radius'.Types (Packet (..), PacketCode (..), PacketId)
 import Network.Radius'.Wire (decodePacket, encodePacketStrict)
@@ -136,38 +148,41 @@ startUdpListenerWithCounter mIpv6Only allowPeer inFlightVar host port onDatagram
     maxUdpInFlight :: Int
     maxUdpInFlight = 16384
 
-    loop sock = do
-      (raw, peerSa) <- SB.recvFrom sock 4096
-      let peer = sockAddrToPeer peerSa
-      peerOk <- allowPeer peer `catchSync` (\_ -> pure False)
-      if not peerOk
-        then loop sock
-        else do
-          mask_ $ do
-            admitted <- atomically $ do
-              cur <- readTVar inFlightVar
-              if cur >= maxUdpInFlight
-                then pure False
-                else do
-                  writeTVar inFlightVar (cur + 1)
-                  pure True
-            if not admitted
-              then pure ()
-              else
-                ( do
-                    _ <- asyncWithUnmask $ \restore ->
-                      ( restore $ do
-                          mReply <- onDatagram peer raw `catchSync` (\_ -> pure Nothing)
-                          case mReply of
-                            Nothing -> pure ()
-                            Just replyBytes ->
-                              SB.sendAllTo sock replyBytes peerSa `catchSync` (\_ -> pure ())
-                      )
-                        `finally` atomically (modifyTVar' inFlightVar (\c -> max 0 (c - 1)))
-                    pure ()
-                )
-                  `onException` atomically (modifyTVar' inFlightVar (\c -> max 0 (c - 1)))
-          loop sock
+    loop sock = allocaBytes 4096 $ \buf -> go buf
+      where
+        go buf = do
+          (n, peerSa) <- Sock.recvBufFrom sock buf 4096
+          let peer = sockAddrToPeer peerSa
+          peerOk <- allowPeer peer `catchSync` (\_ -> pure False)
+          if not peerOk
+            then go buf
+            else do
+              raw <- BS.packCStringLen (castPtr buf, n)
+              mask_ $ do
+                admitted <- atomically $ do
+                  cur <- readTVar inFlightVar
+                  if cur >= maxUdpInFlight
+                    then pure False
+                    else do
+                      writeTVar inFlightVar (cur + 1)
+                      pure True
+                if not admitted
+                  then pure ()
+                  else
+                    ( do
+                        _ <- forkIOWithUnmask $ \restore ->
+                          ( restore $ do
+                              mReply <- onDatagram peer raw `catchSync` (\_ -> pure Nothing)
+                              case mReply of
+                                Nothing -> pure ()
+                                Just replyBytes ->
+                                  SB.sendAllTo sock replyBytes peerSa `catchSync` (\_ -> pure ())
+                          )
+                            `finally` atomically (modifyTVar' inFlightVar (\c -> max 0 (c - 1)))
+                        pure ()
+                    )
+                      `onException` atomically (modifyTVar' inFlightVar (\c -> max 0 (c - 1)))
+              go buf
 
 -- | Multi-core @SO_REUSEPORT@ UDP listener binding @N@ independent receive
 -- sockets to the same port and pinning one worker per GHC capability (#170).
@@ -228,38 +243,174 @@ startUdpListenerReusePort mIpv6Only reqWorkers allowPeer inFlightVar host port o
     maxUdpInFlight :: Int
     maxUdpInFlight = 16384
 
-    udpLoop sock = do
-      (raw, peerSa) <- SB.recvFrom sock 4096
-      let peer = sockAddrToPeer peerSa
-      peerOk <- allowPeer peer `catchSync` (\_ -> pure False)
-      if not peerOk
-        then udpLoop sock
+    udpLoop sock = allocaBytes 4096 $ \buf -> go buf
+      where
+        go buf = do
+          (n, peerSa) <- Sock.recvBufFrom sock buf 4096
+          let peer = sockAddrToPeer peerSa
+          peerOk <- allowPeer peer `catchSync` (\_ -> pure False)
+          if not peerOk
+            then go buf
+            else do
+              raw <- BS.packCStringLen (castPtr buf, n)
+              mask_ $ do
+                admitted <- atomically $ do
+                  cur <- readTVar inFlightVar
+                  if cur >= maxUdpInFlight
+                    then pure False
+                    else do
+                      writeTVar inFlightVar (cur + 1)
+                      pure True
+                if not admitted
+                  then pure ()
+                  else
+                    ( do
+                        _ <- forkIOWithUnmask $ \restore ->
+                          ( restore $ do
+                              mReply <- onDatagram peer raw `catchSync` (\_ -> pure Nothing)
+                              case mReply of
+                                Nothing -> pure ()
+                                Just replyBytes ->
+                                  SB.sendAllTo sock replyBytes peerSa `catchSync` (\_ -> pure ())
+                          )
+                            `finally` atomically (modifyTVar' inFlightVar (\c -> max 0 (c - 1)))
+                        pure ()
+                    )
+                      `onException` atomically (modifyTVar' inFlightVar (\c -> max 0 (c - 1)))
+              go buf
+
+-- | Cache-line-friendly per-capability sharded in-flight counter eliminating
+-- cross-core CAS contention and false sharing under carrier packet rates.
+newtype ShardedCounter = ShardedCounter (Vector (IORef Int))
+
+-- | Allocate a 't:ShardedCounter' with one shard per GHC capability.
+newShardedCounter :: IO ShardedCounter
+newShardedCounter = do
+  caps <- max 1 <$> getNumCapabilities
+  refs <- V.replicateM caps (newIORef (0 :: Int))
+  pure (ShardedCounter refs)
+
+-- | Sum all shards to obtain the current total in-flight count.
+shardedReadTotal :: ShardedCounter -> IO Int
+shardedReadTotal (ShardedCounter refs) =
+  V.foldM' (\ !acc r -> (+ acc) <$> readIORef r) 0 refs
+
+-- | Attempt to increment shard @idx@ without exceeding @maxLimit@ (when
+-- @maxLimit > 0@). Returns @Just shardIdx@ on admission or @Nothing@ if over cap.
+shardedTryAcquireOn :: ShardedCounter -> Int -> Int -> IO (Maybe Int)
+shardedTryAcquireOn sc@(ShardedCounter refs) rawIdx maxLimit = do
+  let n = V.length refs
+      idx = rawIdx `rem` n
+      ref = V.unsafeIndex refs idx
+  cur <- atomicModifyIORef' ref (\ !c -> let !c' = c + 1 in (c', c'))
+  if maxLimit <= 0 || cur <= (maxLimit `div` n)
+    then pure (Just idx)
+    else do
+      total <- shardedReadTotal sc
+      if total <= maxLimit
+        then pure (Just idx)
         else do
-          mask_ $ do
-            admitted <- atomically $ do
-              cur <- readTVar inFlightVar
-              if cur >= maxUdpInFlight
-                then pure False
-                else do
-                  writeTVar inFlightVar (cur + 1)
-                  pure True
-            if not admitted
-              then pure ()
-              else
-                ( do
-                    _ <- asyncWithUnmask $ \restore ->
-                      ( restore $ do
-                          mReply <- onDatagram peer raw `catchSync` (\_ -> pure Nothing)
-                          case mReply of
-                            Nothing -> pure ()
-                            Just replyBytes ->
-                              SB.sendAllTo sock replyBytes peerSa `catchSync` (\_ -> pure ())
-                      )
-                        `finally` atomically (modifyTVar' inFlightVar (\c -> max 0 (c - 1)))
-                    pure ()
-                )
-                  `onException` atomically (modifyTVar' inFlightVar (\c -> max 0 (c - 1)))
-          udpLoop sock
+          atomicModifyIORef' ref (\ !c -> (max 0 (c - 1), ()))
+          pure Nothing
+
+-- | Attempt to increment the current capability's shard without exceeding @maxLimit@.
+shardedTryAcquire :: ShardedCounter -> Int -> IO (Maybe Int)
+shardedTryAcquire sc maxLimit = do
+  (cap, _) <- myThreadId >>= threadCapability
+  shardedTryAcquireOn sc cap maxLimit
+
+-- | Release a previously acquired slot on @shardIdx@.
+shardedRelease :: ShardedCounter -> Int -> IO ()
+shardedRelease (ShardedCounter refs) idx =
+  atomicModifyIORef' (V.unsafeIndex refs idx) (\ !c -> (max 0 (c - 1), ()))
+
+-- | High-throughput @SO_REUSEPORT@ UDP listener that resolves peer context once
+-- via @resolvePeer@, tracks in-flight datagrams with a per-capability
+-- 't:ShardedCounter' (avoiding STM and cross-core CAS contention on the hot path),
+-- reuses a single 4 KiB pinned buffer per receive worker, and dispatches via
+-- 'forkIOWithUnmask'.
+startUdpListenerReusePortResolved ::
+  Maybe Bool ->
+  Int ->
+  (PeerAddr -> IO (Maybe a)) ->
+  ShardedCounter ->
+  String ->
+  Int ->
+  (PeerAddr -> a -> ByteString -> IO (Maybe ByteString)) ->
+  IO (Int, [Socket], [Async ()])
+startUdpListenerReusePortResolved mIpv6Only reqWorkers resolvePeer inFlightCounter host port onDatagram = do
+  caps <- getNumCapabilities
+  let effWorkers = if reqWorkers <= 0 then max 1 caps else reqWorkers
+      canReusePort = Sock.isSupportedSocketOption Sock.ReusePort
+      actualWorkers = if effWorkers <= 1 || not canReusePort then 1 else effWorkers
+      hints = Sock.defaultHints {addrFlags = [Sock.AI_PASSIVE], addrSocketType = Datagram}
+  addrs <- Sock.getAddrInfo (Just hints) (Just host) (Just (show port))
+  case addrs of
+    [] -> ioError (userError ("Cannot resolve UDP listener address: " <> host))
+    (ai0 : _) -> do
+      let openBound targetAi =
+            bracketOnError (Sock.openSocket targetAi) closeUdpSocketQuietly $ \sock -> do
+              Sock.setSocketOption sock Sock.ReuseAddr 1
+              when (actualWorkers > 1 && canReusePort) (Sock.setSocketOption sock Sock.ReusePort 1)
+              applyIpv6OnlyOption sock targetAi mIpv6Only
+              tuneUdpSocket sock
+              Sock.bind sock (addrAddress targetAi)
+              pure sock
+      s0 <- openBound ai0
+      boundPort <- fromIntegral <$> Sock.socketPort s0
+      allSocks <-
+        if actualWorkers <= 1
+          then pure [s0]
+          else do
+            addrsFixed <- Sock.getAddrInfo (Just hints) (Just host) (Just (show boundPort))
+            let aiFixed = case addrsFixed of
+                  (a : _) -> a
+                  [] -> ai0
+                openRest 0 acc = pure (reverse acc)
+                openRest k acc = do
+                  sk <- openBound aiFixed `onException` mapM_ closeUdpSocketQuietly acc
+                  openRest (k - 1) (sk : acc)
+            restSocks <- openRest (actualWorkers - 1) [] `onException` closeUdpSocketQuietly s0
+            pure (s0 : restSocks)
+      workers <-
+        mapM
+          (\(idx, s) -> asyncOn idx (udpLoop idx s))
+          (zip [0 ..] allSocks)
+          `onException` mapM_ closeUdpSocketQuietly allSocks
+      pure (boundPort, allSocks, workers)
+  where
+    maxUdpInFlight :: Int
+    maxUdpInFlight = 16384
+
+    udpLoop workerIdx sock = allocaBytes 4096 $ \buf -> go buf
+      where
+        go buf = do
+          (n, peerSa) <- Sock.recvBufFrom sock buf 4096
+          let peer = sockAddrToPeer peerSa
+          mResolved <- resolvePeer peer `catchSync` (\_ -> pure Nothing)
+          case mResolved of
+            Nothing -> go buf
+            Just resolved -> do
+              raw <- BS.packCStringLen (castPtr buf, n)
+              mask_ $ do
+                mShard <- shardedTryAcquireOn inFlightCounter workerIdx maxUdpInFlight
+                case mShard of
+                  Nothing -> pure ()
+                  Just shardIdx ->
+                    ( do
+                        _ <- forkIOWithUnmask $ \restore ->
+                          ( restore $ do
+                              mReply <- onDatagram peer resolved raw `catchSync` (\_ -> pure Nothing)
+                              case mReply of
+                                Nothing -> pure ()
+                                Just replyBytes ->
+                                  SB.sendAllTo sock replyBytes peerSa `catchSync` (\_ -> pure ())
+                          )
+                            `finally` shardedRelease inFlightCounter shardIdx
+                        pure ()
+                    )
+                      `onException` shardedRelease inFlightCounter shardIdx
+              go buf
 
 -- | Convert a 'SockAddr' (IPv4, IPv6, or IPv4-mapped IPv6) into a 't:PeerAddr'.
 sockAddrToPeer :: SockAddr -> PeerAddr

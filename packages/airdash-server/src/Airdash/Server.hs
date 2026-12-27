@@ -1,5 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
+{-# OPTIONS_GHC -O2 #-}
 
 -- |
 -- Module      : Airdash.Server
@@ -105,7 +106,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time (NominalDiffTime, UTCTime, addUTCTime, getCurrentTime)
-import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
+import Data.Time.Clock.POSIX (posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
 import Data.Vector qualified as V
 import Data.Word (Word32, Word64)
 import Data.X509 qualified as X509
@@ -163,7 +164,14 @@ import Airdash.Transport.ReverseCoa
   )
 import Airdash.Transport.Stream (StreamListenerLimits (..))
 import Airdash.Transport.TCP (startTcpListenerWithLimits)
-import Airdash.Transport.UDP (startUdpListenerReusePort)
+import Airdash.Transport.UDP
+  ( ShardedCounter
+  , newShardedCounter
+  , shardedReadTotal
+  , shardedRelease
+  , shardedTryAcquire
+  , startUdpListenerReusePortResolved
+  )
 import Airdash.Transport.Discovery
   ( DynamicPeerManager
   , discoverAndSendRadSec
@@ -234,8 +242,8 @@ data AirdashServer = AirdashServer
   , srvMux :: !MuxRuntime
   , srvTelemetry :: !TelemetryHandle
   , srvTrafficControl :: !TrafficControl
-  , srvInFlight :: !(TVar Int)
-  , srvUdpInFlight :: !(TVar Int)
+  , srvInFlight :: !ShardedCounter
+  , srvUdpInFlight :: !ShardedCounter
   , srvListenerStopping :: !(TVar Bool)
   , srvDraining :: !(TVar Bool)
   , srvForceClose :: !(TVar Bool)
@@ -712,8 +720,8 @@ startServerWithDict dict cfg mCustomPolicy runner =
                 setMuxClients muxRt (cfgClients cfg)
                 setMuxAttrFilters muxRt (cfgAttrFilters cfg)
 
-                inFlightVar <- newTVarIO (0 :: Int)
-                udpInFlightVar <- newTVarIO (0 :: Int)
+                inFlightVar <- newShardedCounter
+                udpInFlightVar <- newShardedCounter
                 listenerStoppingVar <- newTVarIO False
                 drainingVar <- newTVarIO False
                 forceCloseVar <- newTVarIO False
@@ -752,7 +760,7 @@ startServerWithDict dict cfg mCustomPolicy runner =
                           , lcIpv6Only = Nothing
                           , lcMaxPacketLength = udMaxPacketLength ud
                           }
-                   in handleRawPacketWithContext store clientStore dedup coaDedup sessionTbl authzStore muxRt backendReg tel inFlightVar trafficCtl runner upLc upPeer Nothing Radius10 (Just upCtx) raw
+                   in handleRawPacketWithContext store clientStore dedup coaDedup sessionTbl authzStore muxRt backendReg tel inFlightVar trafficCtl runner upLc upPeer Nothing Radius10 (Just (upCtx, Nothing)) raw
                 startNs <- getMonotonicTimeNSec
                 bracketOnError (async (cacheSweeperLoop tel startNs dedup coaDedup pinCache sessionTbl authzStore)) uninterruptibleCancel $ \sweeper -> do
                   eListeners <-
@@ -851,7 +859,7 @@ startServerWithDict dict cfg mCustomPolicy runner =
                                   rcfg <- readConfigStore store
                                   let rawCfg = rcfgRaw rcfg
                                   draining <- readTVarIO drainingVar
-                                  inflight <- readTVarIO inFlightVar
+                                  inflight <- shardedReadTotal inFlightVar
                                   hMap <- getAllTargetHealth health
                                   drainedSet <- getDrainedTargets health
                                   upObjs <-
@@ -1013,7 +1021,7 @@ isServerDraining srv = readTVarIO (srvDraining srv)
 
 -- | Return the current number of in-flight RADIUS requests being processed.
 serverInFlightCount :: AirdashServer -> IO Int
-serverInFlightCount srv = readTVarIO (srvInFlight srv)
+serverInFlightCount srv = shardedReadTotal (srvInFlight srv)
 
 -- | Send a readiness, reload, or shutdown notification datagram to @systemd@
 -- over the Unix domain datagram socket named by the @NOTIFY_SOCKET@
@@ -1086,12 +1094,18 @@ stopServerWithTimeout drainMs srv = do
   -- and active stream connections (flushing replies and sending bounded TLS.bye).
   when (drainMs > 0) $ do
     _ <- timeout (drainMs * 1000) $ do
+      let waitRefsZero = do
+            inFl <- shardedReadTotal (srvInFlight srv)
+            udpFl <- shardedReadTotal (srvUdpInFlight srv)
+            when (inFl > 0 || udpFl > 0) $ do
+              threadDelay 1000
+              waitRefsZero
+      waitRefsZero
       atomically $ do
-        inFl <- readTVar (srvInFlight srv)
-        udpFl <- readTVar (srvUdpInFlight srv)
         delRej <- readTVar (tcDelayedRejects (srvTrafficControl srv))
         drainers <- readTVar (mrActiveDrainers (srvMux srv))
-        unless (inFl == 0 && udpFl == 0 && delRej == 0 && drainers == 0) retry
+        unless (delRej == 0 && drainers == 0) retry
+      waitRefsZero
       mapM_ waitCatch (srvStreamWorkers srv)
     pure ()
 
@@ -1298,8 +1312,8 @@ startAllListeners ::
   MuxRuntime ->
   BackendRegistry ->
   TelemetryHandle ->
-  TVar Int ->
-  TVar Int ->
+  ShardedCounter ->
+  ShardedCounter ->
   (TVar Bool, TVar Bool) ->
   TrafficControl ->
   PolicyRunner ->
@@ -1344,8 +1358,8 @@ startOneListener ::
   MuxRuntime ->
   BackendRegistry ->
   TelemetryHandle ->
-  TVar Int ->
-  TVar Int ->
+  ShardedCounter ->
+  ShardedCounter ->
   (TVar Bool, TVar Bool) ->
   TrafficControl ->
   PolicyRunner ->
@@ -1353,6 +1367,7 @@ startOneListener ::
   IO (Either Text (Int, [Socket], [Async ()], Maybe (TVar RadSecServerContext)))
 startOneListener store clientStore dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar udpInFlightVar shutdownVars@(drainingVar, _) trafficCtl runner lc =
   let handler peer raw = handleRawPacketWithCert store clientStore dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar trafficCtl runner lc peer Nothing raw
+      udpHandler peer resolved raw = handleRawPacketWithContext store clientStore dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar trafficCtl runner lc peer Nothing Radius10 (Just resolved) raw
       radSecHandler peer sessInfo raw =
         handleRawPacketWithContext store clientStore dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar trafficCtl runner lc peer (rsiPeerLeafCert sessInfo) (radSecProtocolVersion sessInfo) Nothing raw
       transportLabel :: Text
@@ -1360,16 +1375,18 @@ startOneListener store clientStore dedup coaDedup sessionTbl authzStore muxRt re
         case lcTransport lc of
           TransportRadSec -> "radsec"
           _ -> "tcp"
-      allowUdpPeer peer = do
+      resolveUdpPeer peer = do
         draining <- readTVarIO drainingVar
         if draining
-          then pure False
+          then pure Nothing
           else do
-            ok <- isJust <$> csLookupClient clientStore Nothing peer TransportUDP (lcRole lc)
-            when (not ok) $ do
-              recordCounter tel "airdash.packets.unknown_client" 1 [("transport", "TransportUDP"), ("role", T.pack (show (lcRole lc)))]
-              recordCounter tel "airdash.packets.dropped" 1 [("client", "unknown"), ("code", "unknown"), ("reason", "unknown_client")]
-            pure ok
+            mFound <- csLookupClient clientStore Nothing peer TransportUDP (lcRole lc)
+            case mFound of
+              Nothing -> do
+                recordCounter tel "airdash.packets.unknown_client" 1 [("transport", "TransportUDP"), ("role", T.pack (show (lcRole lc)))]
+                recordCounter tel "airdash.packets.dropped" 1 [("client", "unknown"), ("code", "unknown"), ("reason", "unknown_client")]
+                pure Nothing
+              Just found -> pure (Just found)
       allowRadSecPeerSession peer sessInfo = do
         ok <- isJust <$> csLookupClient clientStore (rsiPeerLeafCert sessInfo) peer TransportRadSec (lcRole lc)
         when (not ok) $ recordCounter tel "airdash.connections.unauthorized" 1 []
@@ -1422,7 +1439,7 @@ startOneListener store clientStore dedup coaDedup sessionTbl authzStore muxRt re
         TransportUDP -> do
           rcfg <- readConfigStore store
           let udpWorkers = secUdpListenerWorkers (cfgSecurity (rcfgRaw rcfg))
-          eRes <- try @IOException (startUdpListenerReusePort (lcIpv6Only lc) udpWorkers allowUdpPeer udpInFlightVar (lcHost lc) (lcPort lc) handler)
+          eRes <- try @IOException (startUdpListenerReusePortResolved (lcIpv6Only lc) udpWorkers resolveUdpPeer udpInFlightVar (lcHost lc) (lcPort lc) udpHandler)
           pure $ case eRes of
             Left ex -> Left ("UDP listener " <> lcName lc <> " failed to start: " <> T.pack (show ex))
             Right (p, socks, ws) -> Right (p, socks, ws, Nothing)
@@ -1577,7 +1594,7 @@ handleRawPacketWithCert ::
   MuxRuntime ->
   BackendRegistry ->
   TelemetryHandle ->
-  TVar Int ->
+  ShardedCounter ->
   TrafficControl ->
   PolicyRunner ->
   ListenerConfig ->
@@ -1598,14 +1615,14 @@ handleRawPacketWithContext ::
   MuxRuntime ->
   BackendRegistry ->
   TelemetryHandle ->
-  TVar Int ->
+  ShardedCounter ->
   TrafficControl ->
   PolicyRunner ->
   ListenerConfig ->
   PeerAddr ->
   Maybe X509.SignedCertificate ->
   RadiusProtocolVersion ->
-  Maybe RequestContext ->
+  Maybe (RequestContext, Maybe SecondarySecret) ->
   ByteString ->
   IO (Maybe ByteString)
 handleRawPacketWithContext store clientStore dedup coaDedup sessionTbl authzStore muxRt reg tel inFlightVar trafficCtl runner lc peer mLeafCert protoVer mExplicitCtx raw = do
@@ -1614,31 +1631,33 @@ handleRawPacketWithContext store clientStore dedup coaDedup sessionTbl authzStor
       maxInFlight = secMaxInFlightRequests secCfg
       rejectDelayMs = secRejectDelayMs secCfg
   mResult <- mask $ \restore -> do
-    allowed <- atomically $ do
-      cur <- readTVar inFlightVar
-      if maxInFlight > 0 && cur >= maxInFlight
-        then pure False
-        else do
-          writeTVar inFlightVar (cur + 1)
-          pure True
-    if not allowed
-      then restore $ do
+    mShard <- shardedTryAcquire inFlightVar maxInFlight
+    case mShard of
+      Nothing -> restore $ do
         recordCounter tel "airdash.packets.overloaded" 1 []
         recordCounter tel "airdash.packets.dropped" 1 [("client", "unknown"), ("code", "unknown"), ("reason", "overloaded")]
         pure Nothing
-      else
+      Just shardIdx ->
         ( do
             recordUpDownCounter tel "airdash.server.inflight_requests" 1 []
             restore (handleRawPacketBody rcfg clientStore dedup coaDedup sessionTbl authzStore muxRt reg tel trafficCtl runner lc peer mLeafCert protoVer mExplicitCtx raw)
               `finally` recordUpDownCounter tel "airdash.server.inflight_requests" (-1) []
         )
-          `finally` atomically (modifyTVar' inFlightVar (\n -> max 0 (n - 1)))
+          `finally` shardedRelease inFlightVar shardIdx
   case mResult of
     Nothing -> pure Nothing
     Just (wireBytes, shouldDelayReject) -> do
       when (shouldDelayReject && rejectDelayMs > 0) $
         applyNonBlockingRejectDelay (tcDelayedRejects trafficCtl) rejectDelayMs
       pure (Just wireBytes)
+
+epochZeroUtc :: UTCTime
+epochZeroUtc = posixSecondsToUTCTime 0
+
+transportMetricText :: TransportKind -> Text
+transportMetricText TransportUDP = "TransportUDP"
+transportMetricText TransportTCP = "TransportTCP"
+transportMetricText TransportRadSec = "TransportRadSec"
 
 handleRawPacketBody ::
   RuntimeConfig ->
@@ -1656,7 +1675,7 @@ handleRawPacketBody ::
   PeerAddr ->
   Maybe X509.SignedCertificate ->
   RadiusProtocolVersion ->
-  Maybe RequestContext ->
+  Maybe (RequestContext, Maybe SecondarySecret) ->
   ByteString ->
   IO (Maybe (ByteString, Bool))
 handleRawPacketBody rcfg clientStore dedup coaDedup sessionTbl authzStore muxRt reg tel trafficCtl runner lc peer mLeafCert protoVer mExplicitCtx raw = do
@@ -1664,20 +1683,21 @@ handleRawPacketBody rcfg clientStore dedup coaDedup sessionTbl authzStore muxRt 
   let dict = rcfgDictionary rcfg
       secCfg = cfgSecurity (rcfgRaw rcfg)
       transport = lcTransport lc
+      transportTxt = transportMetricText transport
       role = lcRole lc
       activeLc = maybe lc id (find (\l -> lcName l == lcName lc) (cfgListeners (rcfgRaw rcfg)))
       maxPktLen = effectiveListenerMaxPacketLen secCfg activeLc
       allowProtocolError = transport /= TransportUDP && secEnableProtocolError secCfg
   resolvedPair <-
     case mExplicitCtx of
-      Just explicitCtx ->
-        pure (Just (explicitCtx {rcProtocolVersion = protoVer, rcFipsMode = secFipsMode secCfg}, Nothing))
+      Just (explicitCtx, mSec) ->
+        pure (Just (explicitCtx {rcProtocolVersion = protoVer, rcFipsMode = secFipsMode secCfg}, mSec))
       Nothing -> do
         mFound <- csLookupClient clientStore mLeafCert peer transport role
         pure $ fmap (\(c, mSec) -> (c {rcProtocolVersion = protoVer, rcFipsMode = secFipsMode secCfg}, mSec)) mFound
   case resolvedPair of
     Nothing -> do
-      recordCounter tel "airdash.packets.unknown_client" 1 [("transport", T.pack (show transport)), ("role", T.pack (show role))]
+      recordCounter tel "airdash.packets.unknown_client" 1 [("transport", transportTxt), ("role", T.pack (show role))]
       recordCounter tel "airdash.packets.dropped" 1 [("client", "unknown"), ("code", "unknown"), ("reason", "unknown_client")]
       pure Nothing
     Just (ctx0, mSecondary) -> do
@@ -1704,7 +1724,10 @@ handleRawPacketBody rcfg clientStore dedup coaDedup sessionTbl authzStore muxRt 
             recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", "unknown"), ("reason", "malformed")]
             pure Nothing
           Right rawPkt -> do
-            nowAuth <- getCurrentTime
+            nowAuth <-
+              if isJust mSecondary && not isR11
+                then getCurrentTime
+                else pure epochZeroUtc
             let maxAvps = secMaxAvpsPerPacket secCfg
                 pkt = if isR11 then stripMessageAuthenticator dict rawPkt else rawPkt
                 reqCodeTxt = packetCodeMetricLabel (pktCode pkt)
@@ -1751,7 +1774,7 @@ handleRawPacketBody rcfg clientStore dedup coaDedup sessionTbl authzStore muxRt 
                   SpanKindServer
                   [ ("radius.code", reqCodeTxt)
                   , ("radius.client", cidTxt)
-                  , ("radius.transport", T.pack (show transport))
+                  , ("radius.transport", transportTxt)
                   ]
                   $ \spanCtx attrsVar -> do
               recordCounter tel "airdash.packets.received" 1 [("client", cidTxt), ("code", reqCodeTxt)]
@@ -1816,8 +1839,13 @@ handleRawPacketBody rcfg clientStore dedup coaDedup sessionTbl authzStore muxRt 
                                 emitAccessLog tel (cfgTelemetry (rcfgRaw rcfg)) dict ctx spanCtx pkt AccessReject latMs Nothing
                                 pure (Just (encodedRej, False))
                           Right () -> do
-                            nowUtc <- getCurrentTime
-                            case validateCoaEventTimestampWithCause dict (secCoaReplayWindowSec secCfg) nowUtc pkt of
+                            coaCheck <-
+                              if pktCode pkt == CoARequest || pktCode pkt == DisconnectRequest
+                                then do
+                                  nowUtc <- getCurrentTime
+                                  pure (validateCoaEventTimestampWithCause dict (secCoaReplayWindowSec secCfg) nowUtc pkt)
+                                else pure (Right ())
+                            case coaCheck of
                               Left (errCause, reason) -> do
                                 recordCounter tel "airdash.coa.replay_rejected" 1 [("client", cidTxt)]
                                 emitLog tel (Just spanCtx) LogWarn reason []
@@ -2008,7 +2036,8 @@ handleRawPacketBody rcfg clientStore dedup coaDedup sessionTbl authzStore muxRt 
                                                                   && scEnabled (cfgSessions (rcfgRaw rcfg))
                                                               )
                                                               $ do
-                                                                mEvt <- ingestAccountingPacket dict sessionTbl ctx nowUtc pkt
+                                                                acctNow <- getCurrentTime
+                                                                mEvt <- ingestAccountingPacket dict sessionTbl ctx acctNow pkt
                                                                 case mEvt of
                                                                   Just evt -> recordCounter tel "airdash.sessions.events" 1 [("client", cidTxt), ("event", evt)]
                                                                   Nothing -> pure ()
