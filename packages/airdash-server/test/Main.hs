@@ -11782,4 +11782,127 @@ roamingFederationTests dict =
               (all (\r -> case r of Right p -> pktCode p == AccessAccept; Left _ -> False) results)
           )
           `finally` stopServer srv
+    , testCase "Issue #10: Live UDP MS-CHAPv2 (NT-hash & cleartext), MS-CHAPv1, and encrypted MPPE key delivery" $
+        withSystemTempDirectory "airdash-mschap10" $ \tmpDir -> do
+          let usersYaml = tmpDir </> "users.yaml"
+              cliSec = SharedSecret "mschap10-secret"
+              bobHash = formatNtHash (ntPasswordHash "bob-secret-pw")
+          BS8.writeFile
+            usersYaml
+            ( BS8.unlines
+                [ "users:"
+                , "  bob@mschap.example:"
+                , "    password_hash: \"" <> TE.encodeUtf8 bobHash <> "\""
+                , "    enabled: true"
+                , "    reply_attrs:"
+                , "      Session-Timeout: \"3600\""
+                , "  alice@mschap.example:"
+                , "    password: \"alice-secret-pw\""
+                , "    enabled: true"
+                ]
+            )
+          let cfg =
+                AirdashConfig
+                  { cfgDictionaries = []
+                  , cfgListeners = [ListenerConfig "udp-mschap" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]
+                  , cfgClients = [ClientDef (ClientId "mschap-nas") "MSCHAP NAS" "127.0.0.1" cliSec Nothing False Nothing Nothing Nothing]
+                  , cfgUpstreams = []
+                  , cfgBackends = [BackendFile (BackendId "mschap-users") usersYaml]
+                  , cfgRoutes =
+                      [ RouteConfig
+                          "mschap-auth"
+                          (RouteMatchConfig Nothing Nothing Nothing Nothing [] Map.empty)
+                          []
+                          (ActionAuthenticate (BackendId "mschap-users") AuthModeLookup [])
+                          Nothing
+                      ]
+                  , cfgDedup = defaultDedupConfig
+                  , cfgStatePin = defaultStatePinConfig
+                  , cfgSecurity = defaultSecurityConfig
+                  , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                  , cfgAdmin = Nothing
+                  , cfgSessions = defaultSessionConfig
+                  , cfgDetailWal = defaultDetailWalConfig
+                  , cfgAttrFilters = Map.empty
+                  , cfgDynamicDiscovery = defaultDiscoveryConfig
+                  , cfgCluster = defaultClusterConfig
+                  }
+          eSrv <- runServerFromConfig cfg
+          srv <- either (\e -> assertFailure ("Server start failed: " <> T.unpack e)) pure eSrv
+          ( do
+              let srvPort = serverBoundPorts srv Map.! "udp-mschap"
+                  sendUdp pkt = do
+                    let hints = Sock.defaultHints {addrSocketType = Datagram}
+                    addrs <- Sock.getAddrInfo (Just hints) (Just "127.0.0.1") (Just (show srvPort))
+                    case addrs of
+                      [] -> assertFailure "Failed to resolve 127.0.0.1"
+                      (ai : _) ->
+                        bracket (Sock.openSocket ai) Sock.close $ \cSock -> do
+                          Sock.connect cSock (addrAddress ai)
+                          SB.sendAll cSock (encodePacket pkt)
+                          rawResp <- SB.recv cSock 4096
+                          either (assertFailure . show) pure (decodePacket rawResp)
+
+              -- 1. MS-CHAPv2 against stored nt-hash:<32-hex>
+              let auth1 = Authenticator (BS.pack [11 .. 26])
+                  authChal16 = BS.pack [0x31 .. 0x40]
+                  peerChal16 = BS.pack [0x51 .. 0x60]
+                  bobNtResp = generateNtResponse authChal16 peerChal16 "bob@mschap.example" (ntPasswordHash "bob-secret-pw")
+                  resp2Wire = BS.pack [0x01, 0x00] <> peerChal16 <> BS.replicate 8 0x00 <> bobNtResp
+                  reqV2Ok =
+                    finalizeRequest dict cliSec True $
+                      either (error . show) id $
+                        setAttrByName dict "MS-CHAP2-Response" (ValOctets resp2Wire)
+                          =<< setAttrByName dict "MS-CHAP-Challenge" (ValOctets authChal16)
+                          =<< setAttrByName dict "User-Name" (ValText "bob@mschap.example")
+                          (Packet AccessRequest 1 auth1 [])
+              r1 <- sendUdp reqV2Ok
+              pktCode r1 @?= AccessAccept
+              assertBool "Valid response authenticator" (verifyResponseAuth cliSec auth1 r1)
+              case getAttrByName dict "MS-CHAP2-Success" r1 of
+                Right (Just (ValOctets sBytes)) ->
+                  assertBool "MS-CHAP2-Success present" ("S=" `BS.isPrefixOf` BS.drop 1 sBytes)
+                other -> assertFailure ("Expected MS-CHAP2-Success, got: " <> show other)
+              case getDecryptedAttrs dict (VsaAttr 311 16) cliSec auth1 r1 of
+                Right [(_, plainSend)] -> BS.length plainSend @?= 17
+                other -> assertFailure ("Expected decrypted MS-MPPE-Send-Key, got: " <> show other)
+              case getDecryptedAttrs dict (VsaAttr 311 17) cliSec auth1 r1 of
+                Right [(_, plainRecv)] -> BS.length plainRecv @?= 17
+                other -> assertFailure ("Expected decrypted MS-MPPE-Recv-Key, got: " <> show other)
+
+              -- 2. MS-CHAPv2 bad password -> Access-Reject with MS-CHAP-Error
+              let auth2 = Authenticator (BS.pack [31 .. 46])
+                  badResp2 = BS.pack [0x02, 0x00] <> peerChal16 <> BS.replicate 8 0x00 <> BS.replicate 24 0xFF
+                  reqV2Bad =
+                    finalizeRequest dict cliSec True $
+                      either (error . show) id $
+                        setAttrByName dict "MS-CHAP2-Response" (ValOctets badResp2)
+                          =<< setAttrByName dict "MS-CHAP-Challenge" (ValOctets authChal16)
+                          =<< setAttrByName dict "User-Name" (ValText "bob@mschap.example")
+                          (Packet AccessRequest 2 auth2 [])
+              r2 <- sendUdp reqV2Bad
+              pktCode r2 @?= AccessReject
+              case getAttrByName dict "MS-CHAP-Error" r2 of
+                Right (Just (ValText errTxt)) -> assertBool "MS-CHAP-Error present" ("E=691" `T.isInfixOf` errTxt)
+                other -> assertFailure ("Expected MS-CHAP-Error, got: " <> show other)
+
+              -- 3. Legacy MS-CHAPv1 against cleartext user
+              let auth3 = Authenticator (BS.pack [51 .. 66])
+                  chal8 = BS.pack [0xB1 .. 0xB8]
+                  aliceNtResp = challengeResponse chal8 (ntPasswordHash "alice-secret-pw")
+                  resp1Wire = BS.pack [0x03, 0x01] <> BS.replicate 24 0x00 <> aliceNtResp
+                  reqV1Ok =
+                    finalizeRequest dict cliSec True $
+                      either (error . show) id $
+                        setAttrByName dict "MS-CHAP-Response" (ValOctets resp1Wire)
+                          =<< setAttrByName dict "MS-CHAP-Challenge" (ValOctets chal8)
+                          =<< setAttrByName dict "User-Name" (ValText "alice@mschap.example")
+                          (Packet AccessRequest 3 auth3 [])
+              r3 <- sendUdp reqV1Ok
+              pktCode r3 @?= AccessAccept
+              case getDecryptedAttrs dict (VsaAttr 311 16) cliSec auth3 r3 of
+                Right [(_, plainSend)] -> BS.length plainSend @?= 17
+                other -> assertFailure ("Expected decrypted MS-CHAPv1 MPPE key, got: " <> show other)
+            )
+            `finally` stopServer srv
     ]

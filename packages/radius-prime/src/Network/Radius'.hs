@@ -17,6 +17,7 @@ module Network.Radius'
   , module Network.Radius'.Attribute
   , module Network.Radius'.Crypto
   , module Network.Radius'.Auth
+  , module Network.Radius'.MSCHAP
   ) where
 
 import Network.Radius'.Attribute
@@ -24,6 +25,7 @@ import Network.Radius'.Auth
 import Network.Radius'.Crypto
 import Network.Radius'.Extended
 import Network.Radius'.Extensions
+import Network.Radius'.MSCHAP
 import Network.Radius'.NAI
 import Network.Radius'.Types
 import Network.Radius'.Wire
