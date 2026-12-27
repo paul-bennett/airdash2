@@ -994,4 +994,96 @@ kdfTests =
           hPbkdf <- evalEither (formatPbkdf2Sha256Hash 100 32 salt pw)
           verifyPasswordHash hPbkdf pw === True
           verifyPasswordHash hPbkdf wrongPw === False
+    , testCase "Issue #10: RFC 2759 §9.2 official MS-CHAPv2 test vector & RFC 3079 MPPE key derivation" $ do
+        let unHex :: String -> ByteString
+            unHex [] = BS.empty
+            unHex (a : b : rest) = BS.cons (read ("0x" <> [a, b])) (unHex rest)
+            unHex _ = error "odd hex length"
+            authChal = unHex "5B5D7C7D7B3F2F3E3C2C602132262628"
+            peerChal = unHex "21402324255E262A28295F2B3A337C7E"
+            userName = "User"
+            ntHash = ntPasswordHash "clientPass"
+        ntHash @?= unHex "44EBBA8D5312B8D611474411F56989AE"
+        parseNtHash (formatNtHash ntHash) @?= Just ntHash
+        parseNtHash ("{NT}" <> T.drop 8 (formatNtHash ntHash)) @?= Just ntHash
+        challengeHash peerChal authChal userName @?= unHex "D02E4386BCE91226"
+        -- DOMAIN\User must strip domain prefix per RFC 2759 §8.3
+        challengeHash peerChal authChal "CORP\\User" @?= unHex "D02E4386BCE91226"
+        let ntResp = generateNtResponse authChal peerChal userName ntHash
+        ntResp @?= unHex "82309ECD8D708B5EA08FAA3981CD83544233114A3D85D6DF"
+        generateAuthenticatorResponse ntHash ntResp peerChal authChal userName
+          @?= "S=407A5589115FD0D6209F510FE9C04566932CDA56"
+        case verifyMsChapV2Raw authChal peerChal userName ntResp ntHash of
+          Right (authResp, sendKey, recvKey) -> do
+            authResp @?= "S=407A5589115FD0D6209F510FE9C04566932CDA56"
+            BS.length sendKey @?= 16
+            BS.length recvKey @?= 16
+            assertBool "Server send and recv MPPE keys are asymmetric" (sendKey /= recvKey)
+            -- Client-side send must match server-side recv and vice versa (RFC 3079 §3.4)
+            let mk = mppeMasterKeyV2 ntHash ntResp
+            mppeAsymmetricStartKey mk 16 True False @?= recvKey
+            mppeAsymmetricStartKey mk 16 False False @?= sendKey
+          Left err -> assertFailure ("Expected RFC 2759 vector acceptance, got: " <> T.unpack err)
+    , testCase "Issue #10: verifyMsChapPacket MS-CHAPv2 & MS-CHAPv1 RADIUS packet round-trip with encrypted MPPE keys" $ do
+        eLoaded <- loadBundledRadiusDictionary
+        dict <- either (\e -> assertFailure ("Dict load failed: " <> show e)) (pure . ldDictionary) eLoaded
+        let secret = SharedSecret "mschap-radius-secret"
+            reqAuth = Authenticator (BS.pack [1 .. 16])
+            ntHash = ntPasswordHash "clientPass"
+            authChal16 = BS.pack [0x10 .. 0x1F]
+            peerChal16 = BS.pack [0x20 .. 0x2F]
+            ntResp2 = generateNtResponse authChal16 peerChal16 "alice" ntHash
+            resp2Wire = BS.pack [0x07, 0x00] <> peerChal16 <> BS.replicate 8 0x00 <> ntResp2
+            reqV2 =
+              either (error . show) id $
+                setAttrByName dict "MS-CHAP2-Response" (ValOctets resp2Wire)
+                  =<< setAttrByName dict "MS-CHAP-Challenge" (ValOctets authChal16)
+                  =<< setAttrByName dict "User-Name" (ValText "alice")
+                  (Packet AccessRequest 7 reqAuth [])
+        case verifyMsChapPacket dict secret reqV2 "alice" ntHash of
+          MsChapAccepted MsChapV2 avps -> do
+            let replyPkt = Packet AccessAccept 7 reqAuth avps
+            case getAttrByName dict "MS-CHAP2-Success" replyPkt of
+              Right (Just (ValOctets sBytes)) -> do
+                BS.index sBytes 0 @?= 0x07
+                assertBool "MS-CHAP2-Success starts with S=" ("S=" `BS.isPrefixOf` BS.drop 1 sBytes)
+              other -> assertFailure ("Expected MS-CHAP2-Success, got: " <> show other)
+            -- Decrypt MS-MPPE-Send-Key & MS-MPPE-Recv-Key (encrypt=2) and verify 1-byte length + 16-byte key
+            case getDecryptedAttrs dict (VsaAttr 311 16) secret reqAuth replyPkt of
+              Right [(_, plainSend)] -> do
+                BS.length plainSend @?= 17
+                BS.index plainSend 0 @?= 16
+              other -> assertFailure ("Expected decrypted MS-MPPE-Send-Key, got: " <> show other)
+            case getDecryptedAttrs dict (VsaAttr 311 17) secret reqAuth replyPkt of
+              Right [(_, plainRecv)] -> do
+                BS.length plainRecv @?= 17
+                BS.index plainRecv 0 @?= 16
+              other -> assertFailure ("Expected decrypted MS-MPPE-Recv-Key, got: " <> show other)
+          other -> assertFailure ("Expected MsChapAccepted MsChapV2, got: " <> show other)
+        -- Wrong password must return MsChapRejected with MS-CHAP-Error
+        case verifyMsChapPacket dict secret reqV2 "alice" (ntPasswordHash "wrongPass") of
+          MsChapRejected MsChapV2 errAvps -> do
+            let rejPkt = Packet AccessReject 7 reqAuth errAvps
+            case getAttrByName dict "MS-CHAP-Error" rejPkt of
+              Right (Just (ValText errTxt)) ->
+                assertBool "MS-CHAP-Error contains E=691" ("E=691" `T.isInfixOf` errTxt)
+              other -> assertFailure ("Expected MS-CHAP-Error, got: " <> show other)
+          other -> assertFailure ("Expected MsChapRejected MsChapV2, got: " <> show other)
+        -- Legacy MS-CHAPv1 round-trip
+        let chal8 = BS.pack [0xA1 .. 0xA8]
+            ntResp1 = challengeResponse chal8 ntHash
+            resp1Wire = BS.pack [0x09, 0x01] <> BS.replicate 24 0x00 <> ntResp1
+            reqV1 =
+              either (error . show) id $
+                setAttrByName dict "MS-CHAP-Response" (ValOctets resp1Wire)
+                  =<< setAttrByName dict "MS-CHAP-Challenge" (ValOctets chal8)
+                  =<< setAttrByName dict "User-Name" (ValText "alice")
+                  (Packet AccessRequest 9 reqAuth [])
+        case verifyMsChapPacket dict secret reqV1 "alice" ntHash of
+          MsChapAccepted MsChapV1 avps -> do
+            let replyPkt = Packet AccessAccept 9 reqAuth avps
+            case getDecryptedAttrs dict (VsaAttr 311 16) secret reqAuth replyPkt of
+              Right [(_, plainSend)] -> BS.length plainSend @?= 17
+              other -> assertFailure ("Expected decrypted MS-CHAPv1 MPPE key, got: " <> show other)
+          other -> assertFailure ("Expected MsChapAccepted MsChapV1, got: " <> show other)
     ]

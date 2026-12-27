@@ -107,7 +107,8 @@ import Network.Radius'.Auth
   , verifyPapRadius11
   , verifyPasswordHash
   )
-import Network.Radius'.Crypto (md5, setEncryptedAttr, setRadius11PlainAttr)
+import Network.Radius'.Crypto (constTimeEq, md5, setEncryptedAttr, setRadius11PlainAttr)
+import Network.Radius'.MSCHAP (MsChapOutcome (..), ntPasswordHash, parseNtHash, verifyMsChapPacket)
 import Network.Radius'.NAI (formatNai, naiRoutingRealm, normalizeNai, parseNai, stripDecoration)
 import Network.Radius'.Types
 import Text.Printf (printf)
@@ -601,13 +602,15 @@ authenticateLocally bid mode extraAcceptAvps pkt = do
               | not (urEnabled urec) -> do
                   incCounter "airdash.auth.rejected" 1 [("reason", "disabled")]
                   pure (DecisionReject [RawAvp 18 "Authentication failed"])
-              | verifyUserRecord dict ver fips secret pkt urec -> do
-                  incCounter "airdash.auth.accepted" 1 [("backend", unBackendId bid)]
-                  let userAvps = compileReplyAttrMap dict ver secret (pktAuthenticator pkt) (urReplyAttrs urec)
-                  pure (DecisionAccept (userAvps <> extraAcceptAvps))
-              | otherwise -> do
-                  incCounter "airdash.auth.rejected" 1 [("reason", "bad_credentials")]
-                  pure (DecisionReject [RawAvp 18 "Authentication failed"])
+              | otherwise ->
+                  case verifyUserRecordWithAvps dict ver fips secret uname pkt urec of
+                    Right methodAvps -> do
+                      incCounter "airdash.auth.accepted" 1 [("backend", unBackendId bid)]
+                      let userAvps = compileReplyAttrMap dict ver secret (pktAuthenticator pkt) (urReplyAttrs urec)
+                      pure (DecisionAccept (userAvps <> methodAvps <> extraAcceptAvps))
+                    Left errAvps -> do
+                      incCounter "airdash.auth.rejected" 1 [("reason", "bad_credentials")]
+                      pure (DecisionReject (errAvps <> [RawAvp 18 "Authentication failed"]))
         AuthModeExternalVerify ->
           case buildExternalCheck dict ver fips secret uname pkt of
             Nothing -> do
@@ -630,6 +633,36 @@ authenticateLocally bid mode extraAcceptAvps pkt = do
                   pure (DecisionReject [RawAvp 18 (TE.encodeUtf8 msg)])
     _ -> pure (DecisionReject [RawAvp 18 "Missing User-Name"])
 
+userRecordNtHash :: UserRecord -> Maybe ByteString
+userRecordNtHash urec =
+  case urPasswordHash urec >>= parseNtHash of
+    Just h -> Just h
+    Nothing -> fmap ntPasswordHash (urPassword urec)
+
+verifyUserRecordWithAvps ::
+  Dictionary ->
+  RadiusProtocolVersion ->
+  Bool ->
+  SharedSecret ->
+  Text ->
+  Packet ->
+  UserRecord ->
+  Either [RawAvp] [RawAvp]
+verifyUserRecordWithAvps dict ver fips secret uname pkt urec =
+  let msOutcome =
+        if fips
+          then MsChapNotPresent
+          else case userRecordNtHash urec of
+            Just ntH -> verifyMsChapPacket dict secret pkt uname ntH
+            Nothing -> MsChapNotPresent
+   in case msOutcome of
+        MsChapAccepted _ avps -> Right avps
+        MsChapRejected _ errAvps -> Left errAvps
+        MsChapNotPresent ->
+          if verifyUserRecord dict ver fips secret pkt urec
+            then Right []
+            else Left []
+
 verifyUserRecord :: Dictionary -> RadiusProtocolVersion -> Bool -> SharedSecret -> Packet -> UserRecord -> Bool
 verifyUserRecord dict ver fips secret pkt urec =
   let ePap =
@@ -639,7 +672,13 @@ verifyUserRecord dict ver fips secret pkt urec =
    in case ePap of
         Right (Just papPlain) ->
           case (urPasswordHash urec, urPassword urec) of
-            (Just hashSpec, _) -> verifyPasswordHash hashSpec papPlain
+            (Just hashSpec, _) ->
+              case parseNtHash hashSpec of
+                Just ntH ->
+                  case TE.decodeUtf8' papPlain of
+                    Right papTxt -> constTimeEq (ntPasswordHash papTxt) ntH
+                    Left _ -> False
+                Nothing -> verifyPasswordHash hashSpec papPlain
             (Nothing, Just plainPw) ->
               case ver of
                 Radius11 -> either (const False) id (verifyPapRadius11 dict pkt (TE.encodeUtf8 plainPw))
