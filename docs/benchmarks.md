@@ -50,24 +50,72 @@ This document records reproducible throughput, tail-latency, and GHC runtime (RT
 
 ## One-Command Hardware Benchmark Script (macOS & Linux)
 
-Run [`scripts/benchmark.sh`](../scripts/benchmark.sh) to benchmark Airdash on your own hardware using Docker (zero Haskell setup required) or a native GHC/Cabal build:
+Run [`scripts/benchmark.sh`](../scripts/benchmark.sh) to benchmark Airdash on your own hardware using Docker (zero Haskell setup required) or a native GHC/Cabal build. The script is Bash 3.2+ compatible and works out of the box on both macOS and Linux.
 
 ```bash
 # Default (Docker — builds lightweight `bench` stage and runs full suite + concurrency sweep)
 ./scripts/benchmark.sh
 
-# Fast 5,000-packet smoke benchmark
+# Fast 5,000-packet smoke benchmark (no concurrency sweep)
 ./scripts/benchmark.sh --quick
 
 # Bare-metal native build (recommended on macOS if GHC/Cabal is installed to avoid Docker VM vCPU caps)
 ./scripts/benchmark.sh --native --markdown
+
+# Reuse an existing Docker image without rebuilding
+./scripts/benchmark.sh --docker --no-build --image airdash-bench:local
 ```
 
-The script automatically detects and prints your hardware profile (Host OS, Arch, CPU model, visible container vs. host vCPUs/RAM), runs a warm-up, executes all four workloads plus a concurrency scaling sweep (`c=64, 128, 256`), and prints:
-- **Maximum Packet Rate Attained** (headline peak pps + workload/concurrency)
-- **Full Latency Percentiles** (`min`, `p50`, `p90`, `p95`, `p99`, `p99.9`, `max`)
-- **7-Bucket ASCII Latency Distribution Histograms** (`<1ms` through `>=50ms`)
-- Optional copy-pasteable Markdown summary (`--markdown`)
+### Script Options (`./scripts/benchmark.sh`)
+
+| Flag | Default | Description |
+|---|---|---|
+| `--docker` | *(default)* | Build and run inside the `Dockerfile` `bench` stage (zero GHC/Cabal setup required). |
+| `--native` | — | Build and run the local `airdash-bench` binary via `cabal`. |
+| `--auto` | — | Use an already-built native `airdash-bench` binary if present, otherwise fall back to Docker. |
+| `--image TAG` | `airdash-bench:local` | Docker image tag to build or run. |
+| `--no-build` | off | Skip `docker build` / `cabal build` and reuse the existing image/binary. |
+| `--quick` | off | Fast smoke run (`5,000` packets per workload, skips concurrency sweep). |
+| `-n, --packets N` | `20000` / `10000` | Override packet count per workload (`20000` fast local, `10000` proxy by default). |
+| `-c, --concurrency N` | `128` | Base concurrent client worker count. |
+| `-f, --fanout N` | `2` | Upstream target fan-out count for `mux-fanout`. |
+| `--udp-workers N` | `0` | `SO_REUSEPORT` UDP listener workers (`0` = auto-match visible CPU cores). |
+| `--workloads LIST` | `acct-ingest,local-auth,udp-proxy,mux-fanout` | Comma-separated subset of workloads to execute. |
+| `--no-sweep` | off | Skip the peak-throughput concurrency sweep (`c=64, 128, 256` on `acct-ingest` & `local-auth`). |
+| `--rts "FLAGS"` | `-N -A32m -qb0` | GHC RTS flags passed to `airdash-bench`. |
+| `--markdown` | off | Print a copy-pasteable Markdown table at the end for GitHub issues or hardware comparisons. |
+
+### macOS vs. Linux Notes
+- **Linux + Docker:** Containers share the host kernel directly, so Docker results closely track bare-metal performance.
+- **macOS + Docker (Docker Desktop / OrbStack / Colima):** Containers run inside a Linux VM whose allocated vCPUs/RAM may be smaller than the host Mac. `scripts/benchmark.sh` automatically prints **both** host CPUs/RAM and container-visible vCPUs/RAM so VM caps are immediately obvious. For bare-metal Apple Silicon numbers, install GHC 9.10–9.12 and run `./scripts/benchmark.sh --native` (optionally pinning `-N` to performance cores via `--rts "-N8 -A32m -qb0"`).
+
+### Sample Output
+
+```text
+================================================================================
+  SUMMARY OF FINDINGS
+================================================================================
+  MAXIMUM PACKET RATE ATTAINED:  63,975.9 pps  (acct-ingest, concurrency=128, caps=4, udp_workers=4)
+  Peak Run Latency:              p50=1.08ms  p95=3.67ms  p99=7.44ms  p99.9=17.69ms
+================================================================================
+
+Workload       Conc    Throughput     min     p50     p90     p95     p99   p99.9     max
+-----------------------------------------------------------------------------------------
+acct-ingest     128  63,975.9 pps   0.03m   1.08m   2.79m   3.67m   7.44m  17.69m  21.90m
+local-auth      128  47,107.2 pps   0.04m   1.54m   3.88m   4.83m   9.80m  19.86m  27.19m
+udp-proxy       128   9,627.2 pps   0.23m  12.56m  16.47m  17.91m  22.08m  24.61m  28.66m
+mux-fanout      128   5,005.5 pps   0.85m  24.78m  29.69m  32.93m  37.40m  38.73m  45.86m
+  -> effective upstream fan-out (x2): 10,011.0 pps
+
+Latency Distributions (Suite Runs):
+
+  [acct-ingest] 63,975.9 pps (n=19968, c=128)
+    <1ms    | ##############                    44.2% (8823)
+    1-2ms   | ############                      38.2% (7637)
+    2-5ms   | #####                             14.9% (2977)
+    5-10ms  | #                                  1.9% (374)
+    10-25ms |                                    0.8% (157)
+```
 
 ---
 
@@ -94,6 +142,7 @@ proto_dict_datadir="$PWD/packages/proto-dict" "$BENCH" \
 - `-f, --fanout`: Upstream targets per request (used by `mux-fanout`).
 - `--udp-workers`: `SO_REUSEPORT` UDP listener socket/worker count (`0` = auto-match GHC capabilities).
 - `--min-pps`: Minimum sustained pps threshold for CI regression checks (exits non-zero if missed).
+- `--json`: Emit a single-line machine-readable JSON object containing throughput, `min`/`mean`/`p50`/`p90`/`p95`/`p99`/`p99.9`/`max` latency percentiles, and the 7-bucket latency histogram.
 
 ---
 
