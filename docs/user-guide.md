@@ -456,37 +456,60 @@ let env = PureEnv dict testCtx timestamp Map.empty (\_ -> Right mockAccept)
 
 ## 5. Benchmarking Throughput & Latency
 
-Run the built-in sustained load benchmark (`airdash-bench`) to verify end-to-end multiplexing throughput (with cross-secret `User-Password` re-keying, `Message-Authenticator` verification, and RFC 5080 dedup):
+### One-Command Hardware Benchmark Script (macOS & Linux)
+
+The fastest way to benchmark Airdash on your own hardware (with zero Haskell toolchain setup via Docker, or bare-metal via `--native`) is [`scripts/benchmark.sh`](../scripts/benchmark.sh):
 
 ```bash
-cabal run airdash-bench -- --packets 5000 --concurrency 128 --fanout 2
+# Docker mode (default — works on macOS and Linux with only Docker installed)
+./scripts/benchmark.sh
+
+# Fast 5,000-packet smoke run
+./scripts/benchmark.sh --quick
+
+# Bare-metal native build + copy-pasteable Markdown summary
+./scripts/benchmark.sh --native --markdown
+```
+
+The script prints your hardware profile (including container-visible vs. host vCPUs on macOS Docker VMs), executes all four workloads (`acct-ingest`, `local-auth`, `udp-proxy`, `mux-fanout`) plus a concurrency sweep (`c=64, 128, 256`), and reports the **maximum packet rate attained**, full latency percentiles (`min`/`p50`/`p90`/`p95`/`p99`/`p99.9`/`max`), and 7-bucket ASCII latency distribution histograms. See [Benchmarks & Performance Tuning](benchmarks.md) for the complete flag reference, sample output, and production Linux sysctl / GHC RTS tuning guide.
+
+### Running `airdash-bench` Directly
+
+To run a single workload directly via Cabal or the compiled binary:
+
+```bash
+cabal run airdash-bench -- --workload mux-fanout --packets 5000 --concurrency 128 --fanout 2
 ```
 
 Available flags:
-- `--packets N` / `-n N` (default `5000`): Total requests to issue.
-- `--concurrency C` / `-c C` (default `128`): Number of concurrent client worker threads.
-- `--fanout F` / `-f F` (default `2`): Simultaneous mock UDP upstreams per request (`AllAccept`).
+- `-w, --workload W` (default `mux-fanout`): One of `acct-ingest`, `local-auth`, `udp-proxy`, or `mux-fanout`.
+- `-n, --packets N` (default `5000`): Total requests to issue.
+- `-c, --concurrency C` (default `128`): Number of concurrent client worker threads.
+- `-f, --fanout F` (default `2`): Simultaneous mock UDP upstreams per request (`mux-fanout`).
+- `--udp-workers K` (default `0`): `SO_REUSEPORT` UDP listener workers (`0` = auto-match GHC capabilities).
 - `--min-pps P` (default `1000.0`): Pass/fail sustained throughput threshold in packets per second.
+- `--json`: Emit machine-readable JSON output (throughput, percentiles, and 7-bucket latency histogram).
 
 ### Measuring Peak Throughput (pps)
 
-To measure the maximum sustained packet rate on a machine, build with `-O2`, invoke the compiled binary directly (avoiding `cabal run` overhead), use a large `-n` (`50000`–`100000`) to amortize warmup, and sweep `-c` with GHC RTS tuning (`-N` and a larger nursery `-A64m`):
+To measure the maximum sustained packet rate on a machine directly, invoke the compiled binary with `proto_dict_datadir` set and GHC RTS nursery tuning (`+RTS -N -A32m -qb0 -RTS`), or simply run `./scripts/benchmark.sh --native`:
 
 ```bash
-cabal build exe:airdash-bench -O2
-BENCH=$(cabal list-bin exe:airdash-bench -O2)
+cabal build exe:airdash-bench
+BENCH=$(cabal list-bin exe:airdash-bench)
 
-# Single-upstream ceiling, sweeping concurrency
-for c in 64 128 256 512; do
+for c in 64 128 256; do
   echo "=== concurrency=$c ==="
-  "$BENCH" -n 50000 -c "$c" -f 1 --min-pps 0 +RTS -N -A64m -RTS
+  proto_dict_datadir="$PWD/packages/proto-dict" "$BENCH" \
+    -w acct-ingest -n 20000 -c "$c" --udp-workers 0 --min-pps 0 \
+    +RTS -N -A32m -qb0 -RTS
 done
 ```
 
 Platform & methodology notes:
-- **Apple Silicon (macOS):** `+RTS -N` schedules across both performance and efficiency cores, which can increase GC synchronization latency. Pinning `-N` to the performance core count (`sysctl -n hw.perflevel0.physicalcpu`) often yields higher pps, e.g. `+RTS -N8 -A64m -qn4 -RTS`.
-- **Single-process loopback caveat:** `airdash-bench` runs the client workers, the `airdash` proxy, and the mock upstream(s) in the same Haskell process over loopback (`127.0.0.1`), so they share CPU and GC. Standalone proxy throughput is higher than what `airdash-bench` reports; for an isolated measurement, run `airdash` in its own process (`+RTS -N<cores> -A64m -RTS`) and drive it from an external load generator (e.g. FreeRADIUS `radperf` or a separate host).
-- **Loopback UDP buffers:** Very high concurrency (`-c 512+`) can trigger UDP receive buffer drops (appearing as timeouts) on hosts with small default socket buffers (e.g. macOS `sysctl net.inet.udp.recvspace`).
+- **Apple Silicon (macOS):** Docker Desktop VMs typically expose fewer vCPUs than the Mac's real cores; use `./scripts/benchmark.sh --native` for bare-metal numbers. Pinning `-N` to the performance core count (`sysctl -n hw.perflevel0.physicalcpu`) via `--rts "-N8 -A32m -qb0"` often reduces GC synchronization latency.
+- **Single-process loopback caveat:** `airdash-bench` runs the client workers, the `airdash` server, and any mock upstream(s) in the same process over loopback (`127.0.0.1`), so they share CPU and GC. Dedicated-host throughput is higher than co-located loopback numbers; for an isolated measurement, run `airdash-server` in its own process (`+RTS -N -A32m -qb0 -I0 -RTS`) and drive it from an external load generator.
+- **Loopback UDP buffers:** Very high concurrency (`-c 512+`) can trigger UDP receive buffer drops on hosts with small default socket buffers (see Linux `net.core.rmem_max` / macOS `net.inet.udp.recvspace`).
 
 ---
 

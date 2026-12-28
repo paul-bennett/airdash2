@@ -15,6 +15,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Phase 6 — Local EAP Identity Server (100% pure Haskell, zero new C-FFI dependencies):**
   - Local MS-CHAPv1 (RFC 2433), MS-CHAPv2 (RFC 2759), NT-hash (`nt-hash:<32-hex>`, `{NT}<32-hex>`), and RFC 3079 MPPE key derivation (`MS-MPPE-Send-Key`/`MS-MPPE-Recv-Key` with `encrypt=2`) in `Network.Radius'.MSCHAP` and `Airdash.Policy.authenticateLocally` (`#10`).
   - Local RFC 3748 / RFC 3579 EAP termination state machine (`Airdash.EAP.Types`, `Airdash.EAP.PWD`, `Airdash.EAP.Server`, `type: eap` route action) supporting **EAP-TLS** (RFC 5216 TLS 1.2 & RFC 9190 TLS 1.3 via in-memory `Network.TLS` + `getTLSExporter`), **EAP-TTLSv0** (RFC 5281 inner Diameter PAP/CHAP/MS-CHAPv2), **PEAPv0 / EAP-MSCHAPv2**, **EAP-PWD** (RFC 5931 Group 19 NIST P-256), and EAP-NAK method negotiation (`#9`).
+- **Hardware Benchmarking UX:**
+  - One-command cross-platform benchmark script (`scripts/benchmark.sh`) for macOS and Linux supporting Docker (`Dockerfile` `bench` target stage) and `--native` runs, concurrency scaling sweeps, peak packet rate reporting, 7-bucket ASCII latency histograms, `--json` output in `airdash-bench`, and `--markdown` summaries.
 
 ## [0.1.0] - 2026-12-26
 
