@@ -11,7 +11,7 @@ flowchart LR
     P3["Phase 3: Carrier Acct & Dynamic Auth ✓"]
     P4["Phase 4: Roaming, Hardening & v0.1.0 ✓"]
     P5["Phase 5: Enterprise Identity & Scale-Out ✓"]
-    P6["Phase 6: Local EAP IdP - Optional (#9, #10)"]
+    P6["Phase 6: Local EAP IdP ✓"]
 
     P1 --> P2 --> P3 --> P4
     P4 --> P5
@@ -20,7 +20,7 @@ flowchart LR
 
 ---
 
-## Completed Phases (Phases 1–5)
+## Completed Phases (Phases 1–6)
 
 ### [Phase 1 — Production Proxy & Observability](https://github.com/paul-bennett/airdash2/milestone/1) *(Completed — 12/12 closed)*
 
@@ -90,14 +90,14 @@ flowchart LR
 
 ---
 
-## [Phase 6 — Local EAP Identity Server (Optional)](https://github.com/paul-bennett/airdash2/milestone/7)
+### [Phase 6 — Local EAP Identity Server (Optional)](https://github.com/paul-bennett/airdash2/milestone/7) *(Completed — 2/2 closed)*
 
-*High implementation and maintenance cost — only pursue if Airdash is intended to replace FreeRADIUS/ISE as a standalone 802.1X EAP IdP rather than focusing on proxying, RadSec gatewaying, and PAP/CHAP/REST end-server authentication.*
+*Delivered 100% pure-Haskell standalone 802.1X EAP termination (EAP-TLS 1.2/1.3, EAP-TTLS, PEAPv0, EAP-PWD) and local MS-CHAPv1/v2 + MPPE key derivation.*
 
 | Issue | Scope | Notes |
 |---|---|---|
-| [#9](https://github.com/paul-bennett/airdash2/issues/9) | Local EAP termination (RFC 9190 EAP-TLS 1.3, RFC 9930 TEAP v1, EAP-TTLS, PEAP) | Significant state-machine & TLS-tunneling complexity; prioritize EAP-TLS 1.3 & TEAP v1 if built. |
-| [#10](https://github.com/paul-bennett/airdash2/issues/10) | Local MS-CHAPv2 authentication & MPPE key derivation | Only worthwhile as an inner method for `#9` (PEAP/TTLS). **Skip MS-CHAPv1** (cryptographically broken). |
+| [#9](https://github.com/paul-bennett/airdash2/issues/9) | Local EAP termination (RFC 5216/9190 EAP-TLS 1.2/1.3, RFC 5281 EAP-TTLS, PEAPv0/EAP-MSCHAPv2, RFC 5931 EAP-PWD) | Pure-Haskell in-memory `Network.TLS` + `getTLSExporter` + Group 19 P-256 EAP-PWD (`Airdash.EAP.*`, `type: eap`). |
+| [#10](https://github.com/paul-bennett/airdash2/issues/10) | Local MS-CHAPv1 & MS-CHAPv2 authentication and RFC 3079 MPPE key derivation | `Network.Radius'.MSCHAP` + `Airdash.Policy.authenticateLocally` supporting cleartext & `nt-hash:` credentials. |
 
 ---
 

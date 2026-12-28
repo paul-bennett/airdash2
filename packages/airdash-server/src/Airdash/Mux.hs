@@ -24,6 +24,7 @@ module Airdash.Mux
   , setMuxSpoolAccounting
   , setMuxAttrFilters
   , setMuxDiscoverForward
+  , setMuxEapHandler
   , executeMux
   , runPolicyIO
   , runPolicyIOWith
@@ -65,6 +66,7 @@ import Network.Radius'.Wire
   )
 import Text.Printf (printf)
 import Airdash.Auth.Backend (AuthBackendDriver (..), BackendRegistry, withBackend)
+import Airdash.EAP.Types (EapConfig)
 import Airdash.Mux.ChallengePin (ChallengePinCache, insertChallengePinForClient, lookupChallengePinForClient)
 import Airdash.Policy
 import Airdash.Retransmit (RetransmitPolicy (..), applyAcctDelayTime)
@@ -228,6 +230,8 @@ data MuxRuntime = MuxRuntime
   -- ^ Active named 't:AttrFilterProfile' map for upstream request\/reply attribute filtering (#144).
   , mrDiscoverForward :: !(TVar (Dictionary -> Text -> [Text] -> RequestContext -> Packet -> IO (Either Text Packet)))
   -- ^ Callback executing RFC 7585 dynamic peer discovery and RadSec forwarding.
+  , mrEapHandler :: !(TVar (Dictionary -> EapConfig -> RequestContext -> Packet -> IO PacketDecision))
+  -- ^ Callback executing local RFC 3748 \/ RFC 3579 EAP termination (#9).
   }
 
 -- | Construct a 't:MuxRuntime' with a fresh random instance tag and default security settings.
@@ -247,6 +251,7 @@ newMuxRuntime poolMgr health pinCache tel = do
   spoolVar <- newTVarIO (\_ _ -> pure (Left "Durable accounting WAL (detail_wal) is not enabled"))
   filtersVar <- newTVarIO Map.empty
   discoverVar <- newTVarIO (\_ _ _ _ _ -> pure (Left "RFC 7585 dynamic peer discovery (dynamic_discovery) is not enabled"))
+  eapVar <- newTVarIO (\_ _ _ _ -> pure (DecisionReject [RawAvp 18 "Local EAP termination is not initialized"]))
   pure
     MuxRuntime
       { mrPoolMgr = poolMgr
@@ -261,6 +266,7 @@ newMuxRuntime poolMgr health pinCache tel = do
       , mrSpoolAccounting = spoolVar
       , mrAttrFilters = filtersVar
       , mrDiscoverForward = discoverVar
+      , mrEapHandler = eapVar
       }
 
 -- | Atomically update the active 't:SecurityConfig' used during response realization and upstream checks.
@@ -281,6 +287,10 @@ setMuxAttrFilters mr fs = atomically (writeTVar (mrAttrFilters mr) fs)
 -- | Atomically install the RFC 7585 dynamic peer discovery forwarding callback.
 setMuxDiscoverForward :: MuxRuntime -> (Dictionary -> Text -> [Text] -> RequestContext -> Packet -> IO (Either Text Packet)) -> IO ()
 setMuxDiscoverForward mr fn = atomically (writeTVar (mrDiscoverForward mr) fn)
+
+-- | Atomically install the local EAP termination callback (#9).
+setMuxEapHandler :: MuxRuntime -> (Dictionary -> EapConfig -> RequestContext -> Packet -> IO PacketDecision) -> IO ()
+setMuxEapHandler mr fn = atomically (writeTVar (mrEapHandler mr) fn)
 
 -- | Interpret a standard 'Policy' action (@RadiusM NoExt a@) against live Airdash services.
 runPolicyIO ::
@@ -334,6 +344,10 @@ runPolicyIOWith runExt dict upMap mr backendReg ctx spanCtx attrsVar = go
         DiscoverForward realm svcs dpPkt -> do
           discFn <- readTVarIO (mrDiscoverForward mr)
           res <- discFn dict realm svcs ctx dpPkt
+          go (k res)
+        TerminateEap ecfg epkt -> do
+          eapFn <- readTVarIO (mrEapHandler mr)
+          res <- eapFn dict ecfg ctx epkt
           go (k res)
         LookupUser bid uname -> do
           res <- runBackendOp bid "lookup_user" (\drv -> abdLookupUser drv uname)

@@ -89,6 +89,7 @@ import Airdash.Auth.Backend
 import Airdash.Auth.LDAP (LdapBackendConfig (..), newLdapAuthBackend)
 import Airdash.Auth.Postgres (PostgresBackendConfig (..), newPostgresAuthBackend)
 import Airdash.Cluster.State (ClusterConfig (..), defaultClusterConfig)
+import Airdash.EAP.Types (EapConfig (..))
 import Airdash.Pipeline
 import Airdash.Policy (Policy, WeightedTarget (..), defaultHashAttrs)
 import Airdash.Telemetry.Prometheus (parseListenHostPort)
@@ -449,6 +450,7 @@ data RouteActionConfig
   | ActionDynAuthProxy !DynAuthProxyActionConfig
   | ActionAcctSpool !TargetId !AcctSpoolMode !Bool
   | ActionDynamicDiscovery ![Text] !Bool
+  | ActionEap !EapConfig
   deriving stock (Eq, Show)
 
 instance FromJSON RouteActionConfig where
@@ -524,6 +526,7 @@ instance FromJSON RouteActionConfig where
         ActionDynamicDiscovery
           <$> o .:? "services" .!= []
           <*> o .:? "strip_decoration" .!= False
+      "eap" -> ActionEap <$> parseJSON (Object o)
       other -> fail ("Unknown route action type: " <> T.unpack other)
 
 -- | Named YAML route entry pairing match criteria, pre-action transforms, and a route action.
@@ -1213,6 +1216,12 @@ validateConfig cfg = do
           | not (ddcEnabled (cfgDynamicDiscovery cfg)) ->
               Left ("Route " <> rcName route <> " uses dynamic_discovery but dynamic_discovery.enabled is false")
           | otherwise -> Right ()
+        ActionEap ecfg ->
+          case ecBackend ecfg of
+            Just bid
+              | bid `notElem` knownBackends ->
+                  Left ("Route " <> rcName route <> " eap references unknown backend: " <> unBackendId bid)
+            _ -> Right ()
 
     validateNoPlaintextFallback rName targetIds
       | not (secForbidPlaintextFallback (cfgSecurity cfg)) = Right ()
@@ -1577,6 +1586,7 @@ toRouteAction (ActionDynAuthProxy dapac) =
     (dapacAddProxyState dapac)
 toRouteAction (ActionAcctSpool tid mode addPs) = RouteAcctSpool tid mode addPs
 toRouteAction (ActionDynamicDiscovery svcs stripDec) = RouteDynamicDiscovery svcs stripDec
+toRouteAction (ActionEap ecfg) = RouteEap ecfg
 
 -- Atomic TVar hot-reload ConfigStore
 
