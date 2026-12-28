@@ -48,7 +48,30 @@ This document records reproducible throughput, tail-latency, and GHC runtime (RT
 
 ---
 
-## Running `airdash-bench` Locally
+## One-Command Hardware Benchmark Script (macOS & Linux)
+
+Run [`scripts/benchmark.sh`](../scripts/benchmark.sh) to benchmark Airdash on your own hardware using Docker (zero Haskell setup required) or a native GHC/Cabal build:
+
+```bash
+# Default (Docker — builds lightweight `bench` stage and runs full suite + concurrency sweep)
+./scripts/benchmark.sh
+
+# Fast 5,000-packet smoke benchmark
+./scripts/benchmark.sh --quick
+
+# Bare-metal native build (recommended on macOS if GHC/Cabal is installed to avoid Docker VM vCPU caps)
+./scripts/benchmark.sh --native --markdown
+```
+
+The script automatically detects and prints your hardware profile (Host OS, Arch, CPU model, visible container vs. host vCPUs/RAM), runs a warm-up, executes all four workloads plus a concurrency scaling sweep (`c=64, 128, 256`), and prints:
+- **Maximum Packet Rate Attained** (headline peak pps + workload/concurrency)
+- **Full Latency Percentiles** (`min`, `p50`, `p90`, `p95`, `p99`, `p99.9`, `max`)
+- **7-Bucket ASCII Latency Distribution Histograms** (`<1ms` through `>=50ms`)
+- Optional copy-pasteable Markdown summary (`--markdown`)
+
+---
+
+## Running `airdash-bench` Directly
 
 ```bash
 # Build the benchmark executable

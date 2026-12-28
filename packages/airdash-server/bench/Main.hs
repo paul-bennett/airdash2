@@ -6,7 +6,7 @@ import Control.Concurrent (getNumCapabilities)
 import Control.Concurrent.Async (Async, async, cancel, mapConcurrently)
 import Control.Exception (SomeException, bracket, catch)
 import Data.ByteString qualified as BS
-import Data.List (sort)
+import Data.List (intercalate, sort)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -54,6 +54,7 @@ data BenchOpts = BenchOpts
   , boFanout :: !Int
   , boUdpWorkers :: !Int
   , boMinPps :: !Double
+  , boJson :: !Bool
   }
 
 benchParser :: Parser BenchOpts
@@ -72,6 +73,22 @@ benchParser =
     <*> option auto (long "fanout" <> short 'f' <> value 2 <> showDefault <> help "Upstream targets per request (used by mux-fanout)")
     <*> option auto (long "udp-workers" <> value 0 <> showDefault <> help "SO_REUSEPORT UDP listener workers (0 = auto-match GHC capabilities)")
     <*> option auto (long "min-pps" <> value 1000.0 <> showDefault <> help "Minimum required sustained pps threshold")
+    <*> switch (long "json" <> help "Emit machine-readable JSON summary on stdout")
+
+-- | Latency histogram bucket definitions in milliseconds.
+latencyBuckets :: [(String, Double, Double)]
+latencyBuckets =
+  [ ("<1ms", 0.0, 1.0)
+  , ("1-2ms", 1.0, 2.0)
+  , ("2-5ms", 2.0, 5.0)
+  , ("5-10ms", 5.0, 10.0)
+  , ("10-25ms", 10.0, 25.0)
+  , ("25-50ms", 25.0, 50.0)
+  , (">=50ms", 50.0, 1e12)
+  ]
+
+countBucket :: [Double] -> Double -> Double -> Int
+countBucket xs lo hi = length [x | x <- xs, x >= lo && x < hi]
 
 main :: IO ()
 main = do
@@ -189,17 +206,20 @@ main = do
         perWorker = max 1 (boPackets opts `div` conc)
         actualTotal = perWorker * conc
 
-    putStrLn
-      ( printf
-          "Airdash Benchmark [%s]: %d packets, %d client workers, fanout=%d, caps=%d, udp_workers=%d (UDP :%d)"
-          (workloadLabel workload)
-          actualTotal
-          conc
-          fanoutN
-          caps
-          effUdpWorkers
-          proxyPort
-      )
+    if boJson opts
+      then pure ()
+      else
+        putStrLn
+          ( printf
+              "Airdash Benchmark [%s]: %d packets, %d client workers, fanout=%d, caps=%d, udp_workers=%d (UDP :%d)"
+              (workloadLabel workload)
+              actualTotal
+              conc
+              fanoutN
+              caps
+              effUdpWorkers
+              proxyPort
+          )
 
     t0 <- getMonotonicTimeNSec
     latLists <- mapConcurrently (\wid -> runWorker workload dict proxyPort clientSecret wid perWorker) [0 .. conc - 1]
@@ -211,29 +231,79 @@ main = do
         completed = length allLats
         elapsedSec = fromIntegral (t1 - t0) / 1_000_000_000.0 :: Double
         pps = fromIntegral completed / elapsedSec
+        upstreamPps = if fanoutN > 0 then pps * fromIntegral fanoutN else 0.0
         pct p =
           if null allLats
             then 0.0
             else allLats !! min (completed - 1) (floor (fromIntegral completed * p :: Double))
+        minLat = case allLats of (x : _) -> x; [] -> 0.0
+        maxLat = if null allLats then 0.0 else allLats !! (completed - 1)
+        meanLat = if completed == 0 then 0.0 else sum allLats / fromIntegral completed
+        buckets = [(lbl, countBucket allLats lo hi) | (lbl, lo, hi) <- latencyBuckets]
+        passed = completed == actualTotal && pps >= boMinPps opts
 
-    putStrLn (printf "Completed:  %d / %d requests in %.3fs" completed actualTotal elapsedSec)
-    if fanoutN > 0
-      then putStrLn (printf "Throughput: %.1f pps (effective upstream fan-out: %.1f pps)" pps (pps * fromIntegral fanoutN))
-      else putStrLn (printf "Throughput: %.1f pps" pps)
-    putStrLn
-      ( printf
-          "Latency:    p50=%.2fms  p95=%.2fms  p99=%.2fms  p99.9=%.2fms"
-          (pct 0.50)
-          (pct 0.95)
-          (pct 0.99)
-          (pct 0.999)
-      )
-
-    if completed == actualTotal && pps >= boMinPps opts
-      then putStrLn (printf "PASS: Sustained %.1f pps >= %.0f pps target." pps (boMinPps opts))
+    if boJson opts
+      then do
+        let bucketJson =
+              intercalate
+                ","
+                [ printf "{\"bucket\":\"%s\",\"count\":%d}" lbl cnt
+                | (lbl, cnt) <- buckets
+                ]
+        putStrLn $
+          printf
+            "{\"workload\":\"%s\",\"completed\":%d,\"total\":%d,\"concurrency\":%d,\"fanout\":%d,\"caps\":%d,\"udp_workers\":%d,\"elapsed_sec\":%.4f,\"pps\":%.2f,\"upstream_pps\":%.2f,\"latency_ms\":{\"min\":%.3f,\"mean\":%.3f,\"p50\":%.3f,\"p90\":%.3f,\"p95\":%.3f,\"p99\":%.3f,\"p999\":%.3f,\"max\":%.3f},\"histogram\":[%s],\"passed\":%s}"
+            (workloadLabel workload)
+            completed
+            actualTotal
+            conc
+            fanoutN
+            caps
+            effUdpWorkers
+            elapsedSec
+            pps
+            upstreamPps
+            minLat
+            meanLat
+            (pct 0.50)
+            (pct 0.90)
+            (pct 0.95)
+            (pct 0.99)
+            (pct 0.999)
+            maxLat
+            bucketJson
+            (if passed then "true" :: String else "false")
+        if passed then pure () else exitFailure
       else do
-        putStrLn (printf "FAIL: Completed %d/%d, throughput %.1f pps < %.0f pps target." completed actualTotal pps (boMinPps opts))
-        exitFailure
+        putStrLn (printf "Completed:  %d / %d requests in %.3fs" completed actualTotal elapsedSec)
+        if fanoutN > 0
+          then putStrLn (printf "Throughput: %.1f pps (effective upstream fan-out: %.1f pps)" pps upstreamPps)
+          else putStrLn (printf "Throughput: %.1f pps" pps)
+        putStrLn
+          ( printf
+              "Latency:    min=%.2fms  p50=%.2fms  p90=%.2fms  p95=%.2fms  p99=%.2fms  p99.9=%.2fms  max=%.2fms"
+              minLat
+              (pct 0.50)
+              (pct 0.90)
+              (pct 0.95)
+              (pct 0.99)
+              (pct 0.999)
+              maxLat
+          )
+        putStrLn "Distribution:"
+        mapM_
+          ( \(lbl, cnt) -> do
+              let ratio = if completed == 0 then 0.0 else fromIntegral cnt / fromIntegral completed :: Double
+                  barLen = round (ratio * 30.0) :: Int
+                  bar = replicate barLen '#'
+              putStrLn (printf "  %-7s | %-30s %5.1f%% (%d)" lbl bar (ratio * 100.0) cnt)
+          )
+          buckets
+        if passed
+          then putStrLn (printf "PASS: Sustained %.1f pps >= %.0f pps target." pps (boMinPps opts))
+          else do
+            putStrLn (printf "FAIL: Completed %d/%d, throughput %.1f pps < %.0f pps target." completed actualTotal pps (boMinPps opts))
+            exitFailure
 
 runWorker :: Workload -> Dictionary -> Int -> SharedSecret -> Int -> Int -> IO [Double]
 runWorker workload dict proxyPort secret wid count = do
