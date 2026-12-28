@@ -10,3 +10,4 @@ cabal.project.local*
 *.eventlog
 .DS_Store
 *~
+book/book/

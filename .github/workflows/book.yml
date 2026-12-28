@@ -1,0 +1,38 @@
+name: Build Airdash Book
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "book/**"
+      - ".github/workflows/book.yml"
+  pull_request:
+    paths:
+      - "book/**"
+      - ".github/workflows/book.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-book:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install mdBook
+        uses: peaceiris/actions-mdbook@v2
+        with:
+          mdbook-version: "0.4.43"
+
+      - name: Build book
+        run: mdbook build book
+
+      - name: Upload built book artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: airdash-book-html
+          path: book/book
+          retention-days: 14

@@ -71,6 +71,7 @@ cabal run exe:airdash-ctl -- -u http://127.0.0.1:9091 status
 
 ## Documentation
 
+- [The Airdash Book](book/README.md) — Comprehensive `mdBook` guide covering modern RADIUS, multiplexing, RadSec/RADIUS 1.1, local 802.1X EAP, pure-Haskell LDAP/PostgreSQL, clustering, benchmarking, and Haskell extensibility (`mdbook serve book`).
 - [Operations Guide](docs/operations-guide.md) — Production operation of `airdash-server` (`systemd`, signals, Admin API, sessions/CoA, Prometheus), `airdash-client`, and `airdash-ctl`, plus day-2 runbooks.
 - [Migration Guide](docs/migration-guide.md) — Side-by-side FreeRADIUS and `radsecproxy` configuration mappings plus a zero-risk traffic-shadowing canary cutover recipe.
 - [Local Full-Feature Demo](demo/README.md) — One-command macOS/Linux demo with UDP/TCP/RadSec fan-out, local auth, client walkthrough, and pre-built Grafana metrics/logs/traces dashboard.

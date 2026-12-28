@@ -1,0 +1,34 @@
+[book]
+title = "The Airdash Book"
+authors = ["Paul Bennett"]
+language = "en"
+src = "src"
+description = "The comprehensive guide to operating, securing, benchmarking, and extending Airdash — the 100% pure-Haskell multiplexing RADIUS server and RadSec gateway."
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[output.html]
+default-theme = "navy"
+preferred-dark-theme = "navy"
+git-repository-url = "https://github.com/paul-bennett/airdash2"
+git-repository-icon = "fa-github"
+edit-url-template = "https://github.com/paul-bennett/airdash2/edit/main/book/{path}"
+site-url = "/airdash2/"
+no-section-label = false
+
+[output.html.fold]
+enable = true
+level = 1
+
+[output.html.search]
+enable = true
+limit-results = 30
+teaser-word-count = 30
+use-boolean-and = true
+boost-title = 2
+boost-hierarchy = 1
+boost-paragraph = 1
+expand = true
+heading-split-level = 3
