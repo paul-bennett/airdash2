@@ -138,6 +138,14 @@ import Airdash.Admin
 import Airdash.Auth.Backend
 import Airdash.Client (ClientExchangeResult (..), ClientTarget (..), buildClientRequestWithMaxLen, sendClientRequest)
 import Airdash.Config
+import Airdash.EAP.Server
+  ( EapSessionStore
+  , EapStepOutcome (..)
+  , closeEapSessionStore
+  , handleEapPacket
+  , newEapSessionStore
+  , sweepEapSessions
+  )
 import Airdash.Mux
 import Airdash.Mux.ChallengePin
 import Airdash.Mux.Dedup
@@ -231,6 +239,7 @@ data AirdashServer = AirdashServer
   { srvConfigStore :: !ConfigStore
   , srvClientStore :: !ClientStore
   , srvCluster :: !ClusterStateStore
+  , srvEapStore :: !EapSessionStore
   , srvDedup :: !DedupCache
   , srvCoaDedup :: !DedupCache
   , srvChallengePin :: !ChallengePinCache
@@ -719,6 +728,13 @@ startServerWithDict dict cfg mCustomPolicy runner =
                 setMuxSecurity muxRt (cfgSecurity cfg)
                 setMuxClients muxRt (cfgClients cfg)
                 setMuxAttrFilters muxRt (cfgAttrFilters cfg)
+                eapStore <- newEapSessionStore
+                setMuxEapHandler muxRt $ \d ecfg c p -> do
+                  outcome <- handleEapPacket d eapStore backendReg ecfg c p
+                  pure $ case outcome of
+                    EapStepChallenge avps -> DecisionRespond (Packet AccessChallenge (pktId p) (pktAuthenticator p) avps)
+                    EapStepAccept avps -> DecisionAccept avps
+                    EapStepReject avps -> DecisionReject avps
 
                 inFlightVar <- newShardedCounter
                 udpInFlightVar <- newShardedCounter
@@ -762,7 +778,7 @@ startServerWithDict dict cfg mCustomPolicy runner =
                           }
                    in handleRawPacketWithContext store clientStore dedup coaDedup sessionTbl authzStore muxRt backendReg tel inFlightVar trafficCtl runner upLc upPeer Nothing Radius10 (Just (upCtx, Nothing)) raw
                 startNs <- getMonotonicTimeNSec
-                bracketOnError (async (cacheSweeperLoop tel startNs dedup coaDedup pinCache sessionTbl authzStore)) uninterruptibleCancel $ \sweeper -> do
+                bracketOnError (async (cacheSweeperLoop tel startNs dedup coaDedup pinCache sessionTbl authzStore eapStore)) uninterruptibleCancel $ \sweeper -> do
                   eListeners <-
                     startAllListeners
                       store
@@ -799,6 +815,7 @@ startServerWithDict dict cfg mCustomPolicy runner =
                               { srvConfigStore = store
                               , srvClientStore = clientStore
                               , srvCluster = clusterStore
+                              , srvEapStore = eapStore
                               , srvDedup = dedup
                               , srvCoaDedup = coaDedup
                               , srvChallengePin = pinCache
@@ -1119,6 +1136,7 @@ stopServerWithTimeout drainMs srv = do
     maybe (pure ()) closeDetailWal (srvDetailWal srv)
     maybe (pure ()) stopDynamicPeerManager (srvDiscovery srv)
     cssClose (srvCluster srv) `catchSync` (\_ -> pure ())
+    closeEapSessionStore (srvEapStore srv) `catchSync` (\_ -> pure ())
     uninterruptibleCancel (srvSweeper srv)
     mapM_ uninterruptibleCancel (srvStreamWorkers srv)
     mapM_ closeQuietly (srvUdpSockets srv)
@@ -1289,8 +1307,8 @@ emitRuntimeGauges tel startNs dedup pinCache sessionTbl authzStore = do
   recordGauge tel "airdash.cache.entries" (fromIntegral aCount) [("cache", "authorize_only")]
   recordGauge tel "airdash.server.uptime_seconds" upSec []
 
-cacheSweeperLoop :: TelemetryHandle -> Word64 -> DedupCache -> DedupCache -> ChallengePinCache -> SessionTable -> AuthorizeOnlyStore -> IO ()
-cacheSweeperLoop tel startNs dedup coaDedup pinCache sessionTbl authzStore = go
+cacheSweeperLoop :: TelemetryHandle -> Word64 -> DedupCache -> DedupCache -> ChallengePinCache -> SessionTable -> AuthorizeOnlyStore -> EapSessionStore -> IO ()
+cacheSweeperLoop tel startNs dedup coaDedup pinCache sessionTbl authzStore eapStore = go
   where
     go = do
       threadDelay 5_000_000
@@ -1299,6 +1317,8 @@ cacheSweeperLoop tel startNs dedup coaDedup pinCache sessionTbl authzStore = go
       _ <- sweepChallengePinCache pinCache `catchSync` (\_ -> pure 0)
       _ <- sweepSessionTable sessionTbl `catchSync` (\_ -> pure 0)
       _ <- sweepAuthorizeOnlyStore authzStore `catchSync` (\_ -> pure 0)
+      nowNs <- getMonotonicTimeNSec
+      _ <- sweepEapSessions eapStore nowNs `catchSync` (\_ -> pure 0)
       emitRuntimeGauges tel startNs dedup pinCache sessionTbl authzStore `catchSync` (\_ -> pure ())
       go
 

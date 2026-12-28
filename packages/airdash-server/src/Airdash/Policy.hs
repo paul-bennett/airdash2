@@ -37,6 +37,8 @@ module Airdash.Policy
   , spoolAccounting
   , discoverAndForward
   , routeDynamicDiscovery
+  , terminateEap
+  , compileReplyAttrMap
   , lookupUser
   , verifyExternal
   , queryAttrs
@@ -113,6 +115,7 @@ import Network.Radius'.NAI (formatNai, naiRoutingRealm, normalizeNai, parseNai, 
 import Network.Radius'.Types
 import Text.Printf (printf)
 import Text.Read (readMaybe)
+import Airdash.EAP.Types (EapConfig)
 import Airdash.Types
 
 -- | Uninhabited extension GADT for standard policies without custom effects.
@@ -146,6 +149,8 @@ data RadiusInstr (ext :: Type -> Type) a where
   -- | RFC 7585 dynamic peer discovery: resolve RadSec peers for a realm via DNS
   -- NAPTR\/SRV and forward the request over mTLS RadSec.
   DiscoverForward :: !Text -> ![Text] -> !Packet -> RadiusInstr ext (Either Text Packet)
+  -- | RFC 3748 \/ RFC 3579 local EAP termination (EAP-TLS, EAP-TTLS, PEAPv0, EAP-PWD).
+  TerminateEap :: !EapConfig -> !Packet -> RadiusInstr ext PacketDecision
   -- Built-in pluggable directory/auth backend instructions (file, REST, SQL, LDAP):
   LookupUser :: !BackendId -> !Text -> RadiusInstr ext (Either Text (Maybe UserRecord))
   VerifyExternal :: !BackendId -> !ExternalAuthCheck -> RadiusInstr ext (Either Text AuthOutcome)
@@ -253,6 +258,10 @@ spoolAccounting tid pkt = liftInstr (SpoolAccounting tid pkt)
 -- the requested NAPTR service tags (empty uses server defaults) and forward @pkt@.
 discoverAndForward :: Text -> [Text] -> Packet -> RadiusM ext (Either Text Packet)
 discoverAndForward realm services pkt = liftInstr (DiscoverForward realm services pkt)
+
+-- | Terminate EAP locally using the configured 't:EapConfig' (EAP-TLS, EAP-TTLS, PEAPv0, or EAP-PWD).
+terminateEap :: EapConfig -> PolicyExt ext
+terminateEap ecfg pkt = liftInstr (TerminateEap ecfg pkt)
 
 -- | Pure RFC 7585 dynamic realm discovery policy combinator.
 -- Extracts the NAI routing realm from @User-Name@, optionally strips multi-hop
@@ -732,6 +741,7 @@ buildExternalCheck dict ver fips secret uname pkt
                           Just (CheckChapChallenge uname (BS.index raw 0) (BS.drop 1 raw) chal)
                         _ -> Nothing
 
+-- | Compile a backend reply attribute map into encoded (and encrypted where required) RADIUS AVPs.
 compileReplyAttrMap :: Dictionary -> RadiusProtocolVersion -> SharedSecret -> Authenticator -> Map Text Text -> [RawAvp]
 compileReplyAttrMap dict ver secret reqAuth m =
   let base = Packet AccessAccept 0 reqAuth []
@@ -884,6 +894,8 @@ runPolicyPureWith runExt env policy pkt = go (peChallengePins env) emptyPureTrac
           go pins tr {ptSpooled = (tid, spPkt) : ptSpooled tr} (k (peSpoolAccounting env tid spPkt))
         DiscoverForward realm svcs dpPkt ->
           go pins tr (k (peDiscoverForward env realm svcs dpPkt))
+        TerminateEap _ _ ->
+          go pins tr (k (DecisionReject [RawAvp 18 "Local EAP termination requires IO runtime"]))
         LookupUser bid u ->
           go pins tr {ptBackendLookups = (bid, u) : ptBackendLookups tr} (k (peLookupUser env bid u))
         VerifyExternal bid chk ->

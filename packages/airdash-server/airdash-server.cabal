@@ -36,6 +36,9 @@ library
         Airdash.Auth.Backend
         Airdash.Auth.LDAP
         Airdash.Auth.Postgres
+        Airdash.EAP.Types
+        Airdash.EAP.PWD
+        Airdash.EAP.Server
         Airdash.Telemetry
         Airdash.Telemetry.Types
         Airdash.Telemetry.OTLP

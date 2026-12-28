@@ -57,6 +57,7 @@ import Network.Radius'.NAI (formatNai, naiRoutingRealm, normalizeNai, parseNai, 
 import Network.Radius'.Types
 import Text.Read (readMaybe)
 import Airdash.AttrFilter
+import Airdash.EAP.Types (EapConfig)
 import Airdash.Policy
 import Airdash.Types
 
@@ -133,6 +134,8 @@ data RouteAction
   | RouteDynamicDiscovery
       ![Text] -- ^ optional NAPTR service tags override (empty uses server defaults)
       !Bool -- ^ strip NAI decoration before forwarding
+  | RouteEap !EapConfig
+      -- ^ RFC 3748 \/ RFC 3579 local EAP termination (EAP-TLS, EAP-TTLS, PEAPv0, EAP-PWD)
   deriving stock (Show)
 
 -- | Named declarative routing rule pairing a 'Predicate', pre-action
@@ -529,3 +532,5 @@ compileRoutesWithFilters filterProfiles routes pkt0 = do
                             pure (DecisionDrop err)
             RouteDynamicDiscovery services stripDec ->
               routeDynamicDiscovery services stripDec transformed
+            RouteEap ecfg ->
+              terminateEap ecfg transformed

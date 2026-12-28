@@ -22,7 +22,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Time (NominalDiffTime, UTCTime (..), addUTCTime, fromGregorian, getCurrentTime)
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
-import Data.Word (Word32)
+import Data.Word (Word32, Word8)
 import Data.X509 qualified as X509
 import GHC.Clock (getMonotonicTimeNSec)
 import Hedgehog
@@ -48,6 +48,9 @@ import Airdash.Accounting.Session
 import Airdash.Auth.Backend
 import Airdash.Auth.LDAP
 import Airdash.Auth.Postgres
+import Airdash.EAP.PWD
+import Airdash.EAP.Server
+import Airdash.EAP.Types
 import Airdash.Client
 import Airdash.ClientStore
 import Airdash.Cluster.Redis
@@ -11903,6 +11906,381 @@ roamingFederationTests dict =
               case getDecryptedAttrs dict (VsaAttr 311 16) cliSec auth3 r3 of
                 Right [(_, plainSend)] -> BS.length plainSend @?= 17
                 other -> assertFailure ("Expected decrypted MS-CHAPv1 MPPE key, got: " <> show other)
+            )
+            `finally` stopServer srv
+    , testCase "Issue #9: EAP wire codecs, TLS-EAP framing, RFC 5931 P-256 EAP-PWD crypto, and Diameter AVPs" $ do
+        -- 1. RFC 3748 EAP encode/decode & RFC 3579 chunking
+        let bigPayload = BS.replicate 600 0x42
+            eapReq = EapPacket EapRequest 7 (Just EapTls) bigPayload
+            enc = encodeEapPacket eapReq
+        decodeEapPacket enc @?= Right eapReq
+        let chunks = chunkEapMessage enc
+        length chunks @?= 3
+        extractEapMessage (Packet AccessChallenge 1 (Authenticator (BS.replicate 16 0)) chunks) @?= Just enc
+
+        -- 2. TLS-EAP flags & length framing
+        let fl = EapTlsFlags True True False 0
+            framed = encodeEapTlsPayload fl (Just 1234) "hello-tls"
+        decodeEapTlsPayload framed @?= Right (fl, Just 1234, "hello-tls")
+
+        -- 3. RFC 5931 EAP-PWD P-256 key agreement symmetry
+        let tok4 = BS.pack [0xAA, 0xBB, 0xCC, 0xDD]
+        pwe <- either (assertFailure . T.unpack) pure (derivePwdElement tok4 "alice@eap.example" "airdash" "pwd-secret-9")
+        let sCommit = pwdGenerateCommit pwe 123456789 987654321
+            pCommit = pwdGenerateCommit pwe 555666777 111222333
+        decodePwdCommit (encodePwdCommit sCommit) @?= Right sCommit
+        kS <- either (assertFailure . T.unpack) pure (pwdComputeSharedKey pwe 123456789 pCommit)
+        kP <- either (assertFailure . T.unpack) pure (pwdComputeSharedKey pwe 555666777 sCommit)
+        kS @?= kP
+        let confS = pwdComputeConfirm kS sCommit pCommit
+            confP = pwdComputeConfirm kP pCommit sCommit
+            msk = derivePwdMsk kS confP confS tok4
+        BS.length msk @?= 64
+
+        -- 4. RFC 5281 Diameter AVP encode/decode with 4-byte padding & vendor flag
+        let dAvps =
+              [ DiameterAvp 1 Nothing "alice@eap.example"
+              , DiameterAvp 2 Nothing "ttls-pw"
+              , DiameterAvp 11 (Just 311) (BS.replicate 16 0x11)
+              ]
+        decodeDiameterAvps (BS.concat (map encodeDiameterAvp dAvps)) @?= Right dAvps
+    , testCase "Issue #9: Live UDP Local EAP termination for EAP-TLS (mTLS), EAP-TTLS (PAP & MS-CHAPv2), PEAPv0 (EAP-MSCHAPv2), and EAP-PWD" $
+        withSystemTempDirectory "airdash-eap9" $ \tmpDir -> do
+          let caKey = tmpDir </> "ca.key"
+              caCert = tmpDir </> "ca.crt"
+              srvKey = tmpDir </> "srv.key"
+              srvCert = tmpDir </> "srv.crt"
+              cliKey = tmpDir </> "cli.key"
+              cliCert = tmpDir </> "cli.crt"
+              srvExt = tmpDir </> "srv.ext"
+              usersYaml = tmpDir </> "users.yaml"
+              cliSec = SharedSecret "eap9-radius-secret"
+          writeFile srvExt "subjectAltName=DNS:localhost,IP:127.0.0.1\n"
+          let cliExt = tmpDir </> "cli.ext"
+          writeFile cliExt "extendedKeyUsage=clientAuth\n"
+          callProcess "openssl" ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", caKey, "-out", caCert, "-days", "1", "-subj", "/CN=Airdash-EAP-CA"]
+          callProcess "openssl" ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", srvKey, "-out", tmpDir </> "srv.csr", "-subj", "/CN=localhost"]
+          callProcess "openssl" ["x509", "-req", "-in", tmpDir </> "srv.csr", "-CA", caCert, "-CAkey", caKey, "-CAcreateserial", "-out", srvCert, "-days", "1", "-extfile", srvExt]
+          callProcess "openssl" ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", cliKey, "-out", tmpDir </> "cli.csr", "-subj", "/CN=eap-client-9"]
+          callProcess "openssl" ["x509", "-req", "-in", tmpDir </> "cli.csr", "-CA", caCert, "-CAkey", caKey, "-CAcreateserial", "-out", cliCert, "-days", "1", "-extfile", cliExt]
+          BS8.writeFile
+            usersYaml
+            ( BS8.unlines
+                [ "users:"
+                , "  alice@eap.example:"
+                , "    password: \"eap-secret-pw\""
+                , "    enabled: true"
+                , "    reply_attrs:"
+                , "      Session-Timeout: \"7200\""
+                ]
+            )
+          let eapTlsCfg =
+                defaultTlsConfig
+                  { tlsCertFile = Just srvCert
+                  , tlsKeyFile = Just srvKey
+                  , tlsCaFile = Just caCert
+                  }
+              eapCfg =
+                defaultEapConfig
+                  { ecDefaultMethod = EapMethodTls
+                  , ecAllowedMethods = [EapMethodTls, EapMethodTtls, EapMethodPeap, EapMethodPwd]
+                  , ecTls = Just eapTlsCfg
+                  , ecBackend = Just (BackendId "eap-users")
+                  , ecRequireClientCert = True
+                  }
+              cfg =
+                AirdashConfig
+                  { cfgDictionaries = []
+                  , cfgListeners = [ListenerConfig "udp-eap" "127.0.0.1" 0 TransportUDP RoleAuth Nothing Nothing Nothing]
+                  , cfgClients = [ClientDef (ClientId "eap-nas") "EAP NAS" "127.0.0.1" cliSec Nothing False Nothing Nothing Nothing]
+                  , cfgUpstreams = []
+                  , cfgBackends = [BackendFile (BackendId "eap-users") usersYaml]
+                  , cfgRoutes =
+                      [ RouteConfig
+                          "local-eap"
+                          (RouteMatchConfig (Just ["access-request"]) Nothing Nothing Nothing [] Map.empty)
+                          []
+                          (ActionEap eapCfg)
+                          Nothing
+                      ]
+                  , cfgDedup = defaultDedupConfig
+                  , cfgStatePin = defaultStatePinConfig
+                  , cfgSecurity = defaultSecurityConfig
+                  , cfgTelemetry = defaultTelemetryConfig {telSampleRatio = 0.0}
+                  , cfgAdmin = Nothing
+                  , cfgSessions = defaultSessionConfig
+                  , cfgDetailWal = defaultDetailWalConfig
+                  , cfgAttrFilters = Map.empty
+                  , cfgDynamicDiscovery = defaultDiscoveryConfig
+                  , cfgCluster = defaultClusterConfig
+                  }
+          eSrv <- runServerFromConfig cfg
+          srv <- either (\e -> assertFailure ("Server start failed: " <> T.unpack e)) pure eSrv
+          ( do
+              let srvPort = serverBoundPorts srv Map.! "udp-eap"
+              seqRef <- newTVarIO (1 :: Int)
+              let sendEapStep :: Text -> Maybe ByteString -> EapPacket -> IO (Packet, Authenticator, Maybe ByteString, EapPacket)
+                  sendEapStep uname mSt eapP = do
+                    seqN <- atomically $ do
+                      n <- readTVar seqRef
+                      writeTVar seqRef (n + 1)
+                      pure n
+                    let auth = Authenticator (putWord32BE (fromIntegral seqN) <> BS.replicate 12 0x99)
+                        avps =
+                          [RawAvp 1 (TE.encodeUtf8 uname)]
+                            <> chunkEapMessage (encodeEapPacket eapP)
+                            <> maybe [] (\s -> [RawAvp 24 s]) mSt
+                        req = finalizeRequest dict cliSec True (Packet AccessRequest (fromIntegral (seqN `mod` 256)) auth avps)
+                        hints = Sock.defaultHints {addrSocketType = Datagram}
+                    addrs <- Sock.getAddrInfo (Just hints) (Just "127.0.0.1") (Just (show srvPort))
+                    case addrs of
+                      [] -> assertFailure "Failed to resolve 127.0.0.1"
+                      (ai : _) ->
+                        bracket (Sock.openSocket ai) Sock.close $ \cSock -> do
+                          Sock.connect cSock (addrAddress ai)
+                          SB.sendAll cSock (encodePacket req)
+                          rawResp <- SB.recv cSock 4096
+                          resp <- either (assertFailure . show) pure (decodePacket rawResp)
+                          let mRespSt =
+                                case getAttrByName dict "State" resp of
+                                  Right (Just (ValOctets st)) -> Just st
+                                  _ -> Nothing
+                          rawEap <- maybe (assertFailure "Missing EAP-Message in response") pure (extractEapMessage resp)
+                          decEap <- either (assertFailure . T.unpack) pure (decodeEapPacket rawEap)
+                          pure (resp, auth, mRespSt, decEap)
+
+                  assertMppe32 :: Packet -> Authenticator -> IO ()
+                  assertMppe32 resp auth = do
+                    case getDecryptedAttrs dict (VsaAttr 311 16) cliSec auth resp of
+                      Right [(_, plainSend)] -> do
+                        BS.length plainSend @?= 33
+                        BS.index plainSend 0 @?= 32
+                      other -> assertFailure ("Expected 32-byte MS-MPPE-Send-Key, got: " <> show other)
+                    case getDecryptedAttrs dict (VsaAttr 311 17) cliSec auth resp of
+                      Right [(_, plainRecv)] -> do
+                        BS.length plainRecv @?= 33
+                        BS.index plainRecv 0 @?= 32
+                      other -> assertFailure ("Expected 32-byte MS-MPPE-Recv-Key, got: " <> show other)
+
+                  -- In-memory TLS supplicant helper for EAP-TLS, EAP-TTLS, and PEAPv0
+                  mkClientTlsTunnel :: Bool -> IO (TLS.Context, TVar (ByteString, Bool), TVar ByteString, TVar (Maybe (Either SomeException ())), Async ())
+                  mkClientTlsTunnel sendCliCert = do
+                    let cliTlsCfg =
+                          defaultTlsConfig
+                            { tlsCertFile = if sendCliCert then Just cliCert else Nothing
+                            , tlsKeyFile = if sendCliCert then Just cliKey else Nothing
+                            , tlsCaFile = Just caCert
+                            , tlsServerName = Just "localhost"
+                            }
+                    cParams <- either (assertFailure . T.unpack) pure =<< buildClientTlsParams "localhost" 443 (Just cliTlsCfg)
+                    inV <- newTVarIO (BS.empty, False)
+                    outV <- newTVarIO BS.empty
+                    doneV <- newTVarIO Nothing
+                    let bk =
+                          TLS.Backend
+                            { TLS.backendFlush = pure ()
+                            , TLS.backendClose = atomically (modifyTVar' inV (\(b, _) -> (b, True)))
+                            , TLS.backendSend = \bs -> atomically (modifyTVar' outV (<> bs))
+                            , TLS.backendRecv = \n ->
+                                atomically $ do
+                                  (b, cl) <- readTVar inV
+                                  if BS.length b >= n
+                                    then do
+                                      let (h, t) = BS.splitAt n b
+                                      writeTVar inV (t, cl)
+                                      pure h
+                                    else if cl then writeTVar inV (BS.empty, True) >> pure b else retry
+                            }
+                    ctx <- TLS.contextNew bk cParams
+                    w <- async $ do
+                      r <- try (TLS.handshake ctx)
+                      atomically (writeTVar doneV (Just r))
+                    pure (ctx, inV, outV, doneV, w)
+
+                  drainCliOut :: TVar ByteString -> TVar (Maybe (Either SomeException ())) -> IO ByteString
+                  drainCliOut outV doneV = do
+                    _ <- timeout 500_000 $
+                      atomically $ do
+                        o <- readTVar outV
+                        d <- readTVar doneV
+                        when (BS.null o && maybe True (const False) d) retry
+                    threadDelay 2000
+                    atomically $ do
+                      o <- readTVar outV
+                      writeTVar outV BS.empty
+                      pure o
+
+                  runTlsHandshakeLoop ::
+                    Text ->
+                    EapType ->
+                    TVar (ByteString, Bool) ->
+                    TVar ByteString ->
+                    TVar (Maybe (Either SomeException ())) ->
+                    Maybe ByteString ->
+                    Word8 ->
+                    IO (Packet, Authenticator, Maybe ByteString, EapPacket)
+                  runTlsHandshakeLoop uname eapTy inV outV doneV initSt initEid = go initSt initEid BS.empty
+                    where
+                      go mSt eid rxBuf = do
+                        cliOut <- drainCliOut outV doneV
+                        let payload = encodeEapTlsPayload (EapTlsFlags False False False 0) Nothing cliOut
+                        (resp, auth, mSt', decEap) <- sendEapStep uname mSt (EapPacket EapResponse eid (Just eapTy) payload)
+                        case pktCode resp of
+                          AccessAccept -> pure (resp, auth, mSt', decEap)
+                          AccessReject -> pure (resp, auth, mSt', decEap)
+                          _ ->
+                            case decodeEapTlsPayload (eapData decEap) of
+                              Left err -> assertFailure ("Bad server TLS-EAP payload: " <> T.unpack err)
+                              Right (fl, _, frag) ->
+                                if etfMoreFragments fl
+                                  then do
+                                    -- Send empty ACK to collect remaining server fragments
+                                    (resp2, auth2, mSt2, decEap2) <- sendEapStep uname mSt' (EapPacket EapResponse (eapId decEap) (Just eapTy) (encodeEapTlsPayload (EapTlsFlags False False False 0) Nothing BS.empty))
+                                    case decodeEapTlsPayload (eapData decEap2) of
+                                      Right (fl2, _, frag2) -> do
+                                        let acc = rxBuf <> frag <> frag2
+                                        if etfMoreFragments fl2
+                                          then collectMore mSt2 (eapId decEap2) acc
+                                          else feedAndContinue mSt2 (eapId decEap2) acc (resp2, auth2, mSt2, decEap2)
+                                      Left err -> assertFailure (T.unpack err)
+                                  else feedAndContinue mSt' (eapId decEap) (rxBuf <> frag) (resp, auth, mSt', decEap)
+                      collectMore mSt eid acc = do
+                        (resp, auth, mSt', decEap) <- sendEapStep uname mSt (EapPacket EapResponse eid (Just eapTy) (encodeEapTlsPayload (EapTlsFlags False False False 0) Nothing BS.empty))
+                        case decodeEapTlsPayload (eapData decEap) of
+                          Right (fl, _, frag) ->
+                            let acc' = acc <> frag
+                             in if etfMoreFragments fl
+                                  then collectMore mSt' (eapId decEap) acc'
+                                  else feedAndContinue mSt' (eapId decEap) acc' (resp, auth, mSt', decEap)
+                          Left err -> assertFailure (T.unpack err)
+                      feedAndContinue mSt eid fullSrvBytes lastTuple = do
+                        when (not (BS.null fullSrvBytes)) $
+                          atomically (modifyTVar' inV (\(b, c) -> (b <> fullSrvBytes, c)))
+                        -- Wait briefly to see if client TLS handshake finished
+                        threadDelay 5000
+                        d <- readTVarIO doneV
+                        case d of
+                          Just (Right ()) -> do
+                            remOut <- atomically $ do
+                              o <- readTVar outV
+                              writeTVar outV BS.empty
+                              pure o
+                            if BS.null remOut
+                              then
+                                if eapTy == EapTls
+                                  then go mSt eid BS.empty
+                                  else pure lastTuple
+                              else do
+                                -- Send client Finished record
+                                let pFin = encodeEapTlsPayload (EapTlsFlags False False False 0) Nothing remOut
+                                (respF, authF, mStF, decF) <- sendEapStep uname mSt (EapPacket EapResponse eid (Just eapTy) pFin)
+                                if eapTy == EapTls && pktCode respF == AccessAccept
+                                  then pure (respF, authF, mStF, decF)
+                                  else pure (respF, authF, mStF, decF)
+                          Just (Left ex) -> assertFailure ("Client TLS handshake failed: " <> show ex)
+                          Nothing -> go mSt eid BS.empty
+
+              -- ============================================================
+              -- 1. EAP-TLS (mTLS) end-to-end over live UDP RADIUS
+              -- ============================================================
+              (r0, _, mSt0, e0) <- sendEapStep "alice@eap.example" Nothing (EapPacket EapResponse 1 (Just EapIdentity) "alice@eap.example")
+              pktCode r0 @?= AccessChallenge
+              eapType e0 @?= Just EapTls
+              bracket (mkClientTlsTunnel True) (\(_, iv, _, _, w) -> atomically (modifyTVar' iv (\(b, _) -> (b, True))) >> cancel w) $ \(_, iv, ov, dv, _) -> do
+                (rFin, authFin, _, eFin) <- runTlsHandshakeLoop "alice@eap.example" EapTls iv ov dv mSt0 (eapId e0)
+                when (pktCode rFin /= AccessAccept) (assertFailure ("EAP-TLS expected AccessAccept, got: " <> show rFin))
+                eapCode eFin @?= EapSuccess
+                assertMppe32 rFin authFin
+
+              -- ============================================================
+              -- 2. EAP-TTLSv0 (inner PAP) via EAP-NAK negotiation
+              -- ============================================================
+              (t0, _, mT0, et0) <- sendEapStep "anonymous@eap.example" Nothing (EapPacket EapResponse 10 (Just EapIdentity) "anonymous@eap.example")
+              pktCode t0 @?= AccessChallenge
+              -- Send EAP-NAK requesting EAP-TTLS (21)
+              (t1, _, mT1, et1) <- sendEapStep "anonymous@eap.example" mT0 (EapPacket EapResponse (eapId et0) (Just EapNak) (BS.singleton 21))
+              pktCode t1 @?= AccessChallenge
+              eapType et1 @?= Just EapTtls
+              bracket (mkClientTlsTunnel False) (\(_, iv, _, _, w) -> atomically (modifyTVar' iv (\(b, _) -> (b, True))) >> cancel w) $ \(cCtx, iv, ov, dv, _) -> do
+                (_, _, mT2, et2) <- runTlsHandshakeLoop "anonymous@eap.example" EapTtls iv ov dv mT1 (eapId et1)
+                -- Send inner Diameter PAP AVPs inside the TLS tunnel
+                let innerAvps = BS.concat [encodeDiameterAvp (DiameterAvp 1 Nothing "alice@eap.example"), encodeDiameterAvp (DiameterAvp 2 Nothing "eap-secret-pw")]
+                TLS.sendData cCtx (BL.fromStrict innerAvps)
+                encInner <- atomically (readTVar ov <* writeTVar ov BS.empty)
+                let pInner = encodeEapTlsPayload (EapTlsFlags False False False 0) Nothing encInner
+                (tFin, authTFin, _, etFin) <- sendEapStep "anonymous@eap.example" mT2 (EapPacket EapResponse (eapId et2) (Just EapTtls) pInner)
+                pktCode tFin @?= AccessAccept
+                eapCode etFin @?= EapSuccess
+                assertMppe32 tFin authTFin
+
+              -- ============================================================
+              -- 3. PEAPv0 (inner EAP-MSCHAPv2) via EAP-NAK negotiation
+              -- ============================================================
+              (p0, _, mP0, ep0) <- sendEapStep "anonymous@eap.example" Nothing (EapPacket EapResponse 20 (Just EapIdentity) "anonymous@eap.example")
+              pktCode p0 @?= AccessChallenge
+              (p1, _, mP1, ep1) <- sendEapStep "anonymous@eap.example" mP0 (EapPacket EapResponse (eapId ep0) (Just EapNak) (BS.singleton 25))
+              pktCode p1 @?= AccessChallenge
+              eapType ep1 @?= Just EapPeap
+              bracket (mkClientTlsTunnel False) (\(_, iv, _, _, w) -> atomically (modifyTVar' iv (\(b, _) -> (b, True))) >> cancel w) $ \(cCtx, iv, ov, dv, _) -> do
+                (_, _, mP2, ep2) <- runTlsHandshakeLoop "anonymous@eap.example" EapPeap iv ov dv mP1 (eapId ep1)
+                -- Server sent inner EAP-MSCHAPv2 Challenge encrypted in ep2
+                Right (_, _, srvInnerEnc) <- pure (decodeEapTlsPayload (eapData ep2))
+                atomically (modifyTVar' iv (\(b, c) -> (b <> srvInnerEnc, c)))
+                innerChalBytes <- TLS.recvData cCtx
+                Right (EapPacket EapRequest innerEid (Just EapMsChapV2) msChalData) <- pure (decodeEapPacket innerChalBytes)
+                let authChal16 = BS.take 16 (BS.drop 5 msChalData)
+                    peerChal16 = BS.pack [0x71 .. 0x80]
+                    ntResp24 = generateNtResponse authChal16 peerChal16 "alice@eap.example" (ntPasswordHash "eap-secret-pw")
+                    unameB = "alice@eap.example"
+                    msRespLen = 4 + 1 + 49 + BS.length unameB
+                    msRespBody = BS.pack [2, innerEid] <> putWord16BE (fromIntegral msRespLen) <> BS.singleton 49 <> peerChal16 <> BS.replicate 8 0x00 <> ntResp24 <> BS.singleton 0 <> unameB
+                    innerRespEap = encodeEapPacket (EapPacket EapResponse innerEid (Just EapMsChapV2) msRespBody)
+                TLS.sendData cCtx (BL.fromStrict innerRespEap)
+                encResp <- atomically (readTVar ov <* writeTVar ov BS.empty)
+                (p3, _, mP3, ep3) <- sendEapStep "anonymous@eap.example" mP2 (EapPacket EapResponse (eapId ep2) (Just EapPeap) (encodeEapTlsPayload (EapTlsFlags False False False 0) Nothing encResp))
+                pktCode p3 @?= AccessChallenge
+                -- Decrypt inner EAP-MSCHAPv2 Success & send Success Ack (OpCode 3)
+                Right (_, _, srvSuccEnc) <- pure (decodeEapTlsPayload (eapData ep3))
+                atomically (modifyTVar' iv (\(b, c) -> (b <> srvSuccEnc, c)))
+                innerSuccBytes <- TLS.recvData cCtx
+                Right (EapPacket EapRequest succEid (Just EapMsChapV2) succData) <- pure (decodeEapPacket innerSuccBytes)
+                BS.index succData 0 @?= 3
+                let ackInner = encodeEapPacket (EapPacket EapResponse succEid (Just EapMsChapV2) (BS.singleton 3))
+                TLS.sendData cCtx (BL.fromStrict ackInner)
+                encAck <- atomically (readTVar ov <* writeTVar ov BS.empty)
+                (pFin, authPFin, _, epFin) <- sendEapStep "anonymous@eap.example" mP3 (EapPacket EapResponse (eapId ep3) (Just EapPeap) (encodeEapTlsPayload (EapTlsFlags False False False 0) Nothing encAck))
+                pktCode pFin @?= AccessAccept
+                eapCode epFin @?= EapSuccess
+                assertMppe32 pFin authPFin
+
+              -- ============================================================
+              -- 4. EAP-PWD (RFC 5931 Group 19 P-256) via EAP-NAK negotiation
+              -- ============================================================
+              (w0, _, mW0, ew0) <- sendEapStep "alice@eap.example" Nothing (EapPacket EapResponse 30 (Just EapIdentity) "alice@eap.example")
+              pktCode w0 @?= AccessChallenge
+              (w1, _, mW1, ew1) <- sendEapStep "alice@eap.example" mW0 (EapPacket EapResponse (eapId ew0) (Just EapNak) (BS.singleton 52))
+              pktCode w1 @?= AccessChallenge
+              eapType ew1 @?= Just EapPwd
+              Right (PwdPayload PwdId idBody) <- pure (decodePwdPayload (eapData ew1))
+              let srvTok4 = BS.take 4 (BS.drop 4 idBody)
+                  srvIdBytes = BS.drop 9 idBody
+                  peerIdBody = pwdGroup19Descriptor <> srvTok4 <> BS.singleton 0x00 <> "alice@eap.example"
+              (w2, _, mW2, ew2) <- sendEapStep "alice@eap.example" mW1 (EapPacket EapResponse (eapId ew1) (Just EapPwd) (encodePwdPayload (PwdPayload PwdId peerIdBody)))
+              pktCode w2 @?= AccessChallenge
+              Right (PwdPayload PwdCommit srvCommitBytes) <- pure (decodePwdPayload (eapData ew2))
+              Right srvCommit <- pure (decodePwdCommit srvCommitBytes)
+              Right pwe <- pure (derivePwdElement srvTok4 "alice@eap.example" srvIdBytes "eap-secret-pw")
+              (pRand, _, peerCommit) <- pwdGenerateCommitIO pwe
+              (w3, _, mW3, ew3) <- sendEapStep "alice@eap.example" mW2 (EapPacket EapResponse (eapId ew2) (Just EapPwd) (encodePwdPayload (PwdPayload PwdCommit (encodePwdCommit peerCommit))))
+              pktCode w3 @?= AccessChallenge
+              Right (PwdPayload PwdConfirm srvConfirm) <- pure (decodePwdPayload (eapData ew3))
+              Right sharedK <- pure (pwdComputeSharedKey pwe pRand srvCommit)
+              srvConfirm @?= pwdComputeConfirm sharedK srvCommit peerCommit
+              let peerConfirm = pwdComputeConfirm sharedK peerCommit srvCommit
+              (wFin, authWFin, _, ewFin) <- sendEapStep "alice@eap.example" mW3 (EapPacket EapResponse (eapId ew3) (Just EapPwd) (encodePwdPayload (PwdPayload PwdConfirm peerConfirm)))
+              pktCode wFin @?= AccessAccept
+              eapCode ewFin @?= EapSuccess
+              assertMppe32 wFin authWFin
             )
             `finally` stopServer srv
     ]
