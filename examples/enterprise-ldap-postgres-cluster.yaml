@@ -1,0 +1,143 @@
+# Example Airdash Enterprise Scale-Out Configuration (Phase 5)
+# Demonstrates:
+#   * Multi-core SO_REUSEPORT UDP listeners (50k+ pps single-node scale)
+#   * Pure-Haskell LDAPv3/LDAPS directory backend (RFC 4511/4514/4515)
+#   * Pure-Haskell PostgreSQL v3 backend (TLS SSLRequest + SCRAM-SHA-256 + Extended Query)
+#   * Multi-node Redis / Valkey RESP3/RESP2 clustering (shared sessions, dedup, state pinning)
+#   * Dynamic Control Plane Admin HTTP/TLS API with runtime NAS client mutations
+#
+# Validate this configuration without starting listeners:
+#   airdash-server --check-config examples/enterprise-ldap-postgres-cluster.yaml
+
+listeners:
+  - name: auth-udp
+    host: 0.0.0.0
+    port: 1812
+    transport: udp
+    role: auth
+  - name: acct-udp
+    host: 0.0.0.0
+    port: 1813
+    transport: udp
+    role: acct
+  - name: coa-udp
+    host: 0.0.0.0
+    port: 3799
+    transport: udp
+    role: coa
+  - name: radsec-tls
+    host: 0.0.0.0
+    port: 2083
+    transport: radsec
+    role: radsec
+    tls:
+      cert_file: /etc/airdash/server.crt
+      key_file: /etc/airdash/server.key
+      ca_file: /etc/airdash/ca.crt
+      require_client_cert: true
+
+# Static bootstrap NAS clients; additional clients can be added, updated, or
+# removed at runtime via the Dynamic Control Plane Admin API / airdash-ctl.
+clients:
+  - id: core-bng
+    name: Core Broadband Network Gateway
+    address: 10.100.0.0/16
+    secret: replace-with-strong-bng-secret
+
+# Native zero-C-FFI LDAPv3/LDAPS and PostgreSQL v3 backends
+backends:
+  - id: corp-ldap
+    type: ldaps
+    host: ldaps.corp.example
+    port: 636
+    use_tls: true
+    bind_dn: cn=airdash-svc,ou=services,dc=corp,dc=example
+    bind_password: replace-with-ldap-bind-secret
+    base_dn: ou=people,dc=corp,dc=example
+    user_attr: uid
+    password_attr: userPassword
+    attr_map:
+      radiusFilterId: Filter-Id
+      radiusSessionTimeout: Session-Timeout
+    timeout_ms: 3000
+    tls:
+      ca_file: /etc/airdash/corp-ca.crt
+
+  - id: subscriber-pg
+    type: postgres
+    host: pg-primary.corp.example
+    port: 5432
+    database: radius_prod
+    user: airdash
+    password: replace-with-pg-scram-secret
+    lookup_query: "SELECT password_hash FROM radius_users WHERE username = $1 AND active = true"
+    attrs_query: "SELECT attr_name, attr_value FROM radius_reply_attrs WHERE username = $1"
+    timeout_ms: 3000
+    tls:
+      ca_file: /etc/airdash/pg-ca.crt
+
+routes:
+  # Enterprise staff authenticated directly via LDAPS bind
+  - name: corp-staff-ldap
+    match:
+      packet_codes: [access-request]
+      realm_suffix: corp.example
+    action:
+      type: authenticate
+      backend: corp-ldap
+      mode: external
+
+  # Broadband / ISP subscribers looked up in PostgreSQL (SCRAM-SHA-256 + Extended Query)
+  - name: isp-subscribers-pg
+    match:
+      packet_codes: [access-request]
+    action:
+      type: authenticate
+      backend: subscriber-pg
+      mode: lookup
+
+  # Acknowledge accounting and record into local + Redis-replicated session table
+  - name: acct-ingest
+    match:
+      packet_codes: [accounting-request]
+    action:
+      type: accept
+
+# Multi-node Redis / Valkey shared state with automatic local STM fallback
+cluster:
+  enabled: true
+  host: valkey.corp.example
+  port: 6379
+  username: airdash
+  password: replace-with-valkey-secret
+  db: 0
+  key_prefix: "airdash:prod:"
+  timeout_ms: 500
+  circuit_cooldown_ms: 5000
+  tls:
+    ca_file: /etc/airdash/corp-ca.crt
+
+# Dynamic Control Plane Admin API (manage clients, sessions, CoA/DM, WAL, reload)
+admin:
+  listen: 127.0.0.1:9443
+  bearer_token_file: /etc/airdash/admin.token
+  allow_client_mutations: true
+  tls:
+    cert_file: /etc/airdash/admin.crt
+    key_file: /etc/airdash/admin.key
+    ca_file: /etc/airdash/admin-ca.crt
+
+security:
+  require_message_authenticator: true
+  limit_proxy_state: true
+  udp_listener_workers: 0  # Auto-size SO_REUSEPORT UDP listeners to CPU capabilities
+
+sessions:
+  enabled: true
+  shards: 16
+  ttl_seconds: 86400
+
+telemetry:
+  service_name: airdash-enterprise
+  otlp_endpoint: http://127.0.0.1:4318
+  sampling_ratio: 0.1

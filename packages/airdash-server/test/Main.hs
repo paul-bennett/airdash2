@@ -11701,6 +11701,126 @@ roamingFederationTests dict =
                   eAttrs @?= Right (Map.fromList [("Session-Timeout", "7200")])
                 )
                 `finally` (cancel pgWorker >> (Sock.close listenSock `catch` (\(_ :: SomeException) -> pure ())))
+          , testCase "PostgreSQL SCRAM-SHA-256: RFC 7677 vector, wire codec, and live mock server handshake" $ do
+              -- 1. RFC 7677 §3 official SCRAM-SHA-256 test vector
+              let cFirstBare = "n=user,r=rOprNGfwEbeRWgbNEkqO"
+                  sFirst = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+                  expectedCFinal =
+                    "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+                  expectedServerSig = "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
+              scramSha256ClientFinal "pencil" cFirstBare sFirst @?= Right (expectedCFinal, expectedServerSig)
+              -- Rejects server nonce that does not extend client nonce
+              case scramSha256ClientFinal "pencil" cFirstBare "r=wrongprefix,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096" of
+                Left _ -> pure ()
+                Right _ -> assertFailure "Expected nonce prefix mismatch rejection"
+              -- 2. Wire decoder coverage for AuthenticationSASL (10), SASLContinue (11), SASLFinal (12)
+              let mkBe32 :: Int -> ByteString
+                  mkBe32 n =
+                    BS.pack
+                      [ fromIntegral ((n `div` 16777216) `mod` 256)
+                      , fromIntegral ((n `div` 65536) `mod` 256)
+                      , fromIntegral ((n `div` 256) `mod` 256)
+                      , fromIntegral (n `mod` 256)
+                      ]
+                  mkBe16 :: Int -> ByteString
+                  mkBe16 n = BS.pack [fromIntegral ((n `div` 256) `mod` 256), fromIntegral (n `mod` 256)]
+                  mkAuthMsg code payload =
+                    let body = mkBe32 code <> payload
+                     in BS.cons 82 (mkBe32 (BS.length body + 4)) <> body
+                  mkErrMsg msg =
+                    let body = "SERROR\0M" <> msg <> "\0\0"
+                     in BS.cons 69 (mkBe32 (BS.length body + 4)) <> body
+                  mkDataRow cols =
+                    let encCol c = mkBe32 (BS.length c) <> c
+                        body = mkBe16 (length cols) <> BS.concat (map encCol cols)
+                     in BS.cons 68 (mkBe32 (BS.length body + 4)) <> body
+                  pgAuthSaslMsg = mkAuthMsg 10 "SCRAM-SHA-256\0SCRAM-SHA-256-PLUS\0\0"
+                  pgAuthOk = mkAuthMsg 0 BS.empty
+                  pgReady = BS.pack [90, 0, 0, 0, 5, 73]
+              decodePgMessage pgAuthSaslMsg @?= Right (Just (PgAuthSasl ["SCRAM-SHA-256", "SCRAM-SHA-256-PLUS"], BS.empty))
+              decodePgMessage (mkAuthMsg 11 sFirst) @?= Right (Just (PgAuthSaslContinue sFirst, BS.empty))
+              decodePgMessage (mkAuthMsg 12 ("v=" <> expectedServerSig)) @?= Right (Just (PgAuthSaslFinal ("v=" <> expectedServerSig), BS.empty))
+              -- 3. Live mock PostgreSQL v3 server requiring SCRAM-SHA-256
+              let hints = Sock.defaultHints {addrSocketType = Stream, addrFlags = [Sock.AI_PASSIVE]}
+              ai <- resolveAddrOne hints "127.0.0.1" "0"
+              listenSock <- Sock.openSocket ai
+              Sock.setSocketOption listenSock Sock.ReuseAddr 1
+              Sock.bind listenSock (addrAddress ai)
+              Sock.listen listenSock 16
+              pgPort <- fromIntegral <$> Sock.socketPort listenSock
+              let serveScramPg cSock =
+                    ( do
+                        -- Read StartupMessage
+                        startup <- SB.recv cSock 4096
+                        let tamperSig = "tamper_db" `BS.isInfixOf` startup
+                        SB.sendAll cSock pgAuthSaslMsg
+                        -- Read SASLInitialResponse ('p' + len + "SCRAM-SHA-256\0" + int32 len + "n,,n=,r=<nonce>")
+                        initMsg <- SB.recv cSock 4096
+                        let body = BS.drop 5 initMsg
+                            (mech, afterMech) = BS.break (== 0) body
+                            clientFirst = BS.drop 5 afterMech -- skip '\0' + 4-byte length
+                        when (mech == "SCRAM-SHA-256" && "n,," `BS.isPrefixOf` clientFirst) $ do
+                          let clientFirstBare = BS.drop 3 clientFirst
+                              cNonce = BS.drop 5 clientFirstBare -- drop "n=,r="
+                              serverFirst = "r=" <> cNonce <> "srvNonce42,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+                          SB.sendAll cSock (mkAuthMsg 11 serverFirst)
+                          -- Read SASLResponse ('p' + len + clientFinal)
+                          respMsg <- SB.recv cSock 4096
+                          let clientFinal = BS.drop 5 respMsg
+                          case scramSha256ClientFinal "pg-scram-secret" clientFirstBare serverFirst of
+                            Right (expectedFinal, expectedSrvSig)
+                              | clientFinal == expectedFinal -> do
+                                  let srvSig = if tamperSig then "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" else expectedSrvSig
+                                  SB.sendAll cSock (mkAuthMsg 12 ("v=" <> srvSig) <> pgAuthOk <> pgReady)
+                                  let qLoop = do
+                                        qMsg <- SB.recv cSock 4096
+                                        unless (BS.null qMsg || BS.index qMsg 0 == 88) $ do
+                                          if "radius_users" `BS.isInfixOf` qMsg && "carol" `BS.isInfixOf` qMsg
+                                            then SB.sendAll cSock (mkDataRow ["$argon2id$scramhash"] <> pgReady)
+                                            else
+                                              if "radius_reply_attrs" `BS.isInfixOf` qMsg && "carol" `BS.isInfixOf` qMsg
+                                                then SB.sendAll cSock (mkDataRow ["Filter-Id", "scram-vlan-300"] <> pgReady)
+                                                else SB.sendAll cSock pgReady
+                                          qLoop
+                                  qLoop
+                            _ ->
+                              SB.sendAll cSock (mkErrMsg "password authentication failed for user \"airdash\"")
+                    )
+                      `catch` (\(_ :: SomeException) -> pure ())
+                      `finally` Sock.close cSock
+                  acceptLoop = forever $ do
+                    (cSock, _) <- Sock.accept listenSock
+                    void (async (serveScramPg cSock))
+              pgWorker <- async (acceptLoop `catch` (\(_ :: SomeException) -> pure ()))
+              ( do
+                  -- 3a. Valid SCRAM-SHA-256 password succeeds
+                  let pcfg =
+                        defaultPostgresBackendConfig
+                          { pbcHost = "127.0.0.1"
+                          , pbcPort = pgPort
+                          , pbcPassword = Just "pg-scram-secret"
+                          }
+                  drv <- newPostgresAuthBackend pcfg
+                  eRec <- abdLookupUser drv "carol"
+                  case eRec of
+                    Right (Just ur) -> do
+                      urPasswordHash ur @?= Just "$argon2id$scramhash"
+                      Map.lookup "Filter-Id" (urReplyAttrs ur) @?= Just "scram-vlan-300"
+                    other -> assertFailure ("Expected Just UserRecord over SCRAM-SHA-256, got: " <> show other)
+                  -- 3b. Wrong password fails cleanly
+                  drvBad <- newPostgresAuthBackend pcfg {pbcPassword = Just "wrong-secret"}
+                  eBad <- abdLookupUser drvBad "carol"
+                  case eBad of
+                    Left err -> assertBool ("Expected auth failure message, got: " <> T.unpack err) ("authentication failed" `T.isInfixOf` err)
+                    Right ok -> assertFailure ("Expected Left on wrong SCRAM password, got: " <> show ok)
+                  -- 3c. Tampered ServerSignature (v=) is rejected by client
+                  drvTamper <- newPostgresAuthBackend pcfg {pbcDatabase = "tamper_db"}
+                  eTamper <- abdLookupUser drvTamper "carol"
+                  case eTamper of
+                    Left err -> assertBool ("Expected signature failure, got: " <> T.unpack err) ("server signature" `T.isInfixOf` err)
+                    Right ok -> assertFailure ("Expected Left on tampered SCRAM ServerSignature, got: " <> show ok)
+                )
+                `finally` (cancel pgWorker >> (Sock.close listenSock `catch` (\(_ :: SomeException) -> pure ())))
     , testCase "Issue #170: SO_REUSEPORT multi-worker UDP listener scales across sockets and drains cleanly" $ do
         -- 1. Direct SO_REUSEPORT socket fan-out test
         inFlight <- newTVarIO (0 :: Int)

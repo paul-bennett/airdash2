@@ -10,13 +10,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Phase 5 — Enterprise Identity & Scale-Out (100% pure Haskell, zero new C-FFI dependencies):**
   - Dynamic Control Plane (`Airdash.ClientStore`): STM-backed runtime NAS client overlay, dual-secret rotation overlap (`SecondarySecret` with UTC expiry), opt-in Admin API (`GET/PUT/DELETE /v1/clients*`, `POST /v1/clients/<id>/rotate-secret` gated by `admin.allow_client_mutations`), and `airdash-ctl client list|get|upsert|rotate-secret|delete` (`#168`).
   - Distributed Multi-Node Clustering (`Airdash.Cluster.Redis`, `Airdash.Cluster.State`): pure-Haskell RESP2 Redis/Valkey wire client with TLS and circuit breaker, plus fail-open shared `ChallengePinCache` and `SessionTable` hooks (`#169`).
-  - Native pure-Haskell RFC 4511 LDAPv3/LDAPS/StartTLS (`Airdash.Auth.LDAP`) and PostgreSQL v3.0 (`Airdash.Auth.Postgres`) `AuthBackendDriver`s (`#140`).
-  - Carrier-scale performance engineering (`#170`): multi-core `SO_REUSEPORT` UDP listeners (`startUdpListenerReusePort`, `security.udp_listener_workers`), expanded 4-workload `airdash-bench` (`udp-proxy`, `mux-fanout`, `local-auth`, `acct-ingest`) with p99.9 latency reporting, per-capability `ShardedCounter`, single-allocation direct wire encoder, and reproducible benchmarks in `docs/benchmarks.md` (51k+ pps on 4 shared vCPUs).
+  - Native pure-Haskell RFC 4511 LDAPv3/LDAPS/StartTLS (`Airdash.Auth.LDAP`) and PostgreSQL v3.0 (`Airdash.Auth.Postgres`, including TLS `SSLRequest`, cleartext, MD5, and RFC 5802/7677 `SCRAM-SHA-256` SASL authentication) `AuthBackendDriver`s (`#140`).
+  - Carrier-scale performance engineering (`#170`): multi-core `SO_REUSEPORT` UDP listeners (`startUdpListenerReusePort`, `security.udp_listener_workers`), expanded 4-workload `airdash-bench` (`udp-proxy`, `mux-fanout`, `local-auth`, `acct-ingest`) with p99.9 latency reporting, per-capability `ShardedCounter`, single-allocation direct wire encoder, and reproducible benchmarks in `docs/benchmarks.md` (51k–64k pps on 4 shared vCPUs).
 - **Phase 6 — Local EAP Identity Server (100% pure Haskell, zero new C-FFI dependencies):**
   - Local MS-CHAPv1 (RFC 2433), MS-CHAPv2 (RFC 2759), NT-hash (`nt-hash:<32-hex>`, `{NT}<32-hex>`), and RFC 3079 MPPE key derivation (`MS-MPPE-Send-Key`/`MS-MPPE-Recv-Key` with `encrypt=2`) in `Network.Radius'.MSCHAP` and `Airdash.Policy.authenticateLocally` (`#10`).
   - Local RFC 3748 / RFC 3579 EAP termination state machine (`Airdash.EAP.Types`, `Airdash.EAP.PWD`, `Airdash.EAP.Server`, `type: eap` route action) supporting **EAP-TLS** (RFC 5216 TLS 1.2 & RFC 9190 TLS 1.3 via in-memory `Network.TLS` + `getTLSExporter`), **EAP-TTLSv0** (RFC 5281 inner Diameter PAP/CHAP/MS-CHAPv2), **PEAPv0 / EAP-MSCHAPv2**, **EAP-PWD** (RFC 5931 Group 19 NIST P-256), and EAP-NAK method negotiation (`#9`).
-- **Hardware Benchmarking UX:**
+- **Hardware Benchmarking UX & Examples:**
   - One-command cross-platform benchmark script (`scripts/benchmark.sh`) for macOS and Linux supporting Docker (`Dockerfile` `bench` target stage) and `--native` runs, concurrency scaling sweeps, peak packet rate reporting, 7-bucket ASCII latency histograms, `--json` output in `airdash-bench`, and `--markdown` summaries.
+  - Validated Phase 5 & 6 YAML example configurations (`examples/local-eap.yaml` and `examples/enterprise-ldap-postgres-cluster.yaml`).
 
 ## [0.1.0] - 2026-12-26
 
