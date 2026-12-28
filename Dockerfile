@@ -20,17 +20,18 @@ COPY packages/airdash-server/airdash-server.cabal packages/airdash-server/
 
 RUN cabal update && \
     cabal build --only-dependencies \
-      exe:airdash-server exe:airdash-client exe:airdash-ctl
+      exe:airdash-server exe:airdash-client exe:airdash-ctl exe:airdash-bench
 
 COPY packages/ packages/
 
 RUN cabal build --ghc-options="-Werror" \
-      exe:airdash-server exe:airdash-client exe:airdash-ctl && \
+      exe:airdash-server exe:airdash-client exe:airdash-ctl exe:airdash-bench && \
     mkdir -p /out/bin && \
     cp "$(cabal list-bin exe:airdash-server)" /out/bin/airdash-server && \
     cp "$(cabal list-bin exe:airdash-client)" /out/bin/airdash-client && \
     cp "$(cabal list-bin exe:airdash-ctl)" /out/bin/airdash-ctl && \
-    strip /out/bin/airdash-server /out/bin/airdash-client /out/bin/airdash-ctl
+    cp "$(cabal list-bin exe:airdash-bench)" /out/bin/airdash-bench && \
+    strip /out/bin/airdash-server /out/bin/airdash-client /out/bin/airdash-ctl /out/bin/airdash-bench
 
 FROM debian:bookworm-slim AS runtime
 
@@ -63,3 +64,9 @@ WORKDIR /var/lib/airdash
 
 ENTRYPOINT ["/usr/local/bin/airdash-server"]
 CMD ["--config", "/etc/airdash/airdash.yaml"]
+
+# Lightweight benchmark runner stage (docker build --target bench -t airdash-bench:local .)
+FROM runtime AS bench
+COPY --from=builder /out/bin/airdash-bench /usr/local/bin/airdash-bench
+ENTRYPOINT ["/usr/local/bin/airdash-bench"]
+CMD ["--help"]

@@ -55,7 +55,10 @@ cabal build all
 # Run all unit, RFC vector, Hedgehog property, TH, and live integration tests with HPC coverage
 cabal test all --enable-coverage --test-show-details=direct
 
-# Run sustained throughput & latency benchmark (>= 1,000 pps target)
+# Run one-command hardware benchmark suite (Docker on macOS/Linux, or --native)
+./scripts/benchmark.sh
+
+# Or run a single airdash-bench workload directly (>= 1,000 pps target)
 cabal run airdash-bench -- --packets 5000 --concurrency 128 --fanout 2
 
 # Validate a configuration, dump compiled dictionary, run the server, send test requests, or query the Admin API
