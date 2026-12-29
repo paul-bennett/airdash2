@@ -11,7 +11,17 @@ The moment you put two RADIUS servers behind a stateless load balancer, four sub
 
 Airdash handles all four through a pure-Haskell Redis/Valkey clustering layer (`Airdash.Cluster.Redis` and `Airdash.Cluster.State`) that shares ephemeral state across nodes while refusing to make Redis a single point of failure.
 
-![Active-Active Airdash HA Cluster with Fail-Open Valkey/Redis State](../images/ha-cluster-failopen.svg)
+![Diagram of an active-active Airdash cluster behind an L4 load balancer sharing Valkey/Redis state over TLS with a fail-open circuit breaker to local STM](../images/ha-cluster-failopen.svg)
+
+<details>
+<summary>Text description of the active-active HA cluster diagram</summary>
+
+- An **L4 Load Balancer** (ECMP, Anycast, or MetalLB with source-IP affinity) distributes traffic diagonally to **Airdash Node A** and **Airdash Node B**.
+- Each Airdash node maintains its own **Local Sharded STM** caches (challenge pins, sessions, deduplication).
+- Both nodes connect to **Valkey / Redis (TLS)** via RESP2 with a shared `key_prefix` to replicate EAP `State` pins, sessions, deduplication claims, and distributed rate limits.
+- A **Fail-Open Circuit Breaker** monitors `timeout_ms`; if Valkey becomes unreachable, the circuit opens for `circuit_cooldown_ms` and both nodes continue serving traffic from their local STM caches without interruption.
+
+</details>
 
 ## Configuring `cluster:` with Redis or Valkey
 

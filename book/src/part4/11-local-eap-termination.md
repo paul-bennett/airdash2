@@ -42,7 +42,21 @@ Unlike HTTPS or RadSec, EAP-TLS, EAP-TTLS, and PEAP do not run over a TCP socket
 
 `Airdash.EAP.Server` bridges the two worlds purely in memory:
 
-![Pure-Haskell Local 802.1X EAP Termination Architecture](../images/eap-in-memory-tls.svg)
+![Diagram of Airdash local 802.1X EAP termination showing EAPOL frames flowing through a NAS into Airdash's fragmenter, in-memory TLS pipe, and MPPE key exporter](../images/eap-in-memory-tls.svg)
+
+<details>
+<summary>Text description of the local 802.1X EAP termination diagram</summary>
+
+Three participants communicate left to right:
+
+1. **Supplicant (Laptop / Phone):** Exchanges 802.1X EAPOL frames with the NAS / WLC.
+2. **NAS / WLC:** Encapsulates EAPOL frames into RADIUS `EAP-Message` (Attr 79) attributes, sending `Access-Request` + `State` to Airdash and receiving `Access-Challenge` or `Access-Accept` with encrypted MPPE keys.
+3. **Airdash (`type: eap`):** Contains three internal layers:
+   - **Fragmenter & Bounded State Store** (`max_fragment_size: 1024 B`, `State` Attr 24, `max_sessions`).
+   - **In-Memory TLS 1.2/1.3 Pipe (STM)** running `cert_match` for EAP-TLS or forwarding inner PAP/MS-CHAPv2 credentials to the configured Backend.
+   - **RFC 5216 / 9190 MSK to RFC 3079 MPPE Key Export** producing `MS-MPPE-Send-Key` and `MS-MPPE-Recv-Key`.
+
+</details>
 
 1. **In-Memory TLS Pipes:** When a supplicant starts a TLS-based EAP method, Airdash spawns an in-memory `Network.TLS` backend backed by STM channels (`TBQueue` / `TVar`) instead of a network socket.
 2. **Bounded Session Store (`max_sessions` & `session_ttl_seconds`):** Each active multi-round handshake is keyed by a cryptographically random RADIUS `State` (Attr 24) token in a bounded session table (default `max_sessions: 8192`, `session_ttl_seconds: 60`). Expired or abandoned handshakes are evicted automatically so half-open 802.1X floods cannot exhaust memory.

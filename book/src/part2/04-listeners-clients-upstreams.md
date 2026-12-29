@@ -235,7 +235,18 @@ Airdash answers inbound RFC 5997 `Status-Server` (code 12) packets hop-by-hop (t
 
 When `status_server_probe.enabled: true` (also accepted under the alias `health_check:`) is set on an upstream, a dedicated background worker sends periodic `Status-Server` packets every `interval_ms` (default `5000`) with a per-probe `timeout_ms` (default `2000`):
 
-![Upstream Health State Machine](../images/upstream-health-fsm.svg)
+![State machine diagram showing transitions between Healthy, Zombie, and Dead upstream states driven by RFC 5997 Status-Server probes](../images/upstream-health-fsm.svg)
+
+<details>
+<summary>Text description of the upstream health state machine diagram</summary>
+
+Three states govern each upstream target:
+
+1. **Healthy** (normal routing and fan-out): After `1..N-1` consecutive probe failures, transitions to **Zombie**.
+2. **Zombie** (deprioritized by health-aware load balancing): A single successful probe transitions back to **Healthy**; reaching `unhealthy_threshold` consecutive failures transitions to **Dead**.
+3. **Dead** (removed from active routing): Remains dead until `revival_count` consecutive probes succeed, which transitions diagonally back to **Healthy**.
+
+</details>
 
 - **`Healthy`:** Normal operation; target is eligible for routing, load balancing, and fan-out.
 - **`Zombie`:** At least one probe has failed, but fewer than `unhealthy_threshold` (default `3`). Health-aware load balancers prefer `Healthy` targets over `Zombie` targets.

@@ -27,7 +27,17 @@ routes:
 
 When `executeMux` runs for a matched request:
 
-![Airdash.Mux Concurrent Fan-Out and Streaming Reduction](../images/mux-fanout-flow.svg)
+![Diagram of Airdash.Mux fanning one NAS request concurrently across UDP, TCP, and RadSec upstreams, returning the primary reply immediately while draining shadow legs in the background](../images/mux-fanout-flow.svg)
+
+<details>
+<summary>Text description of the Airdash.Mux concurrent fan-out diagram</summary>
+
+1. A NAS client sends 1 request to `Airdash.Mux`.
+2. `Airdash.Mux` applies per-leg secrets and re-encryption, then fans out concurrently across three upstreams: `billing-udp` (Primary, UDP), `analytics-tcp` (Shadow, TCP RFC 6613), and `partner-radsec` (Shadow, RadSec TLS 1.3).
+3. `billing-udp` replies in 2 ms; `stepResponsePolicy` (`primary_only`) immediately returns that winning reply to the NAS client.
+4. Trailing shadow legs (`analytics-tcp` and `partner-radsec`) feed into a bounded `drain_in_background` semaphore (`max_concurrent: 64`) that logs and meters their responses without delaying the NAS.
+
+</details>
 
 1. **Per-Leg Independence:** Each target in `targets:` is dispatched concurrently on its own lightweight GHC green thread (`async`), using that upstream's own transport (**UDP**, **TCP**, or **RadSec TLS 1.2/1.3**), its own shared secret, its own RFC 5080 retransmission policy, and its own `attr_filter`.
 2. **Per-Leg Cryptography & Hop Tracking:** Because each upstream has an independent shared secret, Airdash re-encrypts password/tunnel attributes (`User-Password`, `Tunnel-Password`, `MS-MPPE-*`) and computes a fresh `Request Authenticator` and `Message-Authenticator` per leg. When `proxy_state: true` *(default)*, Airdash appends a unique `Proxy-State` (Attr 33) tag per hop and strips its own tag before replying to the NAS (while preserving any inbound `Proxy-State` sent by the client).
