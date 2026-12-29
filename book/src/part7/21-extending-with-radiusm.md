@@ -49,7 +49,7 @@ customPolicy pkt = do
   case getUserName pkt of
     Right (Just rawUser) ->
       case parseNai rawUser of
-        Right nai | naiRoutingRealm (normalizeNai nai) == Just "corp.example.com" -> do
+        Right nai | naiRoutingRealm (normaliseNai nai) == Just "corp.example.com" -> do
           logEvent LogInfo "Routing corp.example.com request to IdP" [("user", rawUser)]
           res <- forwardTo (TargetId "billing-udp") pkt
           case res of

@@ -37,7 +37,9 @@ module Network.Radius'.Crypto
   , validateEapSecurity
   , validateBlastRadius
   , validateStrictMessageAuthenticator
+  , finaliseRequest
   , finalizeRequest
+  , finaliseResponse
   , finalizeResponse
   , buildProtocolError
 
@@ -68,8 +70,10 @@ module Network.Radius'.Crypto
   , decodeRadius11PlainAttr
   , setRadius11PlainAttr
   , addRadius11PlainAttr
+  , finaliseRadius11Response
   , finalizeRadius11Response
   , buildRadius11ProtocolError
+  , materialiseChapChallenge
   , materializeChapChallenge
   , bridgeRequestTo11
   , bridgeRequestTo10Pure
@@ -319,10 +323,10 @@ validateStrictMessageAuthenticator dict secret authForHmac requireMaAccess requi
                     else Left CryptoInvalidMessageAuthenticator
             else Right ()
 
--- | Finalize an outgoing request by signing @Message-Authenticator@ (when requested or required)
+-- | Finalise an outgoing request by signing @Message-Authenticator@ (when requested or required)
 -- and computing the Request Authenticator for Accounting/CoA/Disconnect packets.
-finalizeRequest :: Dictionary -> SharedSecret -> Bool -> Packet -> Packet
-finalizeRequest dict secret includeMa pkt =
+finaliseRequest :: Dictionary -> SharedSecret -> Bool -> Packet -> Packet
+finaliseRequest dict secret includeMa pkt =
   let needMa = includeMa || hasEapMessage dict pkt || pktCode pkt == StatusServer || hasMessageAuthenticator dict pkt
       authForHmac =
         if usesZeroAuthRequestHash (pktCode pkt)
@@ -334,16 +338,24 @@ finalizeRequest dict secret includeMa pkt =
           else pkt
    in signRequest secret withMa
 
--- | Finalize an outgoing response by signing @Message-Authenticator@ (when requested or required)
+-- | US-spelling alias for 'finaliseRequest'.
+finalizeRequest :: Dictionary -> SharedSecret -> Bool -> Packet -> Packet
+finalizeRequest = finaliseRequest
+
+-- | Finalise an outgoing response by signing @Message-Authenticator@ (when requested or required)
 -- and computing the RFC 2865 §3 Response Authenticator.
-finalizeResponse :: Dictionary -> SharedSecret -> Authenticator -> Bool -> Packet -> Packet
-finalizeResponse dict secret reqAuth includeMa pkt =
+finaliseResponse :: Dictionary -> SharedSecret -> Authenticator -> Bool -> Packet -> Packet
+finaliseResponse dict secret reqAuth includeMa pkt =
   let needMa = includeMa || hasEapMessage dict pkt || pktCode pkt == ProtocolError || hasMessageAuthenticator dict pkt
       withMa =
         if needMa
           then signMessageAuthenticator dict secret reqAuth pkt
           else pkt
    in signResponse secret reqAuth withMa
+
+-- | US-spelling alias for 'finaliseResponse'.
+finalizeResponse :: Dictionary -> SharedSecret -> Authenticator -> Bool -> Packet -> Packet
+finalizeResponse = finaliseResponse
 
 -- | Build a signed RFC 7930 §4 @Protocol-Error@ (Code 52) response for an
 -- originating RADIUS request packet.
@@ -386,7 +398,7 @@ buildProtocolError dict secret req errorCause extraAvps =
           , pktAuthenticator = pktAuthenticator req
           , pktAvps = origCodeAvps <> errCauseAvps <> extraAvps <> echoedPs
           }
-   in finalizeResponse dict secret (pktAuthenticator req) True rawPkt
+   in finaliseResponse dict secret (pktAuthenticator req) True rawPkt
 
 -- Pure Attribute Encryption (encrypt=1, 2, 3)
 
@@ -670,7 +682,7 @@ rekeyRequestPure dict oldSec oldReqAuth newSec newReqAuth saltSeed pkt = do
                     else newReqAuth
               , pktAvps = avps'
               }
-      Right (finalizeRequest dict newSec (hasMessageAuthenticator dict pkt) base)
+      Right (finaliseRequest dict newSec (hasMessageAuthenticator dict pkt) base)
 
 -- | Pure dictionary-driven cross-secret response re-keying.
 rekeyResponsePure ::
@@ -685,7 +697,7 @@ rekeyResponsePure ::
 rekeyResponsePure dict oldSec oldReqAuth newSec newReqAuth saltSeed pkt = do
   (_, avps') <- rekeyAvpsFast dict oldSec oldReqAuth newSec newReqAuth saltSeed (pktAvps pkt)
   let base = pkt {pktAvps = avps'}
-  Right (finalizeResponse dict newSec newReqAuth (hasMessageAuthenticator dict pkt) base)
+  Right (finaliseResponse dict newSec newReqAuth (hasMessageAuthenticator dict pkt) base)
 
 -- | IO wrapper around 'rekeyRequestPure' drawing a fresh CSPRNG salt seed.
 rekeyRequest ::
@@ -840,15 +852,19 @@ addRadius11PlainAttr dict oid mTag plain pkt =
       newAvps <- encodeRawDefAvps dict def val
       Right pkt {pktAvps = pktAvps pkt <> newAvps}
 
--- | Finalize an RFC 9765 RADIUS/1.1 response packet (zero MD5): forces @Reserved = 0@,
+-- | Finalise an RFC 9765 RADIUS/1.1 response packet (zero MD5): forces @Reserved = 0@,
 -- copies the originating request's 16-byte @Token@, and strips any @Message-Authenticator@.
-finalizeRadius11Response :: Dictionary -> RadiusToken -> Packet -> Packet
-finalizeRadius11Response dict reqToken pkt =
+finaliseRadius11Response :: Dictionary -> RadiusToken -> Packet -> Packet
+finaliseRadius11Response dict reqToken pkt =
   stripMessageAuthenticator dict $
     pkt
       { pktId = 0
       , pktAuthenticator = reqToken
       }
+
+-- | US-spelling alias for 'finaliseRadius11Response'.
+finalizeRadius11Response :: Dictionary -> RadiusToken -> Packet -> Packet
+finalizeRadius11Response = finaliseRadius11Response
 
 -- | Build an MD5-free RFC 9765 / RFC 7930 @Protocol-Error@ (Code 52) packet
 -- (including RFC 9765 §3.3.1 zero-Token ALPN failure notifications when
@@ -879,7 +895,7 @@ buildRadius11ProtocolError dict reqToken mOrigCode errorCause extraAvps =
               Right avps -> avps
               Left _ -> [RawAvp 101 (putWord32BE errorCause)]
           Nothing -> [RawAvp 101 (putWord32BE errorCause)]
-   in finalizeRadius11Response dict reqToken $
+   in finaliseRadius11Response dict reqToken $
         Packet
           { pktCode = ProtocolError
           , pktId = 0
@@ -889,10 +905,10 @@ buildRadius11ProtocolError dict reqToken mOrigCode errorCause extraAvps =
 
 -- | Per RFC 9765 §5.1.2, when bridging a RADIUS/1.0 @Access-Request@ carrying
 -- @CHAP-Password@ (Attr 3) without an explicit @CHAP-Challenge@ (Attr 60) into
--- RADIUS/1.1, materialize @CHAP-Challenge := reqAuth10@ so downstream CHAP
+-- RADIUS/1.1, materialise @CHAP-Challenge := reqAuth10@ so downstream CHAP
 -- verification succeeds without relying on the RADIUS/1.0 Request Authenticator.
-materializeChapChallenge :: Dictionary -> Authenticator -> Packet -> Packet
-materializeChapChallenge dict (Authenticator reqAuth10) pkt
+materialiseChapChallenge :: Dictionary -> Authenticator -> Packet -> Packet
+materialiseChapChallenge dict (Authenticator reqAuth10) pkt
   | pktCode pkt /= AccessRequest || BS.length reqAuth10 /= 16 = pkt
   | otherwise =
       let chapPwCode =
@@ -909,9 +925,13 @@ materializeChapChallenge dict (Authenticator reqAuth10) pkt
             then pkt {pktAvps = pktAvps pkt <> [RawAvp chapChalCode reqAuth10]}
             else pkt
 
+-- | US-spelling alias for 'materialiseChapChallenge'.
+materializeChapChallenge :: Dictionary -> Authenticator -> Packet -> Packet
+materializeChapChallenge = materialiseChapChallenge
+
 -- | Bridge a RADIUS/1.0 request packet into an RFC 9765 RADIUS/1.1 request:
 -- decrypts @encrypt=1..3@ attributes under @(secret10, reqAuth10)@ to RFC 9765
--- plaintext, materializes @CHAP-Challenge@ if needed, strips @Message-Authenticator@,
+-- plaintext, materialises @CHAP-Challenge@ if needed, strips @Message-Authenticator@,
 -- and sets @Reserved = 0@ with @newToken@.
 bridgeRequestTo11 ::
   Dictionary ->
@@ -934,8 +954,8 @@ bridgeRequestTo11 dict secret10 reqAuth10 newToken pkt
                 "Cannot bridge encrypted attributes in RADIUS/1.0 Accounting/CoA/Disconnect requests"
             )
         else
-          let materialized = materializeChapChallenge dict reqAuth10 (pkt {pktAvps = avps'})
-              stripped = stripMessageAuthenticator dict materialized
+          let materialised = materialiseChapChallenge dict reqAuth10 (pkt {pktAvps = avps'})
+              stripped = stripMessageAuthenticator dict materialised
            in Right stripped {pktId = 0, pktAuthenticator = newToken}
   where
     decryptTo11 def _ rawVal = do
@@ -975,7 +995,7 @@ bridgeRequestTo10Pure dict secret10 newPid newReqAuth10 saltSeed includeMa pkt
                         else newReqAuth10
                   , pktAvps = avps'
                   }
-           in Right (finalizeRequest dict secret10 includeMa base)
+           in Right (finaliseRequest dict secret10 includeMa base)
   where
     baseSalt15 = deriveBaseSalt15 saltSeed
     encryptFrom11 def idx rawVal = do
@@ -1013,7 +1033,7 @@ bridgeResponseTo11 dict upSecret10 upReqAuth10 clientToken pkt
       Left (CryptoInvalidAuthenticatorLength (BS.length (unAuthenticator clientToken)))
   | otherwise = do
       (_, avps') <- transformEncryptedAvpsFast dict decryptTo11 (pktAvps pkt)
-      Right (finalizeRadius11Response dict clientToken (pkt {pktAvps = avps'}))
+      Right (finaliseRadius11Response dict clientToken (pkt {pktAvps = avps'}))
   where
     decryptTo11 def _ rawVal = do
       (mTag, plain) <- decryptRawAttr def upSecret10 upReqAuth10 rawVal
@@ -1037,7 +1057,7 @@ bridgeResponseTo10Pure dict clientSec10 clientPid clientReqAuth10 saltSeed inclu
   | otherwise = do
       (_, avps') <- transformEncryptedAvpsFast dict encryptFrom11 (pktAvps pkt)
       let base = pkt {pktId = clientPid, pktAvps = avps'}
-      Right (finalizeResponse dict clientSec10 clientReqAuth10 includeMa base)
+      Right (finaliseResponse dict clientSec10 clientReqAuth10 includeMa base)
   where
     baseSalt15 = deriveBaseSalt15 saltSeed
     encryptFrom11 def idx rawVal = do

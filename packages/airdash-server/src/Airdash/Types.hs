@@ -187,7 +187,7 @@ data SecurityConfig = SecurityConfig
   -- ^ @draft-ietf-radext-deprecating-radius@: require valid @Message-Authenticator@ on **all** packet
   -- types including @Accounting-*@, @CoA-*@, and @Disconnect-*@ (default @False@).
   , secDisableUdp :: !Bool
-  -- ^ Reject plaintext UDP listeners and UDP upstreams globally in favor of RadSec/TCP (default @False@).
+  -- ^ Reject plaintext UDP listeners and UDP upstreams globally in favour of RadSec/TCP (default @False@).
   , secMinUdpSecretBytes :: !Int
   -- ^ Minimum shared secret length in octets enforced by @validateConfig@ for UDP/TCP peers (@0@ = warn only in audit; @16@ in strict profile).
   , secAllowedRealms :: ![Text]

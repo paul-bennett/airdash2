@@ -6,7 +6,7 @@
 -- Copyright   : (c) Paul Bennett
 -- License     : Apache-2.0
 --
--- Serializes OpenTelemetry spans, metrics, and logs directly into official
+-- Serialises OpenTelemetry spans, metrics, and logs directly into official
 -- @opentelemetry-proto@ v1 binary protobuf payloads
 -- (@ExportTraceServiceRequest@, @ExportMetricsServiceRequest@,
 -- @ExportLogsServiceRequest@), applies 5-byte gRPC length-prefixed framing,

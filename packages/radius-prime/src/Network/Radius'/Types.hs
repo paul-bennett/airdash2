@@ -80,7 +80,7 @@ data PacketCode
   | CoAAck -- ^ 44 (RFC 5176)
   | CoANak -- ^ 45 (RFC 5176)
   | ProtocolError -- ^ 52 (RFC 7930)
-  | UnknownCode !Word8 -- ^ Unrecognized or experimental wire code
+  | UnknownCode !Word8 -- ^ Unrecognised or experimental wire code
   deriving stock (Eq, Ord, Show)
 
 -- | Convert a 'PacketCode' to its 1-octet wire value.

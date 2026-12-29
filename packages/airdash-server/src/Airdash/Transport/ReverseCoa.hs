@@ -33,8 +33,8 @@ import GHC.Clock (getMonotonicTimeNSec)
 import Network.ProtoDict.Types (Dictionary)
 import Network.Radius'.Attribute (setAttrByName)
 import Network.Radius'.Crypto
-  ( finalizeRequest
-  , finalizeResponse
+  ( finaliseRequest
+  , finaliseResponse
   , hasMessageAuthenticator
   , verifyResponseAuth
   )
@@ -151,7 +151,7 @@ sendReverseCoaPacket reg dict client reqPkt timeoutMs
               needMa = hasMessageAuthenticator dict reqPkt
               buildOut pid =
                 pure $
-                  finalizeRequest
+                  finaliseRequest
                     dict
                     secret
                     needMa
@@ -195,4 +195,4 @@ buildReverseCoaNak502 dict secret needMa reqPkt extraAvps =
         either (const (Packet nakCode (pktId reqPkt) (pktAuthenticator reqPkt) extraAvps)) id $
           setAttrByName dict "Error-Cause" (ValWord32 502) $
             Packet nakCode (pktId reqPkt) (pktAuthenticator reqPkt) extraAvps
-   in finalizeResponse dict secret (pktAuthenticator reqPkt) needMa baseNak
+   in finaliseResponse dict secret (pktAuthenticator reqPkt) needMa baseNak

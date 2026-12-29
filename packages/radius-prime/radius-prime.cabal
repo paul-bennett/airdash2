@@ -5,7 +5,7 @@ synopsis:           Pure dictionary-driven RADIUS wire codec, crypto, NAI, and T
 description:
     Pure, dictionary-driven RADIUS wire codec supporting RFCs 2865, 2866, 2868,
     2869, 3579, 5176, 5997, 6929 (Short/Long Extended fragmentation, EVS, and
-    recursive TLV), 7542 NAI normalization, and 8044, along with cryptographic
+    recursive TLV), 7542 NAI normalisation, and 8044, along with cryptographic
     authenticators, local PAP/CHAP/SHA-256 verification, and Template Haskell
     typed binding generation.
 license:            Apache-2.0

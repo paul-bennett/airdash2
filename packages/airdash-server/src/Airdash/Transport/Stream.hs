@@ -402,7 +402,7 @@ runStreamServerLoopWithOptions maxPktLen readTimeoutMs writeTimeoutMs mShutdown 
 
 -- | Bidirectional full-duplex stream loop supporting both standard inbound
 -- client-initiated RADIUS requests AND server-originated reverse
--- @CoA-Request@/@Disconnect-Request@ exchanges over the same serialized
+-- @CoA-Request@/@Disconnect-Request@ exchanges over the same serialised
 -- outbound write queue (@draft-ietf-radext-reverse-coa-08@).
 --
 -- Calls @onReady handle@ once the loop is ready (returning a cleanup action
@@ -420,7 +420,7 @@ runBidirectionalStreamLoop ::
   IO ()
 runBidirectionalStreamLoop = runBidirectionalStreamLoopWithVersion Radius10
 
--- | Like 'runBidirectionalStreamLoop', parameterized by negotiated
+-- | Like 'runBidirectionalStreamLoop', parameterised by negotiated
 -- 'RadiusProtocolVersion'. On RFC 9765 'Radius11' streams, raises per-connection
 -- concurrency to 4,096 in-flight packets (lifting the 8-bit 256-ID ceiling).
 runBidirectionalStreamLoopWithVersion ::
@@ -740,7 +740,7 @@ allocIdFromMask :: IdMask256 -> Maybe (Word8, IdMask256)
 allocIdFromMask = allocIdFromMaskFrom 0
 
 -- | Allocate the next free 'PacketId' from an 't:IdMask256' starting at @startPid@
--- (wrapping modulo 256) in @O(1)@ via masked 'countTrailingZeros', maximizing reuse delay.
+-- (wrapping modulo 256) in @O(1)@ via masked 'countTrailingZeros', maximising reuse delay.
 allocIdFromMaskFrom :: Word8 -> IdMask256 -> Maybe (Word8, IdMask256)
 allocIdFromMaskFrom startPid (IdMask256 w0 w1 w2 w3)
   | w0 == 0 && w1 == 0 && w2 == 0 && w3 == 0 = Nothing

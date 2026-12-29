@@ -53,7 +53,7 @@ import Network.Radius'.Crypto
   , setEncryptedAttr
   , setRadius11PlainAttr
   )
-import Network.Radius'.NAI (formatNai, naiRoutingRealm, normalizeNai, parseNai, stripDecoration)
+import Network.Radius'.NAI (formatNai, naiRoutingRealm, normaliseNai, parseNai, stripDecoration)
 import Network.Radius'.Types
 import Text.Read (readMaybe)
 import Airdash.AttrFilter
@@ -180,7 +180,7 @@ extractRoutingRealm dict pkt =
   case getAttrByName dict "User-Name" pkt of
     Right (Just (ValText uname)) ->
       case parseNai uname of
-        Right nai -> naiRoutingRealm (normalizeNai nai)
+        Right nai -> naiRoutingRealm (normaliseNai nai)
         Left _ -> Nothing
     _ -> Nothing
 

@@ -767,7 +767,7 @@ stepPeapInner dict store reg ecfg ctx pkt stateKey sess tun msk maxFrag nextEid 
               sendTlsFlight store ecfg stateKey sess' EapPeap maxFrag nextEid outBytes
 
     PeapWaitSuccessAck _ replyMap -> do
-      -- Client sends inner EAP-MSCHAPv2 Success Ack (OpCode 3) -> finalize with outer EAP-Success + PEAP MSK
+      -- Client sends inner EAP-MSCHAPv2 Success Ack (OpCode 3) -> finalise with outer EAP-Success + PEAP MSK
       when (not (BS.null rxTlsBytes)) $ do
         atomically (modifyTVar' (ettInBuf tun) (\(b, c) -> (b <> rxTlsBytes, c)))
         _ <- timeout 250_000 (try (TLS.recvData (ettCtx tun)) :: IO (Either SomeException ByteString))

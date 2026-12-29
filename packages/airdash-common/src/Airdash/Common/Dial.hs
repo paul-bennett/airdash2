@@ -2,7 +2,7 @@
 
 -- |
 -- Module      : Airdash.Common.Dial
--- Description : RFC 8305 Happy Eyeballs dual-stack IPv6/IPv4 dialing and address fallback
+-- Description : RFC 8305 Happy Eyeballs dual-stack IPv6/IPv4 dialling and address fallback
 -- Copyright   : (c) Paul Bennett
 -- License     : Apache-2.0
 --
@@ -16,7 +16,7 @@ module Airdash.Common.Dial
   , interleaveAddrInfos
   , interleaveAddrInfosWithPreference
 
-    -- * RFC 8305 Happy Eyeballs Stream Dialing
+    -- * RFC 8305 Happy Eyeballs Stream Dialling
   , dialTcpHappyEyeballs
   , dialTcpHappyEyeballsWithDelay
   , dialTcpAddrsHappyEyeballs

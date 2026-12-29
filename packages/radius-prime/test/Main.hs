@@ -105,7 +105,7 @@ rfcVectorTests =
         GB.getEapMessage pktNoMa @?= Right (Just eapPayload)
         validateEapSecurity GB.radiusDictionary secret reqAuth pktNoMa
           @?= Left CryptoMissingMessageAuthenticator
-        let pktWithMa = finalizeRequest GB.radiusDictionary secret False pktNoMa
+        let pktWithMa = finaliseRequest GB.radiusDictionary secret False pktNoMa
         validateEapSecurity GB.radiusDictionary secret reqAuth pktWithMa @?= Right ()
         validateEapSecurity GB.radiusDictionary secret reqAuth (pktWithMa {pktId = 8})
           @?= Left CryptoInvalidMessageAuthenticator
@@ -115,7 +115,7 @@ rfcVectorTests =
             bare = Packet StatusServer 9 reqAuth []
         validateEapSecurity GB.radiusDictionary secret reqAuth bare
           @?= Left CryptoMissingMessageAuthenticator
-        let signed = finalizeRequest GB.radiusDictionary secret True bare
+        let signed = finaliseRequest GB.radiusDictionary secret True bare
         validateEapSecurity GB.radiusDictionary secret reqAuth signed @?= Right ()
     ]
 
@@ -144,7 +144,7 @@ dictAndCryptoTests =
         pkt1 <- either (assertFailure . show) pure (setEncryptedAttr GB.radiusDictionary (StandardAttr 2) oldSec oldAuth salt Nothing "hunter2-long-password-12345" pkt0)
         pkt2 <- either (assertFailure . show) pure (setEncryptedAttr GB.radiusDictionary (StandardAttr 69) oldSec oldAuth salt (Just 2) "tun-pass" pkt1)
         pkt3 <- either (assertFailure . show) pure (setEncryptedAttr GB.radiusDictionary (VsaAttr 311 16) oldSec oldAuth salt Nothing "send-key-xyz" pkt2)
-        let pktIn = finalizeRequest GB.radiusDictionary oldSec True pkt3
+        let pktIn = finaliseRequest GB.radiusDictionary oldSec True pkt3
         pktOut <- either (assertFailure . show) pure (rekeyRequestPure GB.radiusDictionary oldSec oldAuth newSec newAuth "rekey-seed" pktIn)
         assertBool "Re-keyed Message-Authenticator verifies" (verifyMessageAuthenticator GB.radiusDictionary newSec newAuth pktOut)
         GB.getUserName pktOut @?= Right (Just "bob@corp.example")
@@ -152,7 +152,7 @@ dictAndCryptoTests =
         getDecryptedAttr GB.radiusDictionary (StandardAttr 69) newSec newAuth pktOut @?= Right (Just (Just 2, "tun-pass"))
         getDecryptedAttr GB.radiusDictionary (VsaAttr 311 16) newSec newAuth pktOut @?= Right (Just (Nothing, "send-key-xyz"))
         -- Response re-keying
-        let upResp = finalizeResponse GB.radiusDictionary newSec newAuth True (Packet AccessAccept 11 newAuth [RawAvp 18 "Welcome"])
+        let upResp = finaliseResponse GB.radiusDictionary newSec newAuth True (Packet AccessAccept 11 newAuth [RawAvp 18 "Welcome"])
         cliResp <- either (assertFailure . show) pure (rekeyResponsePure GB.radiusDictionary newSec newAuth oldSec oldAuth "resp-seed" upResp)
         assertBool "Re-keyed response auth verifies" (verifyResponseAuth oldSec oldAuth cliResp)
         assertBool "Re-keyed response MA verifies" (verifyMessageAuthenticator GB.radiusDictionary oldSec oldAuth cliResp)
@@ -176,7 +176,7 @@ dictAndCryptoTests =
                     <> encRecv
                 )
             upResp =
-              finalizeResponse
+              finaliseResponse
                 GB.radiusDictionary
                 upSec
                 upAuth
@@ -249,7 +249,7 @@ dictAndCryptoTests =
         let secret = "br-secret" :: SharedSecret
             reqAuth = Authenticator (BS.pack [11 .. 26])
             basePkt = Packet AccessRequest 1 reqAuth [RawAvp 1 "alice", RawAvp 33 "downstream-ps"]
-            signedPkt = finalizeRequest GB.radiusDictionary secret True basePkt
+            signedPkt = finaliseRequest GB.radiusDictionary secret True basePkt
         -- Outbound Message-Authenticator MUST be the very first attribute
         assertBool "Message-Authenticator placed first" (isMessageAuthenticatorFirst GB.radiusDictionary signedPkt)
         validateBlastRadius GB.radiusDictionary secret reqAuth True True signedPkt @?= Right ()
@@ -306,7 +306,7 @@ naiTests =
         naiUsername nai @?= Just "Alice.Smith"
         naiHomeRealm nai @?= Just "Corp.EXAMPLE.COM"
         naiRoutingRealm nai @?= Just "Corp.EXAMPLE.COM"
-        formatNai (normalizeNai nai) @?= "Alice.Smith@corp.example.com"
+        formatNai (normaliseNai nai) @?= "Alice.Smith@corp.example.com"
 
         anon <- either (assertFailure . show) pure (parseNai "@roaming.example.org")
         naiUsername anon @?= Nothing
@@ -567,7 +567,7 @@ propertyTests =
         let secret = SharedSecret "rfc7930-test-secret"
             reqAuth = Authenticator (BS.replicate 16 0x3A)
             bigAvps = replicate 40 (RawAvp 18 (BS.replicate 200 0x41)) -- ~8080 bytes
-            bigPkt = finalizeResponse dict secret reqAuth True (Packet AccessAccept 77 reqAuth bigAvps)
+            bigPkt = finaliseResponse dict secret reqAuth True (Packet AccessAccept 77 reqAuth bigAvps)
         case encodePacketStrict bigPkt of
           Left (CodecPacketTooLong n) -> assertBool ("Expected >4096 bytes, got " <> show n) (n > 4096)
           other -> assertFailure ("Expected CodecPacketTooLong under 4096B cap, got: " <> show other)
@@ -753,7 +753,7 @@ rfc9765Tests =
           either (assertFailure . show) pure $
             setAttrByName dict "User-Name" (ValText "alice@example.com") (Packet AccessRequest 7 reqAuth10 [])
               >>= setEncryptedAttr dict (StandardAttr 2) sec10 reqAuth10 (BS.pack [0x81, 0x01]) Nothing pwPlain
-        let req10 = finalizeRequest dict sec10 True encReq0
+        let req10 = finaliseRequest dict sec10 True encReq0
         assertBool "1.0 request has Message-Authenticator" (hasMessageAuthenticator dict req10)
         -- Bridge 1.0 -> 1.1
         req11 <- either (assertFailure . show) pure (bridgeRequestTo11 dict sec10 reqAuth10 tok11 req10)
@@ -777,7 +777,7 @@ rfc9765Tests =
         assertBool "1.0 CHAP verifies via Request Authenticator fallback" (verifyChap dict chapReq10 chapSecret)
         assertBool "Strict CHAP rejects without explicit CHAP-Challenge" (not (verifyChapStrict dict chapReq10 chapSecret))
         chapReq11 <- either (assertFailure . show) pure (bridgeRequestTo11 dict sec10 reqAuth10 tok11 chapReq10)
-        assertBool "1.1 bridged CHAP verifies with materialized explicit CHAP-Challenge" (verifyChapStrict dict chapReq11 chapSecret)
+        assertBool "1.1 bridged CHAP verifies with materialised explicit CHAP-Challenge" (verifyChapStrict dict chapReq11 chapSecret)
 
         -- Reply bridging: tagged Tunnel-Password (Attr 69) + untagged MS-MPPE-Send-Key (VSA 311.16)
         let mppeOid = VsaAttr 311 16

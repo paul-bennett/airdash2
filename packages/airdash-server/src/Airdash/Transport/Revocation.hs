@@ -15,7 +15,7 @@
 --   * Opt-in active HTTP RFC 6960 OCSP responder queries with DER request/response
 --     encoding and decoding, CA or delegated @id-kp-OCSPSigning@ signature
 --     verification over raw @tbsResponseData@ DER octets, bounded TTL caching,
---     and configurable @soft@ / @hard@ failure behavior (while explicit @revoked@
+--     and configurable @soft@ / @hard@ failure behaviour (while explicit @revoked@
 --     responses always reject).
 module Airdash.Transport.Revocation
   ( -- * X.509 CRL Verification
@@ -581,12 +581,12 @@ resolveOcspSignerKey now caStore issuerSigned respId embeddedCerts
       Right (X509.certPubKey (X509.getCertificate issuerSigned))
   | otherwise =
       let candidates = embeddedCerts <> listCertificates caStore
-          authorizedDelegate sc =
+          authorisedDelegate sc =
             certMatchesResponderId sc respId
-              && isValidAuthorizedOcspDelegate now issuerSigned sc
-       in case find authorizedDelegate candidates of
+              && isValidAuthorisedOcspDelegate now issuerSigned sc
+       in case find authorisedDelegate candidates of
             Just sc -> Right (X509.certPubKey (X509.getCertificate sc))
-            Nothing -> Left "No authorized CA or delegated OCSPSigning certificate matched OCSP ResponderID"
+            Nothing -> Left "No authorised CA or delegated OCSPSigning certificate matched OCSP ResponderID"
 
 certMatchesResponderId :: X509.SignedCertificate -> ResponderId -> Bool
 certMatchesResponderId sc = \case
@@ -596,8 +596,8 @@ certMatchesResponderId sc = \case
       Right (_, certKeyHash) -> certKeyHash == kh
       Left _ -> False
 
-isValidAuthorizedOcspDelegate :: DateTime -> X509.SignedCertificate -> X509.SignedCertificate -> Bool
-isValidAuthorizedOcspDelegate now issuerSigned delegateSigned =
+isValidAuthorisedOcspDelegate :: DateTime -> X509.SignedCertificate -> X509.SignedCertificate -> Bool
+isValidAuthorisedOcspDelegate now issuerSigned delegateSigned =
   let delegateCert = X509.getCertificate delegateSigned
       issuerCert = X509.getCertificate issuerSigned
       (notBefore, notAfter) = X509.certValidity delegateCert

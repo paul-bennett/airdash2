@@ -16,7 +16,7 @@
 --   * Optional external dynamic client resolver with bounded positive TTL and
 --     negative-lookup caching to prevent lookup-amplification DoS.
 --   * Pure dual-secret verification ('selectClientSecret') and redacted JSON
---     serialization ('redactManagedClient').
+--     serialisation ('redactManagedClient').
 module Airdash.ClientStore
   ( -- * Types
     ClientSource (..)
@@ -204,7 +204,7 @@ data ClientStore = ClientStore
   , csMetrics :: !(TVar ClientStoreMetrics)
   }
 
--- | Create a zero-overhead STM 't:ClientStore' initialized from static YAML clients.
+-- | Create a zero-overhead STM 't:ClientStore' initialised from static YAML clients.
 newClientStore :: [ClientDef] -> IO ClientStore
 newClientStore statics = do
   stVar <- newTVarIO (rebuildMerged statics Map.empty Set.empty)
@@ -447,7 +447,7 @@ selectClientSecret dict secCfg now client mSec pkt
               Left _ -> False
        in authOk && maOk
 
--- | Serialize a 't:ManagedClient' to JSON with all shared secrets strictly
+-- | Serialise a 't:ManagedClient' to JSON with all shared secrets strictly
 -- redacted (safe for Admin API responses and structured audit logs).
 redactManagedClient :: ManagedClient -> Value
 redactManagedClient mc =

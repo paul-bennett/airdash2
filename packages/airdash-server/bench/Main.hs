@@ -339,7 +339,7 @@ runWorker workload dict proxyPort secret wid count = do
                           =<< setAttrByName dict "Acct-Session-Id" (ValText sessId)
                           =<< setAttrByName dict "User-Name" (ValText "bench@example.com")
                           (Packet AccountingRequest pid reqAuth [])
-                 in encodePacket (finalizeRequest dict secret False basePkt)
+                 in encodePacket (finaliseRequest dict secret False basePkt)
               _ ->
                 let basePkt =
                       either (error . show) id $
@@ -348,7 +348,7 @@ runWorker workload dict proxyPort secret wid count = do
                     encPkt =
                       either (error . show) id $
                         setEncryptedAttr dict (StandardAttr 2) secret reqAuth (BS.pack [0x81, 0x02]) Nothing "bench-pass" basePkt
-                 in encodePacket (finalizeRequest dict secret True encPkt)
+                 in encodePacket (finaliseRequest dict secret True encPkt)
           reqAuthActual =
             case decodePacket wire of
               Right p -> pktAuthenticator p
@@ -380,7 +380,7 @@ startMockUpstream dict secret = do
       (raw, peer) <- SB.recvFrom sock 4096
       case decodePacket raw of
         Right req -> do
-          let reply = finalizeResponse dict secret (pktAuthenticator req) True (Packet AccessAccept (pktId req) (pktAuthenticator req) [])
+          let reply = finaliseResponse dict secret (pktAuthenticator req) True (Packet AccessAccept (pktId req) (pktAuthenticator req) [])
           SB.sendAllTo sock (encodePacket reply) peer `catch` (\(_ :: SomeException) -> pure ())
         Left _ -> pure ()
       loop sock

@@ -96,7 +96,7 @@ data DedupShard = DedupShard
 emptyDedupShard :: DedupShard
 emptyDedupShard = DedupShard Map.empty Set.empty
 
--- | Opaque sharded STM deduplication cache with randomized SipHash-style shard salting.
+-- | Opaque sharded STM deduplication cache with randomised SipHash-style shard salting.
 data DedupCache = DedupCache
   { dcShardsVec :: !(Vector (TVar DedupShard))
   , dcTtlNs :: !Word64

@@ -329,7 +329,7 @@ configAndReloadTests dict =
             assertBool "TargetDead primary must be skipped" (mpTargets p /= [primaryTarget] && length (mpTargets p) == 1)
           other -> assertFailure ("Expected failover DecisionMux, got " <> show other)
 
-        -- Zombie deprioritization: Healthy preferred over Zombie, Zombie preferred over Dead
+        -- Zombie deprioritisation: Healthy preferred over Zombie, Zombie preferred over Dead
         let zombieEnv =
               baseEnv
                 { peTargetHealth =
@@ -849,7 +849,7 @@ liveIntegrationTests dict =
                   -- 2. RFC 5080 dedup replay from the same client UDP socket (same source port, no additional upstream hits)
                   let reqAuth1 = Authenticator (BS.pack [1 .. 16])
                       pkt1 =
-                        finalizeRequest dict clientSecret True $
+                        finaliseRequest dict clientSecret True $
                           either (error . show) id $
                             setEncryptedAttr dict (StandardAttr 2) clientSecret reqAuth1 (BS.pack [0x91, 0x22]) Nothing "secret-pw-123" $
                               either (error . show) id $
@@ -880,7 +880,7 @@ liveIntegrationTests dict =
                   -- 3. RFC 6613 RADIUS-over-TCP request
                   let reqAuth2 = Authenticator (BS.pack [21 .. 36])
                       pkt2 =
-                        finalizeRequest dict clientSecret True $
+                        finaliseRequest dict clientSecret True $
                           either (error . show) id $
                             setAttrByName dict "User-Name" (ValText "bob@fanout.example") $
                               Packet AccessRequest 11 reqAuth2 []
@@ -891,7 +891,7 @@ liveIntegrationTests dict =
                   -- 4. RFC 6614 RadSec TLS/TCP request
                   let reqAuth3 = Authenticator (BS.pack [41 .. 56])
                       pkt3 =
-                        finalizeRequest dict clientSecret True $
+                        finaliseRequest dict clientSecret True $
                           either (error . show) id $
                             setAttrByName dict "User-Name" (ValText "carol@fanout.example") $
                               Packet AccessRequest 12 reqAuth3 []
@@ -903,7 +903,7 @@ liveIntegrationTests dict =
                   coaNow <- getCurrentTime
                   let coaNowSec = fromIntegral (floor (utcTimeToPOSIXSeconds coaNow) :: Integer) :: Word32
                       coaPkt =
-                        finalizeRequest dict clientSecret True $
+                        finaliseRequest dict clientSecret True $
                           either (error . show) id $
                             setAttrByName dict "Event-Timestamp" (ValTime coaNowSec) $
                               Packet CoARequest 14 zeroAuthenticator [RawAvp 44 "sess-coa-1"]
@@ -949,7 +949,7 @@ liveIntegrationTests dict =
               ( \i -> do
                   let reqAuth = Authenticator (putWord32BE (fromIntegral i :: Word32) <> BS.replicate 12 0x33)
                   sendToUpstream mgr (TargetId "scale-up") 5000 $ \pid ->
-                    pure (finalizeRequest dict (SharedSecret "pool-sec") True (Packet AccessRequest pid reqAuth []))
+                    pure (finaliseRequest dict (SharedSecret "pool-sec") True (Packet AccessRequest pid reqAuth []))
               )
               ([1 .. 300] :: [Int])
           let okCount = length [() | Right p <- results, pktCode p == AccessAccept]
@@ -1036,7 +1036,7 @@ liveIntegrationTests dict =
             -- Round 1: initial request hits up-1 (primary), receives Access-Challenge with State="pin-state-xyz"
             let auth1 = Authenticator (BS.pack [71 .. 86])
                 req1 =
-                  finalizeRequest dict cliSec True $
+                  finaliseRequest dict cliSec True $
                     either (error . show) id $
                       setAttrByName dict "User-Name" (ValText "home.eap.example!u1@visited.eap.example") $
                         Packet AccessRequest 1 auth1 []
@@ -1051,7 +1051,7 @@ liveIntegrationTests dict =
             h2Before <- readTVarIO hits2
             let auth2 = Authenticator (BS.pack [87 .. 102])
                 req2 =
-                  finalizeRequest dict cliSec True $
+                  finaliseRequest dict cliSec True $
                     Packet AccessRequest 2 auth2 [RawAvp 24 stBytes]
             resp2 <- sendUdpOnce inPort (encodePacket req2)
             pktCode resp2 @?= AccessChallenge
@@ -1228,7 +1228,7 @@ liveIntegrationTests dict =
             -- 1. File backend PAP accept & reject
             let mkPapReq pid authByte user pw =
                   let ra = Authenticator (BS.replicate 16 authByte)
-                   in finalizeRequest dict cliSec True $
+                   in finaliseRequest dict cliSec True $
                         either (error . show) id $
                           setEncryptedAttr dict (StandardAttr 2) cliSec ra (BS.pack [0x82, pid]) Nothing pw $
                             either (error . show) id $
@@ -1411,7 +1411,7 @@ liveIntegrationTests dict =
           srv <- either (assertFailure . T.unpack) pure eSrv
           let srvPort = serverBoundPorts srv Map.! "udp-retx"
               reqAuth = Authenticator (BS.pack [21 .. 36])
-              req = finalizeRequest dict cliSec True (Packet AccessRequest 55 reqAuth [RawAvp 1 "user@flaky.example"])
+              req = finaliseRequest dict cliSec True (Packet AccessRequest 55 reqAuth [RawAvp 1 "user@flaky.example"])
           resp <- sendUdpOnce srvPort (encodePacket req)
           pktCode resp @?= AccessAccept
           getAttrByName dict "Reply-Message" resp @?= Right (Just (ValText "recovered-after-retx"))
@@ -1801,7 +1801,7 @@ liveIntegrationTests dict =
         assertBool ("Expected per-connection in-flight handlers <= 256, got peak=" <> show peak) (peak <= 256)
         readTVarIO closedVar >>= (@?= True)
     , testCase "Security Issue 3: TCP/RadSec enforces pre-handshake IP allowlist, Slowloris read timeout, and max_tcp_connections" $ do
-        -- Part A: Unauthorized peer MUST be closed immediately on TCP accept before any frame/TLS handshake
+        -- Part A: Unauthorised peer MUST be closed immediately on TCP accept before any frame/TLS handshake
         let yamlUnauth =
               BS8.unlines
                 [ "dictionaries: []"
@@ -1827,9 +1827,9 @@ liveIntegrationTests dict =
           bracket (Sock.openSocket ai) Sock.close $ \cSock -> do
             Sock.connect cSock (addrAddress ai)
             mEof <- timeout 300_000 (SB.recv cSock 16)
-            assertBool ("Expected unauthorized TCP peer to be closed immediately, got: " <> show mEof) (mEof == Just BS.empty)
+            assertBool ("Expected unauthorised TCP peer to be closed immediately, got: " <> show mEof) (mEof == Just BS.empty)
 
-        -- Part B: Authorized Slowloris partial-frame peer times out, and max_tcp_connections=2 rejects 3rd peer
+        -- Part B: Authorised Slowloris partial-frame peer times out, and max_tcp_connections=2 rejects 3rd peer
         let yamlLimits =
               BS8.unlines
                 [ "dictionaries: []"
@@ -1956,7 +1956,7 @@ liveIntegrationTests dict =
         bracket (pure srv) stopServer $ \s -> do
           let port = serverBoundPorts s Map.! "udp-avp"
               bombAvps = replicate 300 (RawAvp 18 "x")
-              bombPkt = finalizeRequest dict sec True (Packet AccessRequest 7 (Authenticator (BS.replicate 16 7)) bombAvps)
+              bombPkt = finaliseRequest dict sec True (Packet AccessRequest 7 (Authenticator (BS.replicate 16 7)) bombAvps)
               hints = Sock.defaultHints {addrSocketType = Datagram}
           ai <- resolveAddrOne hints "127.0.0.1" (show port)
           bracket (Sock.openSocket ai) Sock.close $ \sock -> do
@@ -2023,7 +2023,7 @@ liveIntegrationTests dict =
             -- Blast 10 valid signed Status-Server packets immediately (burst=3, rate=1 pps)
             mapM_
               ( \i ->
-                  let pkt = finalizeRequest dict sec True (Packet StatusServer i (Authenticator (BS.replicate 16 i)) [])
+                  let pkt = finaliseRequest dict sec True (Packet StatusServer i (Authenticator (BS.replicate 16 i)) [])
                    in SB.sendAll sock (encodePacket pkt)
               )
               [1 .. 10]
@@ -2240,7 +2240,7 @@ liveIntegrationTests dict =
             bracket (pure srv) stopServer $ \s -> do
               let radsecPort = serverBoundPorts s Map.! "radsec-dyn"
                   sendOnStream bs pid = do
-                    let req = finalizeRequest dict radsecSec True (Packet AccessRequest pid (Authenticator (BS.replicate 16 pid)) [RawAvp 1 "alice@tls"])
+                    let req = finaliseRequest dict radsecSec True (Packet AccessRequest pid (Authenticator (BS.replicate 16 pid)) [RawAvp 1 "alice@tls"])
                     sendFramedRadius bs (encodePacket req)
                     eRaw <- recvFramedRadius bs
                     raw <- either (assertFailure . T.unpack) pure eRaw
@@ -2450,7 +2450,7 @@ liveIntegrationTests dict =
                   bracket (pure sock) (\s -> Sock.close s `catch` (\(_ :: SomeException) -> pure ())) $ \_ -> do
                     Sock.connect sock (addrAddress ai)
                     bs <- connectRadSec tlsParams sock "127.0.0.1"
-                    let req = finalizeRequest dict radsecSec True (Packet AccessRequest pid (Authenticator (BS.replicate 16 pid)) [RawAvp 1 "mtls@test"])
+                    let req = finaliseRequest dict radsecSec True (Packet AccessRequest pid (Authenticator (BS.replicate 16 pid)) [RawAvp 1 "mtls@test"])
                     sendFramedRadius bs (encodePacket req)
                     eRaw <- recvFramedRadius bs
                     bsClose bs
@@ -2493,7 +2493,7 @@ liveIntegrationTests dict =
             eCa1After <- tryRadSecRequest port (Just (cli1Cert, cli1Key)) 6
             assertBool ("Expected old CA1-signed client cert to be rejected after CA rotation, got: " <> show (fmap pktCode eCa1After)) (either (\(_ :: SomeException) -> True) (const False) eCa1After)
     , testCase "Issue #104: structured trace-correlated INFO access logs for normal packets and log_requests toggle" $ do
-        -- 1. YAML config parsing defaults log_requests to True and honors explicit false
+        -- 1. YAML config parsing defaults log_requests to True and honours explicit false
         case parseConfigYaml "telemetry:\n  service_name: log-test\n" of
           Left err -> assertFailure ("Expected YAML parse success: " <> T.unpack err)
           Right c -> telLogRequests (cfgTelemetry c) @?= True
@@ -2528,7 +2528,7 @@ liveIntegrationTests dict =
           let port = serverBoundPorts s Map.! "udp-log"
               reqAuth1 = Authenticator (BS.replicate 16 0x41)
               statusAuth = Authenticator (BS.replicate 16 0x42)
-              statusPkt = finalizeRequest dict sec True (Packet StatusServer 43 statusAuth [])
+              statusPkt = finaliseRequest dict sec True (Packet StatusServer 43 statusAuth [])
           pkt1 <-
             either (assertFailure . T.unpack) pure $
               buildClientRequest
@@ -2573,7 +2573,7 @@ liveIntegrationTests dict =
         bracket (pure srvOff) stopServer $ \s -> do
           let port = serverBoundPorts s Map.! "udp-log"
               reqAuth2 = Authenticator (BS.replicate 16 0x43)
-              pkt2 = finalizeRequest dict sec True (Packet AccessRequest 44 reqAuth2 [])
+              pkt2 = finaliseRequest dict sec True (Packet AccessRequest 44 reqAuth2 [])
           resp2 <- sendUdpOnce port (encodePacket pkt2)
           pktCode resp2 @?= AccessAccept
           flushTelemetry (serverTelemetry s)
@@ -3434,7 +3434,7 @@ liveIntegrationTests dict =
                       (raw, peer) <- SB.recvFrom sock 4096
                       case decodePacket raw of
                         Right req ->
-                          -- Deliberately omit Message-Authenticator (use signResponse, NOT finalizeResponse True)
+                          -- Deliberately omit Message-Authenticator (use signResponse, NOT finaliseResponse True)
                           let stripped = signResponse upSec (pktAuthenticator req) (Packet AccessAccept (pktId req) zeroAuthenticator [RawAvp 18 "stripped"])
                            in SB.sendAllTo sock (encodePacket stripped) peer
                         Left _ -> pure ()
@@ -3485,7 +3485,7 @@ liveIntegrationTests dict =
                   }
           bracket (startServer cfg Nothing >>= either (fail . T.unpack) pure) stopServer $ \srv -> do
             Just authPort <- pure (Map.lookup "auth-122" (serverBoundPorts srv))
-            let req = finalizeRequest dict cliSec True (Packet AccessRequest 9 (Authenticator (BS.replicate 16 0x33)) [RawAvp 1 "alice"])
+            let req = finaliseRequest dict cliSec True (Packet AccessRequest 9 (Authenticator (BS.replicate 16 0x33)) [RawAvp 1 "alice"])
             mReply <- sendUdpOnceMaybe dict authPort (encodePacket req)
             -- Must NOT launder/re-sign the stripped upstream reply!
             mReply @?= Nothing
@@ -4149,7 +4149,7 @@ liveIntegrationTests dict =
         packetCodeMetricLabel (UnknownCode 255) @?= "UnknownCode"
         packetCodeMetricLabel AccessRequest @?= "AccessRequest"
 
-        -- 3. Sanitized label deduplication, gauge/up-down # TYPE merge, and max-series cap
+        -- 3. Sanitised label deduplication, gauge/up-down # TYPE merge, and max-series cap
         reg <- newPrometheusRegistryWithMaxSeries 3
         observePrometheusMetric reg (MetricPoint "test.dup" MetricCounter 1.0 0 [("a.b", "v1"), ("a-b", "v2")])
         observePrometheusMetric reg (MetricPoint "test.shared" MetricUpDownCounter 2.0 0 [("k", "u")])
@@ -4595,7 +4595,7 @@ liveIntegrationTests dict =
                     case decodePacket raw of
                       Right req ->
                         -- Intentionally omit Proxy-State from reply
-                        let badReply = finalizeResponse dict upSec (pktAuthenticator req) True (Packet AccessAccept (pktId req) (pktAuthenticator req) [RawAvp 18 "no-ps"])
+                        let badReply = finaliseResponse dict upSec (pktAuthenticator req) True (Packet AccessAccept (pktId req) (pktAuthenticator req) [RawAvp 18 "no-ps"])
                          in SB.sendAllTo noPsSock (encodePacket badReply) peer `catch` (\(_ :: SomeException) -> pure ())
                       Left _ -> pure ()
                 )
@@ -4628,7 +4628,7 @@ liveIntegrationTests dict =
                     pinCache <- newChallengePinCache 4 60
                     mr <- newMuxRuntime pm ht pinCache tel
                     let reqAuth = Authenticator (BS.replicate 16 0x33)
-                        reqPkt = finalizeRequest dict cliSec True (Packet AccessRequest 7 reqAuth [RawAvp 1 "alice"])
+                        reqPkt = finaliseRequest dict cliSec True (Packet AccessRequest 7 reqAuth [RawAvp 1 "alice"])
                         rctx = RequestContext (ClientDef (ClientId "c-mux") "c-mux" "127.0.0.1/32" cliSec Nothing False Nothing Nothing Nothing) (PeerAddr "127.0.0.1" 12345) TransportUDP RoleAuth Radius10 False
                         planWin =
                           MuxPlan
@@ -4712,7 +4712,7 @@ liveIntegrationTests dict =
                   Right req | pktCode req == StatusServer ->
                     case validateEapSecurity dict curSec (pktAuthenticator req) req of
                       Right () ->
-                        let reply = finalizeResponse dict curSec (pktAuthenticator req) True (Packet AccessAccept (pktId req) (pktAuthenticator req) [])
+                        let reply = finaliseResponse dict curSec (pktAuthenticator req) True (Packet AccessAccept (pktId req) (pktAuthenticator req) [])
                          in SB.sendAllTo upSock (encodePacket reply) peer `catch` (\(_ :: SomeException) -> pure ())
                       Left _ -> pure ()
                   _ -> pure ()
@@ -5142,7 +5142,7 @@ liveIntegrationTests dict =
             satPkt = applyAcctDelayTime dict 100 maxDelayPkt
         getAttrByName dict "Acct-Delay-Time" satPkt @?= Right (Just (ValWord32 maxBound))
 
-        -- 5. realizeDecision suppresses Access-Reject on Accounting-Request (returns Nothing)
+        -- 5. realiseDecision suppresses Access-Reject on Accounting-Request (returns Nothing)
         bracket (newUpstreamPoolManager []) closeUpstreamPoolManager $ \pm ->
           bracket (startTelemetry defaultTelemetryConfig) shutdownTelemetry $ \tel ->
             bracket (startHealthTracker dict pm tel []) stopHealthTracker $ \ht -> do
@@ -5152,11 +5152,11 @@ liveIntegrationTests dict =
                   acctReq = Packet AccountingRequest 9 zeroAuthenticator [RawAvp 1 "alice"]
                   authReq = Packet AccessRequest 10 zeroAuthenticator [RawAvp 1 "alice"]
                   coaReq = Packet CoARequest 11 zeroAuthenticator [RawAvp 1 "alice"]
-              mAcctRej <- realizeDecision dict Map.empty mr sampleContext dummySpanCtx acctReq (DecisionReject [RawAvp 18 "denied"])
+              mAcctRej <- realiseDecision dict Map.empty mr sampleContext dummySpanCtx acctReq (DecisionReject [RawAvp 18 "denied"])
               mAcctRej @?= Nothing
-              mAuthRej <- realizeDecision dict Map.empty mr sampleContext dummySpanCtx authReq (DecisionReject [RawAvp 18 "denied"])
+              mAuthRej <- realiseDecision dict Map.empty mr sampleContext dummySpanCtx authReq (DecisionReject [RawAvp 18 "denied"])
               (pktCode <$> mAuthRej) @?= Just AccessReject
-              mCoaRej <- realizeDecision dict Map.empty mr sampleContext dummySpanCtx coaReq (DecisionReject [])
+              mCoaRej <- realiseDecision dict Map.empty mr sampleContext dummySpanCtx coaReq (DecisionReject [])
               (pktCode <$> mCoaRej) @?= Just CoANak
 
         -- 6. PredAttrEquals checks all AVP occurrences and uses formatAttrValue / IPv6 equivalence
@@ -5169,7 +5169,7 @@ liveIntegrationTests dict =
         assertBool "PredAttrEquals matches expanded IPv6 equivalent" (evalPredicate dict sampleContext ipv6Pkt (PredAttrEquals "Framed-IPv6-Address" "2001:0db8:0000:0000:0000:0000:0000:0001"))
         assertBool "PredAttrEquals rejects non-matching IPv6" (not (evalPredicate dict sampleContext ipv6Pkt (PredAttrEquals "Framed-IPv6-Address" "2001:db8::2")))
     , testCase "Issue #119: RadSec omits RFC 6066 literal IPv4/IPv6 SNI and validates X.509 IP SANs over 127.0.0.1 and ::1" $ do
-        -- 1. Pure literal-IP detection and TLS.ClientParams SNI behavior
+        -- 1. Pure literal-IP detection and TLS.ClientParams SNI behaviour
         parseLiteralIpBytes "127.0.0.1" @?= Just (BS.pack [127, 0, 0, 1])
         parseLiteralIpBytes "::1" @?= Just (BS.replicate 15 0 <> BS.singleton 1)
         parseLiteralIpBytes "[::1]" @?= Just (BS.replicate 15 0 <> BS.singleton 1)
@@ -5352,7 +5352,7 @@ liveIntegrationTests dict =
           flip finally (Sock.close connSock `catch` (\(_ :: SomeException) -> pure ())) $ do
             addrFamily winAi @?= Sock.AF_INET
             bs <- socketToByteStream connSock "he-v4"
-            let req = finalizeRequest dict sec True (Packet AccessRequest 1 (Authenticator (BS.replicate 16 0x16)) [RawAvp 1 "he"])
+            let req = finaliseRequest dict sec True (Packet AccessRequest 1 (Authenticator (BS.replicate 16 0x16)) [RawAvp 1 "he"])
             sendFramedRadius bs (encodePacket req)
             eRaw <- recvFramedRadius bs
             raw <- either (assertFailure . T.unpack) pure eRaw
@@ -5377,7 +5377,7 @@ liveIntegrationTests dict =
           flip finally (Sock.close connSock `catch` (\(_ :: SomeException) -> pure ())) $ do
             addrFamily winAi @?= Sock.AF_INET6
             bs <- socketToByteStream connSock "he-v6"
-            let req = finalizeRequest dict sec True (Packet AccessRequest 2 (Authenticator (BS.replicate 16 0x17)) [RawAvp 1 "he6"])
+            let req = finaliseRequest dict sec True (Packet AccessRequest 2 (Authenticator (BS.replicate 16 0x17)) [RawAvp 1 "he6"])
             sendFramedRadius bs (encodePacket req)
             eRaw <- recvFramedRadius bs
             raw <- either (assertFailure . T.unpack) pure eRaw
@@ -5554,10 +5554,10 @@ liveIntegrationTests dict =
                       assertBool ("Expected ipv6 metric in /metrics response, got: " <> show body) ("airdash_ipv6_test{family=\"ipv6\"} 7.0" `BS.isInfixOf` body)
     , testCase "Issue #145: telemetry PII redaction/hashing, airdash-client --secret-file/AIRDASH_SECRET, and YAML file/env secret loading" $ do
         -- 1. Pure PII sanitization & TelemetryConfig Show redaction of telPiiHashKey
-        sanitizePii PiiRaw Nothing "alice@corp" @?= "alice@corp"
-        sanitizePii PiiRedact Nothing "alice@corp" @?= "[redacted]"
-        let hNoKey = sanitizePii PiiHash Nothing "alice@corp"
-            hKeyed = sanitizePii PiiHash (Just "pepper-145") "alice@corp"
+        sanitisePii PiiRaw Nothing "alice@corp" @?= "alice@corp"
+        sanitisePii PiiRedact Nothing "alice@corp" @?= "[redacted]"
+        let hNoKey = sanitisePii PiiHash Nothing "alice@corp"
+            hKeyed = sanitisePii PiiHash (Just "pepper-145") "alice@corp"
         assertBool "PiiHash emits sha256: prefix" ("sha256:" `T.isPrefixOf` hNoKey)
         assertBool "Keyed PiiHash differs from unkeyed hash" (hNoKey /= hKeyed)
         let telWithKey = defaultTelemetryConfig {telPiiMode = PiiHash, telPiiHashKey = Just "SUPER_PII_KEY_145"}
@@ -5624,7 +5624,7 @@ liveIntegrationTests dict =
         assertBool "radius.user redacted in access log" (any (\l -> lookup "radius.user" (lrAttributes l) == Just "[redacted]") redLogs)
 
         (hashLogs, _) <- runPiiServer PiiHash (Just "pepper-145")
-        let expectedUserHash = sanitizePii PiiHash (Just "pepper-145") "alice-pii@secret.corp"
+        let expectedUserHash = sanitisePii PiiHash (Just "pepper-145") "alice-pii@secret.corp"
         assertBool "Raw User-Name must NOT appear in log body under PiiHash" (all (\l -> not ("alice-pii@secret.corp" `T.isInfixOf` lrBody l)) hashLogs)
         assertBool "Hashed radius.user present in access log" (any (\l -> lookup "radius.user" (lrAttributes l) == Just expectedUserHash) hashLogs)
 
@@ -6118,7 +6118,7 @@ liveIntegrationTests dict =
                   ( \i -> do
                       let reqAuth = Authenticator (putWord32BE (fromIntegral i :: Word32) <> BS.replicate 12 0x44)
                       sendToUpstream mgr (TargetId "scale-tcp") 5000 $ \pid ->
-                        pure (finalizeRequest dict tcpSec True (Packet AccessRequest pid reqAuth []))
+                        pure (finaliseRequest dict tcpSec True (Packet AccessRequest pid reqAuth []))
                   )
                   ([1 .. 300] :: [Int])
                 )
@@ -6136,7 +6136,7 @@ liveIntegrationTests dict =
                 ( \i -> do
                     let reqAuth = Authenticator (putWord32BE (fromIntegral i :: Word32) <> BS.replicate 12 0x55)
                     sendToUpstream mgr (TargetId "exh-up") 5000 $ \pid ->
-                      pure (finalizeRequest dict (SharedSecret "exh-sec") True (Packet AccessRequest pid reqAuth []))
+                      pure (finaliseRequest dict (SharedSecret "exh-sec") True (Packet AccessRequest pid reqAuth []))
                 )
                 ([1 .. 257] :: [Int])
               )
@@ -6249,7 +6249,7 @@ liveIntegrationTests dict =
                 mapM_
                   ( \i -> do
                       let reqAuth = Authenticator (putWord32BE (fromIntegral i :: Word32) <> BS.replicate 12 0x77)
-                          reqPkt = finalizeRequest dict cliSec True (Packet AccessRequest (fromIntegral i) reqAuth [])
+                          reqPkt = finaliseRequest dict cliSec True (Packet AccessRequest (fromIntegral i) reqAuth [])
                           plan =
                             MuxPlan
                               { mpTargets = [TargetId "fast-153", TargetId "slow-153"]
@@ -6286,7 +6286,7 @@ liveIntegrationTests dict =
                 pure ()
               let reqAuth = Authenticator (BS.replicate 16 0x91)
               res <- sendToUpstream mgr (TargetId "udp-154") 2000 $ \pid ->
-                pure (finalizeRequest dict udpSec True (Packet AccessRequest pid reqAuth []))
+                pure (finaliseRequest dict udpSec True (Packet AccessRequest pid reqAuth []))
               case res of
                 Right p -> pktCode p @?= AccessAccept
                 Left err -> assertFailure ("UDP pool leaked PacketIds after buildPkt exceptions: " <> T.unpack err)
@@ -6305,7 +6305,7 @@ liveIntegrationTests dict =
                 pure ()
               let reqAuth = Authenticator (BS.replicate 16 0x92)
               res <- sendToUpstream mgr (TargetId "tcp-154") 2000 $ \pid ->
-                pure (finalizeRequest dict tcpSec True (Packet AccessRequest pid reqAuth []))
+                pure (finaliseRequest dict tcpSec True (Packet AccessRequest pid reqAuth []))
               case res of
                 Right p -> pktCode p @?= AccessAccept
                 Left err -> assertFailure ("Stream pool leaked PacketIds after buildPkt exceptions: " <> T.unpack err)
@@ -6517,7 +6517,7 @@ liveIntegrationTests dict =
                             Left _ -> pure Nothing
                             Right req -> do
                               let psEcho = [a | a <- pktAvps req, avpType a == 33]
-                                  resp = finalizeResponse dict upSec (pktAuthenticator req) True (Packet AccessAccept (pktId req) (pktAuthenticator req) (bigRespAvps <> psEcho))
+                                  resp = finaliseResponse dict upSec (pktAuthenticator req) True (Packet AccessAccept (pktId req) (pktAuthenticator req) (bigRespAvps <> psEcho))
                               pure (either (const Nothing) Just (encodePacketWithMaxLen maxStreamPacketLength resp))
                     )
                       `catch` (\(_ :: SomeException) -> Sock.close cSock `catch` (\(_ :: SomeException) -> pure ()))
@@ -6647,7 +6647,7 @@ liveIntegrationTests dict =
                 eUdpDisallowed <- sendClientRequest dict (ClientTarget "127.0.0.1" udpPort cliSec TransportUDP Nothing) (singleShotPolicy 250) (Just 8) True AccountingRequest [("User-Name", "udp-acct"), ("Acct-Status-Type", "1")] (\_ _ -> pure ())
                 assertBool "UDP must silently drop disallowed role packet without Protocol-Error" (either (const True) (const False) eUdpDisallowed)
     , testCase "Issue #112: pure X.509 certificate identity matching (CN, SAN DNS/URI/IP, SHA-256), precedence, and YAML config validation" $ do
-        -- 1. Pure DNS wildcard (RFC 6125 single-label leading wildcard) & fingerprint normalization
+        -- 1. Pure DNS wildcard (RFC 6125 single-label leading wildcard) & fingerprint normalisation
         assertBool "Exact case-insensitive DNS match" (dnsNameMatchesPattern "Rad1.Partner.Example" "rad1.partner.example")
         assertBool "Single-label leading wildcard matches" (dnsNameMatchesPattern "*.partner.example" "rad1.partner.example")
         assertBool "Wildcard does not match apex domain" (not (dnsNameMatchesPattern "*.partner.example" "partner.example"))
@@ -6657,10 +6657,10 @@ liveIntegrationTests dict =
 
         let hex64 = T.replicate 32 "ab"
             colonHex = "SHA256:" <> T.intercalate ":" (replicate 32 "AB")
-        normalizeSha256Fingerprint colonHex @?= Right hex64
-        normalizeSha256Fingerprint hex64 @?= Right hex64
-        assertBool "Short SHA-256 rejected" (either (const True) (const False) (normalizeSha256Fingerprint "abcd"))
-        assertBool "Non-hex SHA-256 rejected" (either (const True) (const False) (normalizeSha256Fingerprint (T.replicate 64 "z")))
+        normaliseSha256Fingerprint colonHex @?= Right hex64
+        normaliseSha256Fingerprint hex64 @?= Right hex64
+        assertBool "Short SHA-256 rejected" (either (const True) (const False) (normaliseSha256Fingerprint "abcd"))
+        assertBool "Non-hex SHA-256 rejected" (either (const True) (const False) (normaliseSha256Fingerprint (T.replicate 64 "z")))
 
         -- 2. Synthetic X.509 leaf certificate with CN + SAN DNS/URI/IPv4/IPv6 + SHA-256
         withSystemTempDirectory "airdash-112-certmatch" $ \tmpDir -> do
@@ -6932,8 +6932,8 @@ liveIntegrationTests dict =
             Just im <- pure (getInMemoryTelemetry (serverTelemetry srv))
             metrics <- readTVarIO (imMetrics im)
             assertBool
-              ("Expected unauthorized_cert rejection metric, got: " <> show metrics)
-              (any (\mp -> mpName mp == "airdash.connections.rejected" && ("reason", "unauthorized_cert") `elem` mpAttributes mp) metrics)
+              ("Expected unauthorised_cert rejection metric, got: " <> show metrics)
+              (any (\mp -> mpName mp == "airdash.connections.rejected" && ("reason", "unauthorised_cert") `elem` mpAttributes mp) metrics)
     , testCase "Issue #113: live RadSec CRL revocation, hot-reload via reloadTlsCertificates, and expired CRL fail-closed" $ do
         withSystemTempDirectory "airdash-113-crl" $ \tmpDir -> do
           let caCnf = tmpDir </> "ca.cnf"
@@ -7509,7 +7509,7 @@ liveIntegrationTests dict =
                                 either (const (Packet replyCode (pktId revReq) (pktAuthenticator revReq) psEcho)) id $
                                   setAttrByName dict "Reply-Message" (ValText msg) $
                                     Packet replyCode (pktId revReq) (pktAuthenticator revReq) psEcho
-                              signed = finalizeResponse dict nasSec (pktAuthenticator revReq) True baseReply
+                              signed = finaliseResponse dict nasSec (pktAuthenticator revReq) True baseReply
                           pure (Just (encodePacket signed))
 
             Right rcc <- buildClientRadSecContext "127.0.0.1" radPort (Just cliTls)
@@ -7522,7 +7522,7 @@ liveIntegrationTests dict =
                       either (error . show) id $
                         setAttrByName dict "User-Name" (ValText "alice@example.com") (Packet AccountingRequest pid zeroAuthenticator [])
                           >>= setAttrByName dict "Acct-Session-Id" (ValText "sess-rev-19")
-                pure (finalizeRequest dict nasSec True baseAcct)
+                pure (finaliseRequest dict nasSec True baseAcct)
             pktCode acctResp @?= AccountingResponse
             waitUntil 1000 ((== 1) <$> serverReverseCoaConnCount srv (ClientId "nas-rev"))
             connCnt <- serverReverseCoaConnCount srv (ClientId "nas-rev")
@@ -7536,7 +7536,7 @@ liveIntegrationTests dict =
                   either (error . show) id $
                     setAttrByName dict "User-Name" (ValText "alice@example.com") (Packet CoARequest 10 zeroAuthenticator [psAvp])
                       >>= setAttrByName dict "Event-Timestamp" (ValTime revNowSec)
-                coaReqSigned = finalizeRequest dict coaCtrlSec True coaReqBase
+                coaReqSigned = finaliseRequest dict coaCtrlSec True coaReqBase
             coaReply <- sendUdpOnce coaPort (encodePacket coaReqSigned)
             pktCode coaReply @?= CoAAck
             assertBool "CoA-ACK authenticator valid" (verifyResponseAuth coaCtrlSec (pktAuthenticator coaReqSigned) coaReply)
@@ -7548,7 +7548,7 @@ liveIntegrationTests dict =
                   either (error . show) id $
                     setAttrByName dict "Acct-Session-Id" (ValText "sess-rev-19") (Packet DisconnectRequest 11 zeroAuthenticator [])
                       >>= setAttrByName dict "Event-Timestamp" (ValTime revNowSec)
-                discReqSigned = finalizeRequest dict coaCtrlSec True discReqBase
+                discReqSigned = finaliseRequest dict coaCtrlSec True discReqBase
             discReply <- sendUdpOnce coaPort (encodePacket discReqSigned)
             pktCode discReply @?= DisconnectAck
             assertBool "Disconnect-ACK authenticator valid" (verifyResponseAuth coaCtrlSec (pktAuthenticator discReqSigned) discReply)
@@ -7567,7 +7567,7 @@ liveIntegrationTests dict =
             connCntAfter <- serverReverseCoaConnCount srv (ClientId "nas-rev")
             connCntAfter @?= 0
             let discUnroutable =
-                  finalizeRequest dict coaCtrlSec True $
+                  finaliseRequest dict coaCtrlSec True $
                     either (error . show) id $
                       setAttrByName dict "Acct-Session-Id" (ValText "sess-rev-19") (Packet DisconnectRequest 12 zeroAuthenticator [RawAvp 33 "nak-ps"])
                         >>= setAttrByName dict "Event-Timestamp" (ValTime revNowSec)
@@ -7583,7 +7583,7 @@ liveIntegrationTests dict =
             flip finally (closeStreamClientPool passivePool) $ do
               Right _ <-
                 sendViaStreamPoolVerified passivePool 3000 (\req resp -> verifyResponseAuth nasSec (pktAuthenticator req) resp) $ \pid ->
-                  pure (finalizeRequest dict nasSec True (Packet AccessRequest pid zeroAuthenticator []))
+                  pure (finaliseRequest dict nasSec True (Packet AccessRequest pid zeroAuthenticator []))
               waitUntil 1000 ((== 1) <$> serverReverseCoaConnCount srv (ClientId "nas-rev"))
               eDropped <- sendReverseCoa srv (ClientId "nas-rev") (Packet DisconnectRequest 0 zeroAuthenticator []) 250
               assertBool ("Expected reverse CoA to time out on non-reverse-CoA peer, got: " <> show eDropped) (either (const True) (const False) eDropped)
@@ -7674,7 +7674,7 @@ liveIntegrationTests dict =
                               either (const (Packet DisconnectAck (pktId revReq) (pktAuthenticator revReq) [])) id $
                                 setAttrByName dict "Reply-Message" (ValText "leaf-multihop-ack") $
                                   Packet DisconnectAck (pktId revReq) (pktAuthenticator revReq) [a | a <- pktAvps revReq, avpType a == 33]
-                        pure (Just (encodePacket (finalizeResponse dict nasSec (pktAuthenticator revReq) True baseReply)))
+                        pure (Just (encodePacket (finaliseResponse dict nasSec (pktAuthenticator revReq) True baseReply)))
                       _ -> pure Nothing
               Right leafRcc <- buildClientRadSecContext "127.0.0.1" proxyPort (Just cliTls)
               leafCtxVar <- newTVarIO (Right leafRcc)
@@ -7686,7 +7686,7 @@ liveIntegrationTests dict =
                           either (error . show) id $
                             setAttrByName dict "Acct-Session-Id" (ValText "multihop-sess-19") $
                               Packet AccountingRequest pid zeroAuthenticator []
-                    pure (finalizeRequest dict nasSec True baseAcct)
+                    pure (finaliseRequest dict nasSec True baseAcct)
                 pktCode acctReply @?= AccountingResponse
                 waitUntil 1000 ((== 1) <$> serverReverseCoaConnCount upSrv (ClientId "proxy-hop"))
                 mhNow <- getCurrentTime
@@ -8188,7 +8188,7 @@ liveIntegrationTests dict =
               let reqAuthPap = Authenticator (BS.pack [101 .. 116])
                   upwDef = maybe (error "User-Password missing from dict") id (lookupByName "User-Password" dict)
                   pap10Req =
-                    finalizeRequest dict udpCliSec True $
+                    finaliseRequest dict udpCliSec True $
                       either (error . show) id $
                         setEncryptedAttr dict (adOid upwDef) udpCliSec reqAuthPap (BS.pack [0x80, 0x01]) Nothing "secret-pap-10-to-11" $
                           Packet AccessRequest 21 reqAuthPap [RawAvp 1 "pap-user"]
@@ -8199,11 +8199,11 @@ liveIntegrationTests dict =
               getDecryptedAttr dict (adOid tunPwDef) udpCliSec reqAuthPap pap10Resp @?= Right (Just (Just 0, "tun-from-11"))
               getDecryptedAttr dict (adOid mppeSendDef) udpCliSec reqAuthPap pap10Resp @?= Right (Just (Nothing, "mppe-key-from-11"))
 
-              -- 5b. Legacy UDP/1.0 CHAP WITHOUT CHAP-Challenge -> Proxy materializes CHAP-Challenge -> RadSec/1.1 verifyChapStrict succeeds!
+              -- 5b. Legacy UDP/1.0 CHAP WITHOUT CHAP-Challenge -> Proxy materialises CHAP-Challenge -> RadSec/1.1 verifyChapStrict succeeds!
               let reqAuthChap = Authenticator (BS.pack [121 .. 136])
                   chapHash = computeChapResponse 9 "secret-chap-10-to-11" (unAuthenticator reqAuthChap)
                   chap10Req =
-                    finalizeRequest dict udpCliSec True $
+                    finaliseRequest dict udpCliSec True $
                       Packet AccessRequest 22 reqAuthChap [RawAvp 1 "chap-user", RawAvp 3 (BS.cons 9 chapHash)]
               chap10Resp <- sendUdpOnce udpInPort (encodePacket chap10Req)
               pktCode chap10Resp @?= AccessAccept
@@ -8391,7 +8391,7 @@ liveIntegrationTests dict =
                   pure (localPort, pkt)
 
           -- 2a. Missing Event-Timestamp on CoA-Request -> CoA-NAK with Error-Cause 402, action NOT executed
-          let missingCoa = finalizeRequest dict coaSec True (Packet CoARequest 10 zeroAuthenticator [RawAvp 33 "ps-missing"])
+          let missingCoa = finaliseRequest dict coaSec True (Packet CoARequest 10 zeroAuthenticator [RawAvp 33 "ps-missing"])
           (_, missingCoaResp) <- sendFromFreshSocket (encodePacket missingCoa)
           pktCode missingCoaResp @?= CoANak
           assertBool "Missing-TS CoA-NAK auth valid" (verifyResponseAuth coaSec (pktAuthenticator missingCoa) missingCoaResp)
@@ -8399,13 +8399,13 @@ liveIntegrationTests dict =
           assertBool "Missing-TS CoA-NAK echoed Proxy-State" (RawAvp 33 "ps-missing" `elem` pktAvps missingCoaResp)
 
           -- 2b. Missing Event-Timestamp on Disconnect-Request -> Disconnect-NAK with Error-Cause 402
-          let missingDisc = finalizeRequest dict coaSec True (Packet DisconnectRequest 11 zeroAuthenticator [])
+          let missingDisc = finaliseRequest dict coaSec True (Packet DisconnectRequest 11 zeroAuthenticator [])
           (_, missingDiscResp) <- sendFromFreshSocket (encodePacket missingDisc)
           pktCode missingDiscResp @?= DisconnectNak
           getAttrByName dict "Error-Cause" missingDiscResp @?= Right (Just (ValWord32 402))
 
           -- 2c. Malformed Event-Timestamp (2 bytes instead of 4) -> CoA-NAK with Error-Cause 404
-          let malformedCoa = finalizeRequest dict coaSec True (Packet CoARequest 12 zeroAuthenticator [RawAvp 55 "\xaa\xbb"])
+          let malformedCoa = finaliseRequest dict coaSec True (Packet CoARequest 12 zeroAuthenticator [RawAvp 55 "\xaa\xbb"])
           (_, malformedResp) <- sendFromFreshSocket (encodePacket malformedCoa)
           pktCode malformedResp @?= CoANak
           getAttrByName dict "Error-Cause" malformedResp @?= Right (Just (ValWord32 404))
@@ -8413,7 +8413,7 @@ liveIntegrationTests dict =
           -- 2d. Duplicate Event-Timestamp -> CoA-NAK with Error-Cause 404
           nowUtc <- getCurrentTime
           let nowEpoch = fromIntegral (floor (utcTimeToPOSIXSeconds nowUtc) :: Integer) :: Word32
-              dupTsCoa = finalizeRequest dict coaSec True (Packet CoARequest 13 zeroAuthenticator [tsAvp nowEpoch, tsAvp nowEpoch])
+              dupTsCoa = finaliseRequest dict coaSec True (Packet CoARequest 13 zeroAuthenticator [tsAvp nowEpoch, tsAvp nowEpoch])
           (_, dupTsResp) <- sendFromFreshSocket (encodePacket dupTsCoa)
           pktCode dupTsResp @?= CoANak
           getAttrByName dict "Error-Cause" dupTsResp @?= Right (Just (ValWord32 404))
@@ -8422,7 +8422,7 @@ liveIntegrationTests dict =
 
           -- 2e. Valid CoA-Request executes once; replaying identical bytes from a DIFFERENT UDP source port
           -- returns the cached CoA-ACK without re-executing the action
-          let validCoa = finalizeRequest dict coaSec True (Packet CoARequest 41 zeroAuthenticator [tsAvp nowEpoch])
+          let validCoa = finaliseRequest dict coaSec True (Packet CoARequest 41 zeroAuthenticator [tsAvp nowEpoch])
               validCoaWire = encodePacket validCoa
           (port1, ack1) <- sendFromFreshSocket validCoaWire
           pktCode ack1 @?= CoAAck
@@ -8446,7 +8446,7 @@ liveIntegrationTests dict =
           -- 2g. Distinct valid Disconnect-Request executes once, and port-shifted replay does NOT re-execute
           nowUtc2 <- getCurrentTime
           let nowEpoch2 = fromIntegral (floor (utcTimeToPOSIXSeconds nowUtc2) :: Integer) :: Word32
-              validDisc = finalizeRequest dict coaSec True (Packet DisconnectRequest 42 zeroAuthenticator [tsAvp nowEpoch2])
+              validDisc = finaliseRequest dict coaSec True (Packet DisconnectRequest 42 zeroAuthenticator [tsAvp nowEpoch2])
               validDiscWire = encodePacket validDisc
           (dPort1, dAck1) <- sendFromFreshSocket validDiscWire
           pktCode dAck1 @?= DisconnectAck
@@ -8651,7 +8651,7 @@ liveIntegrationTests dict =
               assertBool ("Expected up-1 in /v1/status: " <> BS8.unpack bStatus) ("\"up-1\"" `BS.isInfixOf` bStatus)
 
               -- 2c. Live RADIUS request succeeds while up-1 is undrained
-              let mkReq i = finalizeRequest dict cliSec True (Packet AccessRequest i (Authenticator (BS.replicate 16 i)) [RawAvp 1 "alice"])
+              let mkReq i = finaliseRequest dict cliSec True (Packet AccessRequest i (Authenticator (BS.replicate 16 i)) [RawAvp 1 "alice"])
               r1 <- sendUdpOnce radPort (encodePacket (mkReq 1))
               pktCode r1 @?= AccessAccept
 
@@ -8828,9 +8828,9 @@ liveIntegrationTests dict =
                             DisconnectRequest ->
                               let nak0 = Packet DisconnectNak (pktId req) (pktAuthenticator req) []
                                   nak1 = either (const nak0) id (setAttrByName dict "Error-Cause" (ValWord32 503) nak0)
-                               in finalizeResponse dict coaSec (pktAuthenticator req) True nak1
+                               in finaliseResponse dict coaSec (pktAuthenticator req) True nak1
                             _ ->
-                              finalizeResponse dict coaSec (pktAuthenticator req) True (Packet CoAAck (pktId req) (pktAuthenticator req) [])
+                              finaliseResponse dict coaSec (pktAuthenticator req) True (Packet CoAAck (pktId req) (pktAuthenticator req) [])
                     SB.sendAllTo sock (encodePacket resp) peer `catch` (\(_ :: SomeException) -> pure ())
                   _ -> pure ()
               pure (port, sock, worker)
@@ -9071,7 +9071,7 @@ liveIntegrationTests dict =
                   revHandled <- async $ do
                     Right rawRev <- recvFramedRadius bs
                     Right revReq <- pure (decodePacket rawRev)
-                    let revAck = finalizeResponse dict radSecSecret (pktAuthenticator revReq) True (Packet DisconnectAck (pktId revReq) (pktAuthenticator revReq) [])
+                    let revAck = finaliseResponse dict radSecSecret (pktAuthenticator revReq) True (Packet DisconnectAck (pktId revReq) (pktAuthenticator revReq) [])
                     sendFramedRadius bs (encodePacket revAck)
                     pure (pktCode revReq)
 
@@ -9112,9 +9112,9 @@ liveIntegrationTests dict =
                             DisconnectRequest ->
                               let nak0 = Packet DisconnectNak (pktId req) (pktAuthenticator req) []
                                   nak1 = either (const nak0) id (setAttrByName dict "Error-Cause" (ValWord32 503) nak0)
-                               in finalizeResponse dict coaSec (pktAuthenticator req) True nak1
+                               in finaliseResponse dict coaSec (pktAuthenticator req) True nak1
                             _ ->
-                              finalizeResponse dict coaSec (pktAuthenticator req) True (Packet CoAAck (pktId req) (pktAuthenticator req) [])
+                              finaliseResponse dict coaSec (pktAuthenticator req) True (Packet CoAAck (pktId req) (pktAuthenticator req) [])
                     SB.sendAllTo sock (encodePacket resp) peer `catch` (\(_ :: SomeException) -> pure ())
                   _ -> pure ()
               pure (port, sock, worker)
@@ -9485,7 +9485,7 @@ liveIntegrationTests dict =
                       then dynAuthNakAvps dict errorCauseSessionNotFound
                       else []
                   psEcho = [a | a <- pktAvps req, avpType a == 33]
-                  resp = finalizeResponse dict secHop2Nas (pktAuthenticator req) True (Packet respCode (pktId req) (pktAuthenticator req) (extraAvps <> psEcho))
+                  resp = finaliseResponse dict secHop2Nas (pktAuthenticator req) True (Packet respCode (pktId req) (pktAuthenticator req) (extraAvps <> psEcho))
               void (SB.sendAllTo nasSock (encodePacket resp) peerSa)
 
         -- Also allocate a closed UDP port to test 509 Proxy Processing Error on timeout
@@ -9789,7 +9789,7 @@ liveIntegrationTests dict =
                 Right req ->
                   when (verifyRequestAuth upSec req) $ do
                     atomically (modifyTVar' receivedVar (<> [req]))
-                    let resp = finalizeResponse dict upSec (pktAuthenticator req) False (Packet AccountingResponse (pktId req) (pktAuthenticator req) [])
+                    let resp = finaliseResponse dict upSec (pktAuthenticator req) False (Packet AccountingResponse (pktId req) (pktAuthenticator req) [])
                     void (SB.sendAllTo upSock (encodePacket resp) peerSa)
             flip finally (cancel upWorker >> Sock.close upSock) $ do
               waitUntil 3000 ((== 0) . wsQueueDepth <$> getDetailWalStats dw)
@@ -10047,7 +10047,7 @@ mockReplyFor dict secret sendChallenge msg req =
           _ -> if sendChallenge then AccessChallenge else AccessAccept
       psEcho = [a | a <- pktAvps req, avpType a == 33]
       avps = [RawAvp 18 (TE.encodeUtf8 msg)] <> ([RawAvp 24 "pin-state-xyz" | sendChallenge]) <> psEcho
-   in finalizeResponse dict secret (pktAuthenticator req) True (Packet code (pktId req) (pktAuthenticator req) avps)
+   in finaliseResponse dict secret (pktAuthenticator req) True (Packet code (pktId req) (pktAuthenticator req) avps)
 
 startMockUdpUpstream :: Dictionary -> SharedSecret -> TVar Int -> Bool -> Int -> Text -> IO (Int, Socket, Async ())
 startMockUdpUpstream dict secret hitsVar sendChallenge delayUs msg = do
@@ -10137,7 +10137,7 @@ startToggleStatusUpstream dict secret respondVar = do
       when alive $
         case decodePacket raw of
           Right req | pktCode req == StatusServer -> do
-            let reply = finalizeResponse dict secret (pktAuthenticator req) True (Packet AccessAccept (pktId req) (pktAuthenticator req) [])
+            let reply = finaliseResponse dict secret (pktAuthenticator req) True (Packet AccessAccept (pktId req) (pktAuthenticator req) [])
             SB.sendAllTo sock (encodePacket reply) peer `catch` (\(_ :: SomeException) -> pure ())
           _ -> pure ()
       loop sock
@@ -10717,7 +10717,7 @@ attrFilterTests dict =
                             =<< addAttrByName dict "Filter-Id" (ValText "admin-superuser")
                             =<< setAttrByName dict "Framed-Pool" (ValText "secret-pool")
                             (Packet AccessAccept (pktId req) (pktAuthenticator req) psAvps)
-                      finalResp = finalizeResponse dict upSec (pktAuthenticator req) True respBase
+                      finalResp = finaliseResponse dict upSec (pktAuthenticator req) True respBase
                   SB.sendAllTo sock (encodePacket finalResp) peer
             pure (port, sock, worker)
           )
@@ -11171,7 +11171,7 @@ roamingFederationTests dict =
                 case decodePacket raw of
                   Right req | pktCode req == AccountingRequest -> do
                     atomically (modifyTVar' replayedVar (+ 1))
-                    let resp = finalizeResponse dict upSec (pktAuthenticator req) False (Packet AccountingResponse (pktId req) (pktAuthenticator req) [])
+                    let resp = finaliseResponse dict upSec (pktAuthenticator req) False (Packet AccountingResponse (pktId req) (pktAuthenticator req) [])
                     SB.sendAllTo sock (encodePacket resp) peer
                   _ -> pure ()
               pure (port, sock, worker)
@@ -11266,8 +11266,8 @@ roamingFederationTests dict =
               assertBool "redactManagedClient must report has_secondary_secret:true" ("\"has_secondary_secret\":true" `T.isInfixOf` redactedJson)
               -- Dual-secret verification: unexpired secondary works, expired secondary rejected
               reqAuth <- generateRequestAuthenticator
-              let pktOld = finalizeRequest dict secSecondary True (Packet AccessRequest 1 reqAuth [RawAvp 1 "alice@example.com"])
-                  pktNew = finalizeRequest dict secPrimary True (Packet AccessRequest 2 reqAuth [RawAvp 1 "alice@example.com"])
+              let pktOld = finaliseRequest dict secSecondary True (Packet AccessRequest 1 reqAuth [RawAvp 1 "alice@example.com"])
+                  pktNew = finaliseRequest dict secPrimary True (Packet AccessRequest 2 reqAuth [RawAvp 1 "alice@example.com"])
               selectClientSecret dict defaultSecurityConfig now cdef (Just (SecondarySecret secSecondary (Just future))) pktNew @?= Just (secPrimary, False)
               selectClientSecret dict defaultSecurityConfig now cdef (Just (SecondarySecret secSecondary (Just future))) pktOld @?= Just (secSecondary, True)
               selectClientSecret dict defaultSecurityConfig now cdef (Just (SecondarySecret secSecondary (Just past))) pktOld @?= Nothing
@@ -11896,7 +11896,7 @@ roamingFederationTests dict =
                         bracket (Sock.openSocket ai) Sock.close $ \cSock -> do
                           Sock.connect cSock (addrAddress ai)
                           let auth = Authenticator (putWord32BE (fromIntegral (i :: Int)) <> BS.replicate 12 0x70)
-                              pkt = finalizeRequest dict cliSec True (Packet AccessRequest (fromIntegral i) auth [])
+                              pkt = finaliseRequest dict cliSec True (Packet AccessRequest (fromIntegral i) auth [])
                           SB.sendAll cSock (encodePacket pkt)
                           rawResp <- SB.recv cSock 4096
                           pure (decodePacket rawResp)
@@ -11975,7 +11975,7 @@ roamingFederationTests dict =
                   bobNtResp = generateNtResponse authChal16 peerChal16 "bob@mschap.example" (ntPasswordHash "bob-secret-pw")
                   resp2Wire = BS.pack [0x01, 0x00] <> peerChal16 <> BS.replicate 8 0x00 <> bobNtResp
                   reqV2Ok =
-                    finalizeRequest dict cliSec True $
+                    finaliseRequest dict cliSec True $
                       either (error . show) id $
                         setAttrByName dict "MS-CHAP2-Response" (ValOctets resp2Wire)
                           =<< setAttrByName dict "MS-CHAP-Challenge" (ValOctets authChal16)
@@ -11999,7 +11999,7 @@ roamingFederationTests dict =
               let auth2 = Authenticator (BS.pack [31 .. 46])
                   badResp2 = BS.pack [0x02, 0x00] <> peerChal16 <> BS.replicate 8 0x00 <> BS.replicate 24 0xFF
                   reqV2Bad =
-                    finalizeRequest dict cliSec True $
+                    finaliseRequest dict cliSec True $
                       either (error . show) id $
                         setAttrByName dict "MS-CHAP2-Response" (ValOctets badResp2)
                           =<< setAttrByName dict "MS-CHAP-Challenge" (ValOctets authChal16)
@@ -12017,7 +12017,7 @@ roamingFederationTests dict =
                   aliceNtResp = challengeResponse chal8 (ntPasswordHash "alice-secret-pw")
                   resp1Wire = BS.pack [0x03, 0x01] <> BS.replicate 24 0x00 <> aliceNtResp
                   reqV1Ok =
-                    finalizeRequest dict cliSec True $
+                    finaliseRequest dict cliSec True $
                       either (error . show) id $
                         setAttrByName dict "MS-CHAP-Response" (ValOctets resp1Wire)
                           =<< setAttrByName dict "MS-CHAP-Challenge" (ValOctets chal8)
@@ -12152,7 +12152,7 @@ roamingFederationTests dict =
                           [RawAvp 1 (TE.encodeUtf8 uname)]
                             <> chunkEapMessage (encodeEapPacket eapP)
                             <> maybe [] (\s -> [RawAvp 24 s]) mSt
-                        req = finalizeRequest dict cliSec True (Packet AccessRequest (fromIntegral (seqN `mod` 256)) auth avps)
+                        req = finaliseRequest dict cliSec True (Packet AccessRequest (fromIntegral (seqN `mod` 256)) auth avps)
                         hints = Sock.defaultHints {addrSocketType = Datagram}
                     addrs <- Sock.getAddrInfo (Just hints) (Just "127.0.0.1") (Just (show srvPort))
                     case addrs of

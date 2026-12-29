@@ -1391,8 +1391,8 @@ auditConfigWarnings cfg =
         <> insecureTlsWarns
 
 -- | Build all YAML-configured auth/directory backend drivers into a fresh 'Map'
--- without mutating any live 'BackendRegistry'. If any backend fails to initialize,
--- all previously initialized drivers in the batch are closed before returning @Left@.
+-- without mutating any live 'BackendRegistry'. If any backend fails to initialise,
+-- all previously initialised drivers in the batch are closed before returning @Left@.
 buildConfiguredBackends :: [BackendConfig] -> IO (Either Text (Map BackendId AuthBackendDriver))
 buildConfiguredBackends cfgs = Exc.mask $ \restore ->
   let go acc [] = pure (Right acc)
@@ -1406,7 +1406,7 @@ buildConfiguredBackends cfgs = Exc.mask $ \restore ->
           BackendRest bid restCfg -> do
             eDrv <- trySync (restore (newRestAuthBackend restCfg)) `onException` closeAll acc
             case eDrv of
-              Left ex -> closeAll acc >> pure (Left ("Failed to initialize REST backend " <> unBackendId bid <> ": " <> T.pack (show ex)))
+              Left ex -> closeAll acc >> pure (Left ("Failed to initialise REST backend " <> unBackendId bid <> ": " <> T.pack (show ex)))
               Right drv -> go (Map.insert bid drv acc) rest
           BackendLdap bid ldapCfg -> do
             drv <- restore (newLdapAuthBackend ldapCfg) `onException` closeAll acc
@@ -1607,7 +1607,7 @@ newtype ConfigStore = ConfigStore
   { csVar :: TVar RuntimeConfig
   }
 
--- | Initialize a 't:ConfigStore' at generation 1 with an optional custom 'Policy'
+-- | Initialise a 't:ConfigStore' at generation 1 with an optional custom 'Policy'
 -- overriding the compiled YAML routes.
 newConfigStore :: Dictionary -> AirdashConfig -> Maybe Policy -> IO ConfigStore
 newConfigStore dict cfg mCustom = do

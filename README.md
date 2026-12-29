@@ -20,7 +20,7 @@ Airdash is structured as a multi-package Cabal project (`cabal.project`) consist
 - Template Haskell codegen (`Network.Radius'.TH`, `generateDictionaryBindings`) that reads dictionary files at compile time with `addDependentFile` and generates typed `attr*`, `get*`, `get*s`, `set*`, `add*`, `delete*`, `val*`, and `*Name` bindings.
 
 ### 3. `airdash-common` (`packages/airdash-common/`, `Airdash.Common.*`)
-- Lightweight, RADIUS-free shared foundation used by the server, client, and control CLI: common transport/TLS types (`Airdash.Common.Types`), loopback/secret-file helpers (`Airdash.Common.Net`), dual-stack TCP dialing with timeouts (`Airdash.Common.Dial`), and shared TLS/mTLS/ALPN client parameters (`Airdash.Common.Tls`).
+- Lightweight, RADIUS-free shared foundation used by the server, client, and control CLI: common transport/TLS types (`Airdash.Common.Types`), loopback/secret-file helpers (`Airdash.Common.Net`), dual-stack TCP dialling with timeouts (`Airdash.Common.Dial`), and shared TLS/mTLS/ALPN client parameters (`Airdash.Common.Tls`).
 
 ### 4. `airdash-client` (`packages/airdash-client/`, `Airdash.Client`, `Airdash.Retransmit`, `airdash-client` CLI)
 - Standalone interactive & scriptable RADIUS client with zero dependency on the `airdash` server package.

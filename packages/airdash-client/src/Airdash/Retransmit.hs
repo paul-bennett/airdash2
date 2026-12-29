@@ -38,7 +38,7 @@ import Network.Radius'.Types (AttrValue (..), Packet (..), PacketCode (..))
 -- (@MRT@), maximum retransmission count (@MRC@, total transmissions including
 -- the initial send; @0@ = unlimited until @MRD@), maximum retransmission duration
 -- (@MRD@ in ms; @0@ = unlimited), exponential backoff multiplier (default @2.0@),
--- randomized jitter fraction (default @0.1@ -> @RAND@ in @[-0.1, +0.1]@), and
+-- randomised jitter fraction (default @0.1@ -> @RAND@ in @[-0.1, +0.1]@), and
 -- optional RFC 2866 §5.41 @Acct-Delay-Time@ increment on @Accounting-Request@ retries.
 data RetransmitPolicy = RetransmitPolicy
   { rpInitialTimeoutMs :: !Int
@@ -52,7 +52,7 @@ data RetransmitPolicy = RetransmitPolicy
   , rpBackoffFactor :: !Double
   -- ^ Multiplier per subsequent attempt (RFC 5080 default: @2.0@; set @1.0@ for constant interval).
   , rpJitterFraction :: !Double
-  -- ^ Randomized jitter fraction around each interval (RFC 5080 default: @0.1@ -> ±10%).
+  -- ^ Randomised jitter fraction around each interval (RFC 5080 default: @0.1@ -> ±10%).
   , rpUpdateAcctDelayTime :: !Bool
   -- ^ Per RFC 2866 §5.41 / RFC 5080 §2.2.1: when @True@, @Accounting-Request@ retransmits
   -- increment @Acct-Delay-Time@ (Attr 41) by elapsed seconds, allocate a fresh @PacketId@,

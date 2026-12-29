@@ -8,13 +8,14 @@
 -- License     : Apache-2.0
 --
 -- Pure, zero-network X.509 peer leaf certificate identity matching for RadSec
--- (RFC 6614) 't:ClientDef' authorization: Subject Common Name (OID @2.5.4.3@),
+-- (RFC 6614) 't:ClientDef' authorisation: Subject Common Name (OID @2.5.4.3@),
 -- SubjectAlternativeName (@dNSName@ with RFC 6125 single-label leading
--- wildcards, @uniformResourceIdentifier@, and @iPAddress@), and normalized
+-- wildcards, @uniformResourceIdentifier@, and @iPAddress@), and normalised
 -- SHA-256 DER leaf certificate fingerprints.
 module Airdash.Transport.CertMatch
-  ( -- * Certificate Identity Extraction & Normalization
-    normalizeSha256Fingerprint
+  ( -- * Certificate Identity Extraction & Normalisation
+    normaliseSha256Fingerprint
+  , normalizeSha256Fingerprint
   , certSha256Fingerprint
   , extractCertCommonNames
   , extractCertSanDns
@@ -43,12 +44,12 @@ import Data.X509 qualified as X509
 import Network.Radius'.Types (IPv4 (..), IPv6 (..), RadiusProtocolVersion (..), parseIPv4, parseIPv6)
 import Airdash.Types
 
--- | Normalize a user-supplied SHA-256 certificate fingerprint string into a
+-- | Normalise a user-supplied SHA-256 certificate fingerprint string into a
 -- canonical 64-character lowercase hexadecimal string.
 -- Accepts optional leading @\"sha256:\"@ prefix (case-insensitive) and optional
 -- @\':\'@ or whitespace separators.
-normalizeSha256Fingerprint :: Text -> Either Text Text
-normalizeSha256Fingerprint raw =
+normaliseSha256Fingerprint :: Text -> Either Text Text
+normaliseSha256Fingerprint raw =
   let stripped0 = T.strip raw
       stripped =
         case T.stripPrefix "sha256:" (T.toLower stripped0) of
@@ -59,6 +60,10 @@ normalizeSha256Fingerprint raw =
    in if T.length cleaned == 64 && T.all isLowerHex cleaned
         then Right cleaned
         else Left ("Invalid SHA-256 certificate fingerprint (expected 64 hex chars): '" <> raw <> "'")
+
+-- | US-spelling alias for 'normaliseSha256Fingerprint'.
+normalizeSha256Fingerprint :: Text -> Either Text Text
+normalizeSha256Fingerprint = normaliseSha256Fingerprint
 
 -- | Compute the canonical lowercase 64-character hexadecimal SHA-256
 -- fingerprint of a DER-encoded 'X509.SignedCertificate' (matching
@@ -158,7 +163,7 @@ validateCertMatchConfig cm
   | otherwise = do
       mapM_ validateDnsPat (cmSanDns cm)
       mapM_ validateIpEntry (cmSanIp cm)
-      mapM_ (fmap (const ()) . normalizeSha256Fingerprint) (cmSha256 cm)
+      mapM_ (fmap (const ()) . normaliseSha256Fingerprint) (cmSha256 cm)
   where
     validateDnsPat raw =
       let p = T.strip raw
@@ -208,7 +213,7 @@ certMatchesConfig cm signedCert
           shaOk =
             null (cmSha256 cm)
               || let actualFp = certSha256Fingerprint signedCert
-                  in any (\rawFp -> normalizeSha256Fingerprint rawFp == Right actualFp) (cmSha256 cm)
+                  in any (\rawFp -> normaliseSha256Fingerprint rawFp == Right actualFp) (cmSha256 cm)
        in cnOk && dnsOk && uriOk && ipOk && shaOk
 
 -- | Match an incoming RADIUS peer (and optional verified RadSec leaf

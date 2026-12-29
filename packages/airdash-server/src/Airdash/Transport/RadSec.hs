@@ -90,7 +90,7 @@ import Airdash.Common.Net (catchSync, trySync)
 import Airdash.Common.Tls
   ( loadOptionalCaStore
   , loadSystemCaStore
-  , normalizeAlpnProtocols
+  , normaliseAlpnProtocols
   , rfc9325Ciphers
   , supportedTlsVersionsFor
   )
@@ -247,7 +247,7 @@ buildServerRadSecContext cfg =
                                 m <- newTlsHttpManager Nothing
                                 pure (Just (c, m))
                               else pure Nothing
-                          let alpnBytes = normalizeAlpnProtocols (tlsAlpnProtocols cfg)
+                          let alpnBytes = normaliseAlpnProtocols (tlsAlpnProtocols cfg)
                               effMinVer =
                                 if alpnBytes == ["radius/1.1"]
                                   then TlsMin13
@@ -385,7 +385,7 @@ buildClientRadSecContext host _port mCfg = do
         case mLiteralIp of
           Just _ -> ("", False)
           Nothing -> (targetName, not (null targetName))
-      alpnBytes = normalizeAlpnProtocols (tlsAlpnProtocols cfg)
+      alpnBytes = normaliseAlpnProtocols (tlsAlpnProtocols cfg)
       effMinVer =
         if alpnBytes == ["radius/1.1"]
           then TlsMin13
@@ -903,7 +903,7 @@ startRadSecListenerDynamicCore host port getServerCtx getLimits allowPeerSession
                     allowed <- restore (sllAllowPeer limits peer) `catchSync` (\_ -> pure False)
                     if not allowed
                       then do
-                        sllOnConnRejected limits "unauthorized" `catchSync` (\_ -> pure ())
+                        sllOnConnRejected limits "unauthorised" `catchSync` (\_ -> pure ())
                         closeQuietly connSock
                       else do
                         let maxConns = sllMaxConnections limits
@@ -941,7 +941,7 @@ startRadSecListenerDynamicCore host port getServerCtx getLimits allowPeerSession
                                       certAllowed <- allowPeerSession peer sessionInfo `catchSync` (\_ -> pure False)
                                       if not certAllowed
                                         then do
-                                          sllOnConnRejected limits "unauthorized_cert" `catchSync` (\_ -> pure ())
+                                          sllOnConnRejected limits "unauthorised_cert" `catchSync` (\_ -> pure ())
                                           bsClose bs `catchSync` (\_ -> pure ())
                                         else
                                           runBidirectionalStreamLoopWithVersion
