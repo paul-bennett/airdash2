@@ -1,29 +1,125 @@
-# Chapter 21: Programmable Policies with RadiusM & PolicyExt
+# Chapter 21: Programmable Policies with `RadiusM` & `PolicyExt`
 
-> **Status:** Scaffold — planned chapter outline.
+Declarative YAML handles 95% of RADIUS deployments, but complex enterprises and carriers occasionally need custom AAA logic — calling an internal fraud-scoring microservice, combining attributes from two identity tiers with bespoke business rules, or embedding Airdash inside a larger Haskell control plane.
 
-## Overview
+Rather than bolting on an untyped scripting language, Airdash exposes **`RadiusM`**: a pure, operational monad (`Packet -> RadiusM ext PacketDecision`) with **zero `IO`** inside policy code. Every custom policy runs in production over real sockets via `runServerWithPolicy`, and runs in milliseconds inside deterministic unit and Hedgehog property tests via `runPolicyPure`.
 
-Write custom Haskell RADIUS servers, open GADT policy effects, deterministic unit/property tests via `runPolicyPure`, and custom `AuthBackendDriver` plugins.
+---
 
-## The Pure Operational `RadiusM` Monad & Open `PolicyExt` GADT Effects
+## 1. The Pure Operational `RadiusM` Monad & Open `PolicyExt` GADT
 
-*TODO: Author section.*
+In `Airdash.Policy`, a policy is a pure function returning a `RadiusM` program:
 
-## Writing Custom Multiplexing & Authorization Logic (`examples/CustomMux.hs`)
+```haskell
+data RadiusM (ext :: Type -> Type) a where
+  Pure :: a -> RadiusM ext a
+  Bind :: RadiusInstr ext x -> (x -> RadiusM ext a) -> RadiusM ext a
 
-*TODO: Author section.*
+type PolicyExt ext = Packet -> RadiusM ext PacketDecision
+type Policy        = PolicyExt NoExt
+```
 
-## Deterministic Zero-IO Unit & Hedgehog Property Testing with `runPolicyPure`
+Inside `RadiusM`, you have access to high-level RADIUS instructions (`getRequestContext`, `getDictionary`, `getTimestamp`, `queryTargetHealth`, `lookupChallengePin`, `saveChallengePin`, `forwardTo`, `multiplexTo`, `lookupUser`, `verifyExternal`, `queryAttrs`, `terminateEap`, `spoolAccounting`, `discoverAndForward`, `logEvent`, `incCounter`, `addSpanAttr`) — and **no arbitrary `IO`**.
 
-*TODO: Author section.*
+### Extending with Custom Domain Effects (`PolicyExt`)
 
-## Implementing a Custom `AuthBackendDriver`
+When your organization needs domain-specific side effects (such as checking a billing quota or querying a threat-intelligence feed), define a small GADT and lift it with `liftExt`:
 
-*TODO: Author section.*
+```haskell
+{-# LANGUAGE GADTs #-}
 
-## Key Source & Documentation References
+data RiskExt a where
+  CheckDeviceRisk :: Text -> RiskExt Bool
 
-- `packages/airdash-server/src/Airdash/Policy.hs`
-- `packages/airdash-server/src/Airdash/Pipeline.hs`
-- `examples/CustomMux.hs`
+checkDeviceRisk :: Text -> RadiusM RiskExt Bool
+checkDeviceRisk mac = liftExt (CheckDeviceRisk mac)
+```
+
+In production, you pass an `IO` interpreter for `RiskExt` to `runPolicyIOWith`; in tests, you pass a pure function `(forall x. RiskExt x -> x)` to `runPolicyPureWith`.
+
+---
+
+## 2. Writing Custom Multiplexing Logic (`examples/CustomMux.hs`)
+
+`examples/CustomMux.hs` shows a complete, runnable custom Airdash server combining Template Haskell attribute bindings (`Network.Radius'.TH`), RFC 7542 NAI parsing, sequential upstream inspection, and concurrent fan-out:
+
+```haskell
+customPolicy :: Policy
+customPolicy pkt = do
+  ctx <- getRequestContext
+  addSpanAttr "custom.client" (cdName (rcClient ctx))
+  case getUserName pkt of
+    Right (Just rawUser) ->
+      case parseNai rawUser of
+        Right nai | naiRoutingRealm (normalizeNai nai) == Just "corp.example" -> do
+          logEvent LogInfo "Routing corp.example request to IdP" [("user", rawUser)]
+          res <- forwardTo (TargetId "billing-udp") pkt
+          case res of
+            Right resp | pktCode resp == AccessAccept -> do
+              incCounter "custom.corp.accepted" 1 []
+              let enriched = either (const resp) id (setServiceType valServiceTypeFramedUser resp)
+              pure (DecisionRespond enriched)
+            Right resp -> pure (DecisionRespond resp)
+            Left err -> do
+              logEvent LogWarn ("Primary IdP failed: " <> err) []
+              pure (DecisionDrop err)
+        _ ->
+          pure $
+            DecisionMux
+              MuxPlan
+                { mpTargets = [TargetId "billing-udp", TargetId "analytics-tcp", TargetId "partner-radsec"]
+                , mpResponsePolicy = FirstAccept
+                , mpPostDecision = DrainInBackground 32
+                , mpRequestPacket = pkt
+                , mpStripDecoration = True
+                , mpUseStatePinning = True
+                , mpAddProxyState = True
+                }
+    _ -> pure (DecisionReject [])
+```
+
+Wire it into Airdash's full production runtime (listeners, RadSec, Admin API, Prometheus, OTLP) with two lines in `main`:
+
+```haskell
+Right cfg <- loadConfigFile "examples/airdash.yaml"
+_ <- runServerWithPolicy cfg customPolicy
+```
+
+---
+
+## 3. Deterministic Zero-IO Testing with `runPolicyPure`
+
+Because `customPolicy` performs no `IO`, you can test every branch — upstream timeouts, malformed NAIs, failover paths, and attribute mutations — deterministically in microseconds with `runPolicyPure`:
+
+```haskell
+runPolicyPure     :: PureEnv -> Policy -> Packet -> (PacketDecision, PureTrace)
+runPolicyPureWith :: (forall x. ext x -> x) -> PureEnv -> PolicyExt ext -> Packet -> (PacketDecision, PureTrace)
+```
+
+`PureEnv` supplies mock upstream responses, target health states, challenge pins, user records, and a fixed `UTCTime`; `PureTrace` returns every log event (`ptLogs`), counter increment (`ptCounters`), and span attribute emitted during execution. Pairing `runPolicyPure` with **Hedgehog** property tests lets you fuzz thousands of synthetic RADIUS packets against your custom policy on every CI commit without opening a single socket.
+
+---
+
+## 4. Implementing a Custom `AuthBackendDriver`
+
+If you want to keep declarative YAML routes (`action: { type: authenticate, backend: my-store }`) while plugging in a custom identity store (such as gRPC, DynamoDB, or an in-house token service), implement `AuthBackendDriver` (`Airdash.Auth.Backend`):
+
+```haskell
+data AuthBackendDriver = AuthBackendDriver
+  { abdLookupUser     :: Text -> IO (Either Text (Maybe UserRecord))
+  , abdVerifyExternal :: ExternalAuthCheck -> IO (Either Text AuthOutcome)
+  , abdQueryAttrs     :: Text -> [(Text, Text)] -> IO (Either Text (Map Text Text))
+  , abdClose          :: IO ()
+  }
+```
+
+Register your driver in a `BackendRegistry` via `registerBackend`: Airdash automatically reference-counts in-flight requests (`withBackend`) and invokes `abdClose` cleanly on shutdown or hot reload once active queries drain.
+
+---
+
+## Key Source References
+
+- `packages/airdash-server/src/Airdash/Policy.hs` — `RadiusM`, `RadiusInstr`, `PolicyExt`, `PureEnv`, `runPolicyPure`, `runPolicyPureWith`
+- `packages/airdash-server/src/Airdash/Mux.hs` — `runPolicyIO` and `runPolicyIOWith` production interpreters
+- `packages/airdash-server/src/Airdash/Auth/Backend.hs` — `AuthBackendDriver` and `BackendRegistry`
+- `examples/CustomMux.hs` — Complete runnable custom policy server
