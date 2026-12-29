@@ -8,6 +8,15 @@ Airdash includes a **zero-dependency, crash-safe, disk-backed accounting Write-A
 
 ## 1. RFC 2866 Accounting Flow & `acct_spool` Modes
 
+![Durable accounting WAL decoupled ingest and background replay](../images/accounting-wal-replay.svg)
+
+<details>
+<summary>Diagram description (screen-reader text)</summary>
+
+A decoupled accounting pipeline diagram. A NAS or WLC sends an Accounting-Request (Start, Interim, or Stop) to the Airdash WAL Writer, which appends a framed record, calls fsync to disk on the segmented Detail WAL (000001.wal, 000002.wal, bounded by max_disk_bytes), and immediately returns Accounting-Response to the NAS. Independently, a Background Replay Cursor reads sealed segments, increments Acct-Delay-Time (Attr 41), checkpoints offsets (observable via airdash-ctl acct-wal), and delivers records to the billing upstream acct.thistle.example.com even after hours of upstream outage.
+
+</details>
+
 To enable durable accounting, configure the top-level `detail_wal:` store and point an accounting route at `action: { type: acct_spool }`:
 
 ```yaml

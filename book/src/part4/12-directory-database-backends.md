@@ -4,6 +4,15 @@ Airdash decouples authentication protocols (PAP, CHAP, MS-CHAPv1/v2, EAP-TLS, EA
 
 ## 1. The `AuthBackendDriver` Abstraction (`lookup` vs. `external`)
 
+![AuthBackendDriver modes and bounded connection pooling](../images/auth-backend-drivers.svg)
+
+<details>
+<summary>Diagram description (screen-reader text)</summary>
+
+An architecture diagram showing AuthBackendDriver supporting lookup mode (for PAP, CHAP, and EAP) and external mode (PAP verification oracle) with uniform reply_attrs and per-backend timeouts. It fans out to four pure-Haskell drivers: File (thistle-users.yaml in-memory), HTTP/REST JSON (HTTPS with Bearer token), LDAPv3/LDAPS (StartTLS/TLS bind and search), and PostgreSQL v3 (SCRAM-SHA-256 and lookup_query). The network drivers share a bounded resource pool (min_pool_size to max_pool_size) that reuses TLS/TCP sockets with zero C-FFI dependencies and bounds tail latency.
+
+</details>
+
 Every backend driver implements up to three operations:
 
 1. **`abdLookupUser` (`mode: lookup`):** Fetches a user's stored password/hash and reply attributes so Airdash verifies PAP, CHAP, MS-CHAPv1/v2, or inner EAP credentials locally.

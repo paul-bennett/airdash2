@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 320" role="img" aria-labelledby="title desc">
+  <title id="title">Zero-Downtime Control Plane and Dual-Secret Rotation</title>
+  <desc id="desc">airdash-ctl authenticates over mTLS and Bearer token to the Admin API, which validates changes and atomically swaps live TVar state. During secret rotation, both primary and secondary_secret are accepted until grace_seconds expires with zero dropped packets.</desc>
+  <defs>
+    <style>
+      .bg { fill: #0f172a; stroke: #334155; stroke-width: 1.5; }
+      .heading { font: 600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #94a3b8; letter-spacing: 0.04em; text-transform: uppercase; }
+      .slate { fill: #1e293b; stroke: #64748b; stroke-width: 1.8; }
+      .blue { fill: #172554; stroke: #60a5fa; stroke-width: 2; }
+      .green { fill: #064e3b; stroke: #34d399; stroke-width: 2; }
+      .amber { fill: #451a03; stroke: #fbbf24; stroke-width: 1.8; }
+      .purple { fill: #3b0764; stroke: #c084fc; stroke-width: 1.8; }
+      .red { fill: #450a0a; stroke: #f87171; stroke-width: 1.8; }
+      .dashed { stroke-dasharray: 5 3; }
+      .inner { fill: #0f172a; stroke: #475569; stroke-width: 1.3; }
+      .t { font: 700 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #f8fafc; }
+      .t-sm { font: 700 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #f8fafc; }
+      .s { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #cbd5e1; }
+      .c { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #7dd3fc; }
+      .c-g { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #6ee7b7; }
+      .c-a { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #fcd34d; }
+      .c-r { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #fca5a5; }
+      .c-p { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #e9d5ff; }
+      .lbl { font: 600 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #94a3b8; }
+      .arr-b { fill: none; stroke: #38bdf8; stroke-width: 2; }
+      .arr-g { fill: none; stroke: #34d399; stroke-width: 2; }
+      .arr-a { fill: none; stroke: #fbbf24; stroke-width: 2; }
+      .arr-r { fill: none; stroke: #f87171; stroke-width: 2; }
+      .arr-p { fill: none; stroke: #c084fc; stroke-width: 2; }
+      .arr-s { fill: none; stroke: #94a3b8; stroke-width: 1.8; }
+    </style>
+    <marker id="m-b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/></marker>
+    <marker id="m-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/></marker>
+    <marker id="m-a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24"/></marker>
+    <marker id="m-r" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#f87171"/></marker>
+    <marker id="m-p" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#c084fc"/></marker>
+    <marker id="m-s" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/></marker>
+  </defs>
+
+  <rect class="bg" x="1" y="1" width="878" height="318" rx="12"/>
+  <text class="heading" x="24" y="32">Zero-Downtime Control Plane &amp; Dual-Secret Rotation Timeline</text>
+  <rect class="amber" x="22" y="54" width="210" height="108" rx="10"/>
+  <text class="t" x="127" y="85" text-anchor="middle" fill="#fcd34d">airdash-ctl</text>
+  <text class="c-a" x="127" y="103" text-anchor="middle">mTLS + Bearer Token</text>
+  <text class="s" x="127" y="121" text-anchor="middle">reload / reload-tls</text>
+  <text class="s" x="127" y="139" text-anchor="middle">client rotate-secret</text>
+  <rect class="blue" x="294" y="54" width="236" height="108" rx="10"/>
+  <text class="t" x="412" y="85" text-anchor="middle">Admin API (HTTPS)</text>
+  <text class="s" x="412" y="103" text-anchor="middle">Validates config / certs</text>
+  <text class="c" x="412" y="121" text-anchor="middle">Atomic STM TVar swap</text>
+  <text class="s" x="412" y="139" text-anchor="middle">Zero dropped packets</text>
+  <rect class="green" x="592" y="54" width="266" height="108" rx="10"/>
+  <text class="t" x="725" y="85" text-anchor="middle" fill="#6ee7b7">Live Packet Workers</text>
+  <text class="s" x="725" y="103" text-anchor="middle">Read new ClientStore &amp; TLS</text>
+  <text class="s" x="725" y="121" text-anchor="middle">contexts on next packet</text>
+  <text class="c-g" x="725" y="139" text-anchor="middle">In-flight requests unaffected</text>
+  <rect class="slate" x="22" y="196" width="244" height="96" rx="10"/>
+  <text class="t-sm" x="144" y="221" text-anchor="middle">T0: rotate-secret Issued</text>
+  <text class="c" x="144" y="239" text-anchor="middle">primary = new_secret</text>
+  <text class="c-a" x="144" y="257" text-anchor="middle">secondary = old_secret</text>
+  <text class="s" x="144" y="275" text-anchor="middle">Both accepted during grace</text>
+  <rect class="purple" x="318" y="196" width="244" height="96" rx="10"/>
+  <text class="t-sm" x="440" y="221" text-anchor="middle" fill="#e9d5ff">T1: Roll NAS Fleet</text>
+  <text class="s" x="440" y="239" text-anchor="middle">Update switches &amp; WLCs</text>
+  <text class="s" x="440" y="257" text-anchor="middle">gradually without outage</text>
+  <text class="c-p" x="440" y="275" text-anchor="middle">grace_seconds active</text>
+  <rect class="green" x="614" y="196" width="244" height="96" rx="10"/>
+  <text class="t-sm" x="736" y="221" text-anchor="middle" fill="#6ee7b7">T2: Grace Window Expires</text>
+  <text class="c-g" x="736" y="239" text-anchor="middle">secondary_secret pruned</text>
+  <text class="s" x="736" y="257" text-anchor="middle">Only new_secret accepted</text>
+  <text class="s" x="736" y="275" text-anchor="middle">Audited in telemetry log</text>
+  <line class="arr-a" x1="232" y1="108" x2="286" y2="108" marker-end="url(#m-a)"/>
+  <line class="arr-g" x1="530" y1="108" x2="584" y2="108" marker-end="url(#m-g)"/>
+  <line class="arr-p" x1="266" y1="244" x2="310" y2="244" marker-end="url(#m-p)"/>
+  <line class="arr-g" x1="562" y1="244" x2="606" y2="244" marker-end="url(#m-g)"/>
+</svg>

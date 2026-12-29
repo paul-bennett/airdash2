@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 320" role="img" aria-labelledby="title desc">
+  <title id="title">Airdash End-to-End Packet Lifecycle</title>
+  <desc id="desc">A RADIUS packet enters via UDP, TCP, RadSec, or RADIUS/1.1 listeners, passes through Blast-RADIUS security verification and sharded deduplication, enters policy routing and attribute filtering, and dispatches to upstream multiplexing, local authentication, or the durable accounting WAL while emitting non-blocking telemetry.</desc>
+  <defs>
+    <style>
+      .bg { fill: #0f172a; stroke: #334155; stroke-width: 1.5; }
+      .heading { font: 600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #94a3b8; letter-spacing: 0.04em; text-transform: uppercase; }
+      .slate { fill: #1e293b; stroke: #64748b; stroke-width: 1.8; }
+      .blue { fill: #172554; stroke: #60a5fa; stroke-width: 2; }
+      .green { fill: #064e3b; stroke: #34d399; stroke-width: 2; }
+      .amber { fill: #451a03; stroke: #fbbf24; stroke-width: 1.8; }
+      .purple { fill: #3b0764; stroke: #c084fc; stroke-width: 1.8; }
+      .red { fill: #450a0a; stroke: #f87171; stroke-width: 1.8; }
+      .dashed { stroke-dasharray: 5 3; }
+      .inner { fill: #0f172a; stroke: #475569; stroke-width: 1.3; }
+      .t { font: 700 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #f8fafc; }
+      .t-sm { font: 700 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #f8fafc; }
+      .s { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #cbd5e1; }
+      .c { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #7dd3fc; }
+      .c-g { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #6ee7b7; }
+      .c-a { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #fcd34d; }
+      .c-r { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #fca5a5; }
+      .c-p { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #e9d5ff; }
+      .lbl { font: 600 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #94a3b8; }
+      .arr-b { fill: none; stroke: #38bdf8; stroke-width: 2; }
+      .arr-g { fill: none; stroke: #34d399; stroke-width: 2; }
+      .arr-a { fill: none; stroke: #fbbf24; stroke-width: 2; }
+      .arr-r { fill: none; stroke: #f87171; stroke-width: 2; }
+      .arr-p { fill: none; stroke: #c084fc; stroke-width: 2; }
+      .arr-s { fill: none; stroke: #94a3b8; stroke-width: 1.8; }
+    </style>
+    <marker id="m-b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/></marker>
+    <marker id="m-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/></marker>
+    <marker id="m-a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24"/></marker>
+    <marker id="m-r" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#f87171"/></marker>
+    <marker id="m-p" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#c084fc"/></marker>
+    <marker id="m-s" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/></marker>
+  </defs>
+
+  <rect class="bg" x="1" y="1" width="898" height="318" rx="12"/>
+  <text class="heading" x="24" y="32">Airdash End-to-End Packet Lifecycle</text>
+  <rect class="slate" x="22" y="64" width="158" height="126" rx="10"/>
+  <text class="t" x="101" y="95" text-anchor="middle">Listeners</text>
+  <text class="c" x="101" y="113" text-anchor="middle">UDP • TCP</text>
+  <text class="c" x="101" y="131" text-anchor="middle">RadSec (TLS)</text>
+  <text class="c" x="101" y="149" text-anchor="middle">RADIUS/1.1</text>
+  <text class="s" x="101" y="167" text-anchor="middle">Dual-stack IPv6</text>
+  <rect class="red" x="216" y="64" width="174" height="126" rx="10"/>
+  <text class="t" x="303" y="95" text-anchor="middle" fill="#fca5a5">Security &amp; Dedup</text>
+  <text class="s" x="303" y="113" text-anchor="middle">Client CIDR + Secret</text>
+  <text class="s" x="303" y="131" text-anchor="middle">Message-Authenticator</text>
+  <text class="s" x="303" y="149" text-anchor="middle">AVP bomb &amp; rate limits</text>
+  <text class="c" x="303" y="167" text-anchor="middle">Sharded STM Dedup</text>
+  <rect class="blue" x="426" y="64" width="184" height="126" rx="10"/>
+  <text class="t" x="518" y="95" text-anchor="middle">Policy &amp; Filters</text>
+  <text class="s" x="518" y="113" text-anchor="middle">NAI normalise &amp; route</text>
+  <text class="s" x="518" y="131" text-anchor="middle">AVP transforms</text>
+  <text class="s" x="518" y="149" text-anchor="middle">Trust-boundary filter</text>
+  <text class="c" x="518" y="167" text-anchor="middle">Pure RadiusM Policy</text>
+  <rect class="green" x="654" y="48" width="224" height="64" rx="10"/>
+  <text class="t-sm" x="766" y="75" text-anchor="middle" fill="#6ee7b7">Upstream Mux &amp; Roaming</text>
+  <text class="s" x="766" y="93" text-anchor="middle">Fan-out • State pin • RFC 7585</text>
+  <rect class="purple" x="654" y="124" width="224" height="64" rx="10"/>
+  <text class="t-sm" x="766" y="151" text-anchor="middle" fill="#e9d5ff">Local Auth &amp; EAP</text>
+  <text class="s" x="766" y="169" text-anchor="middle">PAP/CHAP/MS-CHAPv2 • TLS</text>
+  <rect class="amber" x="654" y="200" width="224" height="64" rx="10"/>
+  <text class="t-sm" x="766" y="227" text-anchor="middle" fill="#fcd34d">Accounting WAL &amp; CoA</text>
+  <text class="s" x="766" y="245" text-anchor="middle">fsync spool • SessionTable</text>
+  <rect class="slate dashed" x="22" y="224" width="588" height="72" rx="10"/>
+  <text class="t-sm" x="316" y="246" text-anchor="middle">Control Plane &amp; Non-Blocking Observability</text>
+  <text class="c" x="316" y="264" text-anchor="middle">airdash-ctl (mTLS Admin API)  •  Prometheus /metrics  •  OTLP/gRPC  •  PII Sanitiser</text>
+  <text class="s" x="316" y="282" text-anchor="middle">Atomic TVar reloads &amp; bounded TBQueue telemetry never block packet workers</text>
+  <line class="arr-b" x1="180" y1="127" x2="208" y2="127" marker-end="url(#m-b)"/>
+  <line class="arr-b" x1="390" y1="127" x2="418" y2="127" marker-end="url(#m-b)"/>
+  <line class="arr-g" x1="610" y1="102" x2="646" y2="82" marker-end="url(#m-g)"/>
+  <line class="arr-p" x1="610" y1="127" x2="646" y2="152" marker-end="url(#m-p)"/>
+  <line class="arr-a" x1="610" y1="154" x2="646" y2="224" marker-end="url(#m-a)"/>
+  <line class="arr-s dashed" x1="303" y1="190" x2="303" y2="216" marker-end="url(#m-s)"/>
+  <line class="arr-s dashed" x1="518" y1="190" x2="518" y2="216" marker-end="url(#m-s)"/>
+</svg>

@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 310" role="img" aria-labelledby="title desc">
+  <title id="title">Zero-Risk Strangler-Fig Migration from FreeRADIUS</title>
+  <desc id="desc">Campus NASes point at Airdash at the edge. Legacy realms continue proxying to FreeRADIUS or radsecproxy while Airdash mirrors canary traffic and progressively cuts thistle.example.com realms over to native local authentication and RadSec.</desc>
+  <defs>
+    <style>
+      .bg { fill: #0f172a; stroke: #334155; stroke-width: 1.5; }
+      .heading { font: 600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #94a3b8; letter-spacing: 0.04em; text-transform: uppercase; }
+      .slate { fill: #1e293b; stroke: #64748b; stroke-width: 1.8; }
+      .blue { fill: #172554; stroke: #60a5fa; stroke-width: 2; }
+      .green { fill: #064e3b; stroke: #34d399; stroke-width: 2; }
+      .amber { fill: #451a03; stroke: #fbbf24; stroke-width: 1.8; }
+      .purple { fill: #3b0764; stroke: #c084fc; stroke-width: 1.8; }
+      .red { fill: #450a0a; stroke: #f87171; stroke-width: 1.8; }
+      .dashed { stroke-dasharray: 5 3; }
+      .inner { fill: #0f172a; stroke: #475569; stroke-width: 1.3; }
+      .t { font: 700 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #f8fafc; }
+      .t-sm { font: 700 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #f8fafc; }
+      .s { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #cbd5e1; }
+      .c { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #7dd3fc; }
+      .c-g { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #6ee7b7; }
+      .c-a { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #fcd34d; }
+      .c-r { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #fca5a5; }
+      .c-p { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #e9d5ff; }
+      .lbl { font: 600 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #94a3b8; }
+      .arr-b { fill: none; stroke: #38bdf8; stroke-width: 2; }
+      .arr-g { fill: none; stroke: #34d399; stroke-width: 2; }
+      .arr-a { fill: none; stroke: #fbbf24; stroke-width: 2; }
+      .arr-r { fill: none; stroke: #f87171; stroke-width: 2; }
+      .arr-p { fill: none; stroke: #c084fc; stroke-width: 2; }
+      .arr-s { fill: none; stroke: #94a3b8; stroke-width: 1.8; }
+    </style>
+    <marker id="m-b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/></marker>
+    <marker id="m-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/></marker>
+    <marker id="m-a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24"/></marker>
+    <marker id="m-r" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#f87171"/></marker>
+    <marker id="m-p" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#c084fc"/></marker>
+    <marker id="m-s" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/></marker>
+  </defs>
+
+  <rect class="bg" x="1" y="1" width="878" height="308" rx="12"/>
+  <text class="heading" x="24" y="32">Zero-Risk Strangler-Fig Migration &amp; Canary Cutover</text>
+  <rect class="slate" x="22" y="102" width="178" height="114" rx="10"/>
+  <text class="t" x="111" y="136" text-anchor="middle">Campus NAS Fleet</text>
+  <text class="s" x="111" y="154" text-anchor="middle">Switches, WLCs, VPNs</text>
+  <text class="s" x="111" y="172" text-anchor="middle">Pointed at Airdash</text>
+  <text class="c" x="111" y="190" text-anchor="middle">Single edge cutover</text>
+  <rect class="blue" x="258" y="92" width="232" height="134" rx="10"/>
+  <text class="t" x="374" y="127" text-anchor="middle">Airdash Edge Proxy</text>
+  <text class="s" x="374" y="145" text-anchor="middle">1. Blast-RADIUS shield</text>
+  <text class="s" x="374" y="163" text-anchor="middle">2. Route by realm / NAS</text>
+  <text class="c" x="374" y="181" text-anchor="middle">3. Shadow / canary mux</text>
+  <text class="s" x="374" y="199" text-anchor="middle">4. Compare telemetry</text>
+  <rect class="amber" x="556" y="52" width="302" height="96" rx="10"/>
+  <text class="t-sm" x="707" y="77" text-anchor="middle" fill="#fcd34d">Legacy FreeRADIUS / radsecproxy</text>
+  <text class="s" x="707" y="95" text-anchor="middle">Handles unmigrated realms safely</text>
+  <text class="c-a" x="707" y="113" text-anchor="middle">legacy.thistle.example.com</text>
+  <text class="s" x="707" y="131" text-anchor="middle">Decommissioned once traffic = 0</text>
+  <rect class="green" x="556" y="176" width="302" height="96" rx="10"/>
+  <text class="t-sm" x="707" y="201" text-anchor="middle" fill="#6ee7b7">Native Airdash Handling</text>
+  <text class="s" x="707" y="219" text-anchor="middle">Local EAP + LDAP/PG + RadSec</text>
+  <text class="c-g" x="707" y="237" text-anchor="middle">thistle.example.com (cut over)</text>
+  <text class="s" x="707" y="255" text-anchor="middle">Instant rollback via reload</text>
+  <line class="arr-b" x1="200" y1="159" x2="250" y2="159" marker-end="url(#m-b)"/>
+  <line class="arr-a" x1="490" y1="134" x2="548" y2="104" marker-end="url(#m-a)"/>
+  <line class="arr-g" x1="490" y1="184" x2="548" y2="218" marker-end="url(#m-g)"/>
+</svg>

@@ -45,6 +45,15 @@ Expose Prometheus metrics either on a dedicated listener (`prometheus_listen: 0.
 
 ## Protecting the Hot Path & User Privacy
 
+![Non-blocking telemetry and PII sanitisation pipeline](../images/telemetry-pii-pipeline.svg)
+
+<details>
+<summary>Diagram description (screen-reader text)</summary>
+
+A left-to-right observability pipeline. The RADIUS hot path emits spans, counters, histograms, and logs into a bounded TBQueue (sized by queue_capacity) with drop-on-full semantics so backpressure never blocks authentication. Background workers pass records through the PII Sanitiser (supporting raw, SHA-256 salted hash, or redact modes) and fan out to three sinks: Prometheus GET /metrics, OTLP/gRPC over HTTP/2 protobuf, and structured JSON logs on stderr or journald.
+
+</details>
+
 Three safeguards keep telemetry safe in production:
 
 1. **Bounded non-blocking queues:** Telemetry records go into a fixed-capacity queue (`queue_capacity`, default `4096`) flushed asynchronously in batches (`batch_size`, `flush_interval_ms`). If your OTLP collector goes offline, Airdash drops excess telemetry rather than blocking RADIUS threads or growing memory without bound.

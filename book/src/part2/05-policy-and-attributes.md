@@ -87,6 +87,15 @@ Attribute names are validated against the compiled RADIUS dictionaries (includin
 
 ## 3. RFC 7542 NAI Normalisation & Realm Decoration Stripping
 
+![RFC 7542 NAI normalisation and multi-hop decoration stripping](../images/nai-decoration-routing.svg)
+
+<details>
+<summary>Diagram description (screen-reader text)</summary>
+
+A three-stage left-to-right flow showing an inbound decorated NAI 'partner.example.com!Alice@THISTLE.EXAMPLE.COM' entering parseNai and normaliseNai, which preserves username case, lowercases ASCII realm labels, and extracts naiRoutingRealm as 'partner.example.com'. In the third stage, strip_decoration: true peels the outer visited hop before forwarding 'Alice@thistle.example.com' to the home IdP. A caption notes that RFC 7542 section 2.4 validation rejects control characters, whitespace, and malformed realm labels before routing.
+
+</details>
+
 In roaming federations and multi-tenant networks, the `User-Name` attribute (Attr 1) carries a **Network Access Identifier (NAI)** defined by **RFC 7542**. Real-world devices send four distinct shapes:
 
 1. **Standard NAI:** `alice@eng.corp.example.com`

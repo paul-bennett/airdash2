@@ -6,6 +6,15 @@ While Airdash excels as a RadSec proxy and multiplexer, it is also a complete lo
 
 ## 1. Configuring Local Authentication (`type: authenticate`)
 
+![Local non-EAP authentication dispatch for PAP, CHAP, and MS-CHAPv2](../images/local-auth-dispatch.svg)
+
+<details>
+<summary>Diagram description (screen-reader text)</summary>
+
+A dispatch diagram showing an Access-Request routed to type: authenticate branching into three verifiers: PAP (RFC 2865) verifying Argon2id, scrypt, PBKDF2, or bcrypt hashes with length-hiding constant-time comparison; CHAP (RFC 1994) verifying MD5(ID || secret || CHAP-Challenge) against a cleartext credential from the backend; and MS-CHAPv1/v2 (RFC 2433/2759) verifying NT-Hash challenge-response and deriving RFC 3079 MPPE-Send and MPPE-Recv keys. All three merge backend reply_attrs and emit Access-Accept (with MS-CHAP2-Success and encrypted MPPE keys when applicable) or Access-Reject.
+
+</details>
+
 A local authentication route pairs a `backend:` (Chapter 12) with an authentication `mode:` (`lookup` or `external`) and optional `reply_attrs:` mutations:
 
 ```yaml

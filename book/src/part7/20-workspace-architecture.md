@@ -31,6 +31,15 @@ Dependencies flow top to bottom in four tiers:
 
 ## 2. Lossless Wire Pass-Through & Dictionary Compilation (`proto-dict`)
 
+![Lossless wire pass-through and compile-time dictionary accessors](../images/lossless-wire-passthrough.svg)
+
+<details>
+<summary>Diagram description (screen-reader text)</summary>
+
+A flow diagram showing inbound strict ByteString wire bytes containing both known attributes (such as User-Name Attr 1) and unknown vendor attributes (Vendor-X). Known attributes are decoded and mutated through type-safe accessors generated at compile time by proto-dict and Network.Radius'.TH against FreeRADIUS dictionaries, while unknown or proprietary VSAs pass through untouched as opaque RawAvp byte sequences. Both streams recombine during lossless re-encoding via finaliseResponse or rekeyRequest, preserving order and exact unknown bytes.
+
+</details>
+
 A common failure mode in RADIUS proxies is silently corrupting unknown Vendor-Specific Attributes (VSAs) or future RFC 6929 Extended attributes when decoding and re-encoding packets.
 
 Airdash avoids this by representing packet attributes as **`[RawAvp]`** (`RawAvp !Word8 !ByteString`) at the wire layer:

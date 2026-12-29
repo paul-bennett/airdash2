@@ -64,6 +64,15 @@ routes:
 
 ## 3. The Zero-Risk Shadow-Traffic Canary Cutover
 
+![Zero-risk strangler-fig migration and canary cutover from FreeRADIUS](../images/migration-canary-cutover.svg)
+
+<details>
+<summary>Diagram description (screen-reader text)</summary>
+
+A strangler-fig migration diagram. The Campus NAS Fleet (switches, WLCs, VPNs) points to the Airdash Edge Proxy in a single edge cutover. Airdash acts as a Blast-RADIUS shield, routes by realm or NAS, and supports shadow/canary multiplexing with telemetry comparison. Unmigrated realms such as legacy.thistle.example.com continue proxying safely to legacy FreeRADIUS or radsecproxy until traffic reaches zero, while cut-over realms such as thistle.example.com are served natively by Airdash's local EAP, LDAP/PostgreSQL, and RadSec stack with instant rollback via live reload.
+
+</details>
+
 Instead of a "big-bang" midnight swap, place Airdash in front of your existing FreeRADIUS or `radsecproxy` server and cut over in **four reversible phases**:
 
 ### Phase 1: Transparent Front-End Proxy

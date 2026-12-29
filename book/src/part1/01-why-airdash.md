@@ -31,6 +31,15 @@ A short, honest comparison helps set expectations before you commit to a deploym
 
 ## What Makes Airdash Different
 
+![Airdash end-to-end packet lifecycle](../images/airdash-request-lifecycle.svg)
+
+<details>
+<summary>Diagram description (screen-reader text)</summary>
+
+A horizontal pipeline diagram showing a RADIUS packet entering Airdash through UDP, TCP, RadSec (TLS), or RADIUS/1.1 dual-stack IPv6 listeners. It passes into Security and Deduplication (client CIDR and shared secret verification, Message-Authenticator enforcement, AVP bomb and rate limits, and sharded STM deduplication), then into Policy and Filters (NAI normalisation and routing, AVP transforms, trust-boundary attribute filtering, and pure RadiusM policies). From there it dispatches to one of three paths: Upstream Mux and Roaming (fan-out, State pinning, RFC 7585 discovery), Local Auth and EAP (PAP, CHAP, MS-CHAPv2, and in-memory TLS), or Accounting WAL and CoA (fsync spool and live SessionTable). Underneath, the Control Plane (airdash-ctl mTLS Admin API with atomic TVar reloads) and Non-Blocking Observability (bounded TBQueue feeding Prometheus /metrics, OTLP/gRPC, and PII sanitiser) operate asynchronously without blocking packet workers.
+
+</details>
+
 Four design choices shape the rest of the server and show up throughout this book.
 
 ### 1. First-Class Concurrent Multiplexing

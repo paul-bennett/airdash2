@@ -71,6 +71,15 @@ upstreams:
 
 ## 2. X.509 Identity Matching & CRL/OCSP Revocation
 
+![RadSec mTLS identity matching and CRL/OCSP revocation pipeline](../images/mtls-cert-revocation.svg)
+
+<details>
+<summary>Diagram description (screen-reader text)</summary>
+
+A left-to-right verification pipeline for RadSec mTLS peers. A peer presents its X.509 leaf and chain during a TLS 1.3 handshake with RFC 9325 ciphers. Airdash verifies the CA chain and validity dates against ca_file, then runs two checks: CRL and OCSP revocation status (with configurable fail_closed or fail_open policy) and CertMatch identity rules (Subject CN, RFC 6125 SAN DNS, SAN URI, SAN IP, or normalised SHA-256 fingerprint). Passing peers are bound to their ClientDef; failures close the connection with unauthorised_cert.
+
+</details>
+
 With mTLS enabled, authenticating a RadSec client solely by source IP is brittle — roaming proxies and cloud gateways frequently sit behind NAT or dynamic IPs. Airdash lets you match RadSec clients directly by their verified X.509 leaf certificate in `clients:` (`Airdash.Transport.CertMatch`):
 
 ```yaml

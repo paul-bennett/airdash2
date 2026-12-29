@@ -6,6 +6,15 @@ This chapter explains the hot-path engineering behind those numbers, how to tune
 
 ## 1. Hot-Path Architecture
 
+![Hot-path concurrency and sharded STM state](../images/hot-path-concurrency.svg)
+
+<details>
+<summary>Diagram description (screen-reader text)</summary>
+
+A concurrency architecture diagram showing SO_REUSEPORT UDP workers (distributed by kernel RSS across GHC capabilities) and per-connection RadSec/TCP readers (each on a lightweight green thread capped by max_inflight_requests) feeding into the GHC RTS and strict zero-copy ByteString wire decoder (+RTS -N -A32m -qn4 for sub-millisecond p99 latency). State accesses hash keys across N shards in three sharded STM tables—deduplication cache, session and State pin tables, and per-client rate limiters—avoiding global lock contention.
+
+</details>
+
 Five focused optimisations drive Airdash's throughput and p99 tail latency:
 
 1. **Multi-Core `SO_REUSEPORT` UDP Listeners (`security.udp_listener_workers`):**
