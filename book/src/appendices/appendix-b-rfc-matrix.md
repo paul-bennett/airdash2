@@ -47,7 +47,7 @@ This matrix indexes the IETF RFCs, active RADEXT drafts, security advisories, an
 | **RFC 5281 / PEAPv0** | EAP-TTLSv0 & PEAPv0/EAP-MSCHAPv2 | `Airdash.EAP.Server` | Inner PAP/CHAP/MS-CHAPv2 (TTLS) and inner EAP-MSCHAPv2 (PEAPv0). |
 | **RFC 5931** | EAP-PWD | `Airdash.EAP.PWD` | Pure-Haskell Group 19 (NIST P-256) PAKE. |
 | **RFC 4511 / 4514 / 4515** | LDAPv3 / LDAPS / StartTLS | `Airdash.Auth.LDAP` | Pure-Haskell BER codec, injection-safe DN and search-filter escaping. |
-| **RFC 5802 / 7677** | PostgreSQL v3 `SCRAM-SHA-256` | `Airdash.Auth.Postgres` | Pure-Haskell `SSLRequest` TLS, `SCRAM-SHA-256`, parameterized Extended Queries. |
+| **RFC 5802 / 7677** | PostgreSQL v3 `SCRAM-SHA-256` | `Airdash.Auth.Postgres` | Pure-Haskell `SSLRequest` TLS, `SCRAM-SHA-256`, parameterised Extended Queries. |
 
 ---
 

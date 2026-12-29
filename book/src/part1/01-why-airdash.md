@@ -2,7 +2,7 @@
 
 RADIUS is one of the oldest protocols still carrying live traffic on almost every network. Every time a laptop joins campus Wi-Fi, a home router brings up a broadband session, or an employee connects to a VPN, a RADIUS packet usually decides whether to let them in, what network they land on, and how their session is billed or logged.
 
-Despite how central it is, the software that speaks RADIUS has changed slowly. Most deployments still rely on tools designed in the late 1990s or early 2000s: single-target proxies, C daemons with hand-rolled packet parsers, or heavy commercial appliances built around web GUIs and per-endpoint licenses.
+Despite how central it is, the software that speaks RADIUS has changed slowly. Most deployments still rely on tools designed in the late 1990s or early 2000s: single-target proxies, C daemons with hand-rolled packet parsers, or heavy commercial appliances built around web GUIs and per-endpoint licences.
 
 Airdash was written to fill a specific gap: a fast, memory-safe RADIUS proxy, multiplexer, RadSec gateway, and local authentication server that fits naturally into modern operations — version-controlled YAML, zero-downtime certificate rotation, OpenTelemetry out of the box, and a pure-Haskell core with no C protocol drivers.
 
@@ -57,7 +57,7 @@ In Airdash, multiplexing (`Airdash.Mux`) is the default mental model. A single i
 
 RADIUS servers parse untrusted binary packets from the network, often before authentication is complete. In C, a single length-check mistake in an attribute parser or a TLS/LDAP/SQL client library turns into a crash or a remote memory bug.
 
-Airdash is written in Haskell (GHC 9.10–9.12) with strict bounds checking and **zero C-FFI dependencies** for its protocol and backend stack. RADIUS wire framing, RadSec TLS, RFC 9765 RADIUS/1.1, LDAPv3/LDAPS, PostgreSQL v3 (`SCRAM-SHA-256` and parameterized Extended Queries), Redis/Valkey clustering, MS-CHAPv1/v2, and local EAP-TLS/TTLS/PEAP/PWD are all implemented in pure Haskell.
+Airdash is written in Haskell (GHC 9.10–9.12) with strict bounds checking and **zero C-FFI dependencies** for its protocol and backend stack. RADIUS wire framing, RadSec TLS, RFC 9765 RADIUS/1.1, LDAPv3/LDAPS, PostgreSQL v3 (`SCRAM-SHA-256` and parameterised Extended Queries), Redis/Valkey clustering, MS-CHAPv1/v2, and local EAP-TLS/TTLS/PEAP/PWD are all implemented in pure Haskell.
 
 For operators, that means no `libpq`, `libldap`, or `libhiredis` version mismatches in containers, and no C parser CVEs from untrusted packets. For developers, it means policies can be expressed in a pure `RadiusM` monad and tested deterministically without sockets or databases.
 

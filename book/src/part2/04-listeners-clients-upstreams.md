@@ -92,7 +92,7 @@ Operating systems differ in how a `::` bind behaves: Linux defaults to dual-stac
 
 ## 2. Clients: CIDR Matching, Secrets & Rate Limiting
 
-Every inbound UDP or TCP packet must match a configured entry in `clients:` before Airdash decodes its attributes or evaluates routes. Packets from unknown source IPs are silently dropped (and counted in Prometheus under `airdash_packets_dropped_total`).
+Every inbound UDP or TCP packet must match a configured entry in `clients:` before Airdash decodes its attributes or evaluates routes. Packets from unknown source IPs are silently dropped (and counted in Prometheus as `airdash_packets_dropped{reason="unknown_client"}`).
 
 ```yaml
 clients:
@@ -245,7 +245,7 @@ When `status_server_probe.enabled: true` (also accepted under the alias `health_
 Three states govern each upstream target:
 
 1. **Healthy** (normal routing and fan-out): After `1..N-1` consecutive probe failures, transitions to **Zombie**.
-2. **Zombie** (deprioritized by health-aware load balancing): A single successful probe transitions back to **Healthy**; reaching `unhealthy_threshold` consecutive failures transitions to **Dead**.
+2. **Zombie** (deprioritised by health-aware load balancing): A single successful probe transitions back to **Healthy**; reaching `unhealthy_threshold` consecutive failures transitions to **Dead**.
 3. **Dead** (removed from active routing): Remains dead until `revival_count` consecutive probes succeed, which transitions diagonally back to **Healthy**.
 
 </details>

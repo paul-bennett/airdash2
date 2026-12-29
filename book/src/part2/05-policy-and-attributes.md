@@ -76,7 +76,7 @@ routes:
 
 ### Supported Transform Operations
 
-| `op` | Required Fields | Behavior |
+| `op` | Required Fields | Behaviour |
 |---|---|---|
 | `set` | `attr`, `value` | Replaces **all** existing instances of `attr` with a single new instance carrying `value` (inserting it if absent). |
 | `add` | `attr`, `value` | Appends a new instance of `attr` without removing existing instances (ideal for multi-valued attributes such as `Class`, `Reply-Message`, or `Cisco-AVPair`). |
@@ -182,7 +182,7 @@ You can attach a named profile with `attr_filter: <profile-name>` at three layer
 
 This onion-layered model lets you enforce global NAS hygiene on `clients:`, service-specific policies on `routes:`, and strict federation boundaries on individual `upstreams:`. Every stripped attribute is recorded in structured audit logs and telemetry counters so you can see immediately when a peer tries to inject forbidden AVPs.
 
-Now that you can match, rewrite, and sanitize packets cleanly, Chapter 6 introduces Airdash's signature feature: fanning requests out concurrently across multiple upstreams and load-balancing stateful EAP traffic with `Airdash.Mux`.
+Now that you can match, rewrite, and sanitise packets cleanly, Chapter 6 introduces Airdash's signature feature: fanning requests out concurrently across multiple upstreams and load-balancing stateful EAP traffic with `Airdash.Mux`.
 
 ## Key Source References
 

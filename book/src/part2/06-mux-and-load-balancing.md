@@ -54,7 +54,7 @@ When `executeMux` runs for a matched request:
 |---|---|---|---|
 | **Primary Only** *(default)* | `primary_only` or `{ type: primary_only, primary: <id> }` | The designated primary target replies (defaults to the first target in `targets:`). If the primary fails/times out, falls back to the first reply received once all legs finish. | Live migrations and shadow testing: serve traffic from the proven primary while sending real production requests to a candidate server. |
 | **First Response** | `first_response` | **Any** target replies (regardless of accept/reject code). | Active-active read-only lookups where lowest latency wins. |
-| **First Accept** | `first_accept` | **Any** target returns a positive reply (`Access-Accept`, `Access-Challenge`, `Accounting-Response`, `CoA-ACK`, `Disconnect-ACK`). If none accept, returns the first negative reply once all legs finish. | Multi-directory fallback (e.g., check local users and a partner IdP in parallel; accept if either recognizes the user). |
+| **First Accept** | `first_accept` | **Any** target returns a positive reply (`Access-Accept`, `Access-Challenge`, `Accounting-Response`, `CoA-ACK`, `Disconnect-ACK`). If none accept, returns the first negative reply once all legs finish. | Multi-directory fallback (e.g., check local users and a partner IdP in parallel; accept if either recognises the user). |
 | **All Accept** | `all_accept` | **Short-circuits immediately** on any negative reply (e.g., `Access-Reject`); otherwise succeeds once **all** targets return positive replies (merging attributes via `attr_merge`). | Dual-factor or dual-policy authorization where both an identity provider and a compliance/device-posture RADIUS server must agree. |
 | **All Ack** | `all_ack` | **All** targets return positive replies; if any fail, returns the first negative reply once all legs finish. | Synchronised accounting replication or `CoA-Request` / `Disconnect-Request` fan-out across multiple enforcement points. |
 | **Quorum** | `{ type: quorum, quorum: 2 }` | At least *K* targets return positive replies (merging attributes from those *K* replies via `attr_merge`). If quorum cannot be reached, returns a negative reply once all legs finish. | High-assurance 2-of-3 consensus across independent AAA clusters. |
@@ -92,13 +92,13 @@ routes:
 
 When a policy combines multiple positive replies (such as `all_accept`, `quorum`, or `all_ack`), `attr_merge` determines how reply AVPs are assembled:
 
-| `attr_merge` value | Alias | Behavior |
+| `attr_merge` value | Alias | Behaviour |
 |---|---|---|
 | `from_primary` *(default)* | `primary` | Uses reply AVPs exclusively from the primary (first listed) winning target. |
 | `prefer_order` | `union` | Walks winning replies in `targets:` order, keeping the first occurrence of each attribute type and filling in non-overlapping attributes from later targets. |
 | `concat_all` | `append` | Concatenates reply AVPs from all winning targets in `targets:` order (useful when each upstream contributes distinct multi-valued attributes such as `Class` or `Cisco-AVPair`). |
 
-### Post-Decision Behavior (`post_decision`)
+### Post-Decision Behaviour (`post_decision`)
 
 Once `stepResponsePolicy` picks a winner (for example, `primary_only` receives `billing-udp`'s reply in 2 ms while `analytics-tcp` is still running), Airdash handles the remaining in-flight legs according to `post_decision`:
 
