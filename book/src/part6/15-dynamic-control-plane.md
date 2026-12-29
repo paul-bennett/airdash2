@@ -4,6 +4,8 @@ Every network engineer has lived through the same Tuesday afternoon ritual: a br
 
 Airdash separates day-to-day operational changes from static YAML deploys using a built-in HTTPS/mTLS **Admin API** (`Airdash.Admin`) and its companion CLI, **`airdash-ctl`**. You can check health, drain an upstream before maintenance, add or update NAS clients, rotate shared secrets with a zero-downtime overlap window, disconnect a compromised session, and flush the accounting WAL without restarting the server or editing a file on disk.
 
+> **Kestrel University Capstone — Stage 6:** Part VI (Chapters 15–19) brings Kestrel University's full production configuration together in `book/examples/06-production-ha.yaml`: mTLS Admin API, Valkey HA clustering (`valkey.kestrel.edu`), OTLP + Prometheus telemetry with `pii_mode: hash`, and `udp_listener_workers: 0`.
+
 ## Securing the Control Plane
 
 Enable the Admin API with the top-level `admin:` block:

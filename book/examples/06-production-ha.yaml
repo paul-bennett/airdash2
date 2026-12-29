@@ -1,0 +1,172 @@
+# Kestrel University Capstone — Stage 6 (Part VI: Production Operations, Scale & HA)
+# Full production edge combining multi-core SO_REUSEPORT UDP, RadSec TLS 1.3,
+# LDAPS & PostgreSQL, durable WAL, live sessions, Valkey HA cluster,
+# HTTPS/mTLS Admin API, and OTLP + Prometheus telemetry with PII hashing.
+
+listeners:
+  - name: auth-udp
+    host: 0.0.0.0
+    port: 1812
+    transport: udp
+    role: auth
+  - name: acct-udp
+    host: 0.0.0.0
+    port: 1813
+    transport: udp
+    role: acct
+  - name: coa-udp
+    host: 0.0.0.0
+    port: 3799
+    transport: udp
+    role: coa
+  - name: radsec-tls
+    host: 0.0.0.0
+    port: 2083
+    transport: radsec
+    role: radsec
+    tls:
+      cert_file: /etc/airdash/certs/kestrel-server.crt
+      key_file: /etc/airdash/certs/kestrel-server.key
+      ca_file: /etc/airdash/certs/kestrel-ca.crt
+      require_client_cert: true
+      min_version: "1.3"
+      alpn_protocols: ["radius/1.1", "radius/1.0"]
+
+clients:
+  - id: kestrel-wlc-01
+    name: Kestrel Campus Wi-Fi Controllers
+    address: 10.20.0.0/16
+    secret: kestrel-wlc-shared-secret-32b
+  - id: kestrel-vpn-01
+    name: Kestrel Campus VPN Gateway
+    address: 10.30.0.0/24
+    secret: kestrel-vpn-shared-secret-32b
+
+backends:
+  - id: kestrel-ldap
+    type: ldaps
+    host: ldaps.kestrel.edu
+    port: 636
+    use_tls: true
+    bind_dn: cn=airdash-svc,ou=services,dc=kestrel,dc=edu
+    bind_password: replace-with-ldap-bind-secret
+    base_dn: ou=people,dc=kestrel,dc=edu
+    user_attr: uid
+    password_attr: userPassword
+    attr_map:
+      radiusFilterId: Filter-Id
+      radiusSessionTimeout: Session-Timeout
+    timeout_ms: 3000
+    tls:
+      ca_file: /etc/airdash/certs/kestrel-ca.crt
+
+  - id: kestrel-pg
+    type: postgres
+    host: pg.kestrel.edu
+    port: 5432
+    database: kestrel_radius
+    user: airdash
+    password: replace-with-pg-scram-secret
+    lookup_query: "SELECT password_hash FROM radius_users WHERE username = $1 AND active = true"
+    attrs_query: "SELECT attr_name, attr_value FROM radius_reply_attrs WHERE username = $1"
+    timeout_ms: 3000
+    tls:
+      ca_file: /etc/airdash/certs/kestrel-ca.crt
+
+upstreams:
+  - id: kestrel-acct-billing
+    host: 10.40.3.10
+    port: 1813
+    transport: udp
+    secret: kestrel-billing-secret-32b
+    timeout_ms: 3000
+    retries: 1
+    status_server_probe:
+      enabled: true
+      interval_ms: 5000
+      unhealthy_threshold: 3
+      revival_count: 2
+
+routes:
+  - name: kestrel-staff-ldap
+    match:
+      packet_codes: [access-request]
+      client_ids: [kestrel-vpn-01]
+      realm_suffix: kestrel.edu
+    action:
+      type: authenticate
+      backend: kestrel-ldap
+      mode: external
+
+  - name: kestrel-campus-pg
+    match:
+      packet_codes: [access-request]
+      realm_suffix: kestrel.edu
+    action:
+      type: authenticate
+      backend: kestrel-pg
+      mode: lookup
+
+  - name: kestrel-acct-durable
+    match:
+      packet_codes: [accounting-request]
+    action:
+      type: acct_spool
+      target: kestrel-acct-billing
+      mode: fallback
+
+detail_wal:
+  enabled: true
+  dir: /var/lib/airdash/acct-wal
+  max_segment_bytes: 16777216
+  max_disk_bytes: 268435456
+  replay_interval_ms: 500
+
+sessions:
+  enabled: true
+  shards: 16
+  ttl_seconds: 86400
+  max_entries_per_shard: 4096
+
+cluster:
+  enabled: true
+  host: valkey.kestrel.edu
+  port: 6379
+  username: airdash
+  password: replace-with-valkey-secret
+  db: 0
+  key_prefix: "kestrel:prod:"
+  timeout_ms: 250
+  circuit_cooldown_ms: 5000
+  tls:
+    ca_file: /etc/airdash/certs/kestrel-ca.crt
+
+admin:
+  listen: 127.0.0.1:9443
+  bearer_token: replace-with-admin-bearer-token
+  allow_client_mutations: true
+  tls:
+    cert_file: /etc/airdash/certs/admin.crt
+    key_file: /etc/airdash/certs/admin.key
+    ca_file: /etc/airdash/certs/admin-ca.crt
+    require_client_cert: true
+
+security:
+  require_message_authenticator: true
+  limit_proxy_state: true
+  min_udp_secret_bytes: 16
+  max_client_pps: 500
+  client_burst: 1000
+  max_inflight_requests: 8192
+  udp_listener_workers: 0
+
+telemetry:
+  service_name: kestrel-airdash-edge
+  otlp_endpoint: https://otel.kestrel.edu:4318
+  sampling_ratio: 0.1
+  queue_capacity: 8192
+  batch_size: 256
+  flush_interval_ms: 1000
+  prometheus_listen: 0.0.0.0:9090
+  pii_mode: hash
+  pii_hash_key: replace-with-pii-hmac-key

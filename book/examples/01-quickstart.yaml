@@ -1,0 +1,45 @@
+# Kestrel University Capstone — Stage 1 (Part I: Quickstart)
+# Single-node local authentication & accounting on unprivileged ports.
+
+listeners:
+  - name: auth-udp
+    host: 127.0.0.1
+    port: 18120
+    transport: udp
+    role: auth
+  - name: acct-udp
+    host: 127.0.0.1
+    port: 18130
+    transport: udp
+    role: acct
+
+clients:
+  - id: kestrel-local-test
+    name: Kestrel Local Test Client
+    address: 127.0.0.1
+    secret: kestrel-quickstart-secret-16b
+
+backends:
+  - id: kestrel-users-file
+    type: file
+    path: book/examples/kestrel-users.yaml
+
+routes:
+  - name: kestrel-local-auth
+    match:
+      packet_codes: [access-request]
+      realm_suffix: kestrel.edu
+    action:
+      type: authenticate
+      backend: kestrel-users-file
+      mode: lookup
+
+  - name: kestrel-local-acct
+    match:
+      packet_codes: [accounting-request]
+    action:
+      type: accept
+
+security:
+  require_message_authenticator: true
+  limit_proxy_state: true

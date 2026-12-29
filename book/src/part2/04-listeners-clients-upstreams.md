@@ -8,6 +8,8 @@ Before Airdash can match a route, filter an attribute, or fan out a request, it 
 
 This chapter walks through each block in detail, showing how the wire-level mechanics work under the hood and how to tune them safely for production.
 
+> **Kestrel University Capstone — Stage 2:** Across Part II (Chapters 4–6), Kestrel University grows from a local laptop test into a campus proxy (`book/examples/02-proxy-mux.yaml`) serving `kestrel-wlc-01` (`10.20.0.0/16`) and `kestrel-vpn-01` (`10.30.0.0/24`), load-balancing across `kestrel-idp-1` and `kestrel-idp-2`, and shadowing accounting to `kestrel-analytics-tcp`.
+
 ## 1. Listeners: Roles, Transports & Dual-Stack IPv6
 
 A listener binds a `(host, port, transport, role)` tuple. Every inbound packet is immediately checked against the listener's **role** so that authentication, accounting, and dynamic authorization traffic cannot accidentally cross-pollinate on the wrong port.

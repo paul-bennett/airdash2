@@ -4,6 +4,8 @@ Declarative YAML handles 95% of RADIUS deployments, but complex enterprises and 
 
 Rather than bolting on an untyped scripting language, Airdash exposes **`RadiusM`**: a pure, operational monad (`Packet -> RadiusM ext PacketDecision`) with **zero `IO`** inside policy code. Every custom policy runs in production over real sockets via `runServerWithPolicy`, and runs in milliseconds inside deterministic unit and Hedgehog property tests via `runPolicyPure`.
 
+> **Kestrel University Capstone — Stage 7:** In this final stage, Kestrel University loads `book/examples/06-production-ha.yaml` and passes a custom `RadiusM` / `PolicyExt` policy into `runServerWithPolicy`, verifying every branch deterministically via `runPolicyPure` in CI (`packages/airdash-server/test/BookSnippets.hs`).
+
 ## 1. The Pure Operational `RadiusM` Monad & Open `PolicyExt` GADT
 
 In `Airdash.Policy`, a policy is a pure function returning a `RadiusM` program:

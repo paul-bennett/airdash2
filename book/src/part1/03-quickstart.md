@@ -2,6 +2,8 @@
 
 This chapter gets you from a fresh machine to a running Airdash server answering live authentication, accounting, and health-check packets. You will build (or pull) the binaries, write a small local-auth configuration, validate it, send test requests with `airdash-client`, and reload the configuration without dropping traffic.
 
+> **Kestrel University Capstone — Stage 1:** The complete, CI-validated Stage 1 configuration for Kestrel University (`kestrel.edu`) lives in `book/examples/01-quickstart.yaml` (backed by `book/examples/kestrel-users.yaml`). You can run `airdash-server --check-config book/examples/01-quickstart.yaml` directly from the repository root.
+
 ## 1. Getting Airdash
 
 You can run Airdash in three ways:

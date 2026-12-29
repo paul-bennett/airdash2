@@ -1,0 +1,12 @@
+# Kestrel University local test user database (Stage 1 / Part I & IV)
+users:
+  alice@kestrel.edu:
+    password: "correct-horse-battery"
+    reply_attrs:
+      Filter-Id: "kestrel-staff-vlan-100"
+      Session-Timeout: "3600"
+  bob@kestrel.edu:
+    password: "campus-lab-password"
+    reply_attrs:
+      Filter-Id: "kestrel-student-vlan-200"
+      Session-Timeout: "7200"

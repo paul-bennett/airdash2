@@ -4,6 +4,8 @@ Classic RADIUS over UDP was designed in the 1990s around MD5 response authentica
 
 Airdash ships with Blast-RADIUS defenses, DoS limits, and protocol hardening built directly into the `security:` block (`Airdash.Types.SecurityConfig`), validated at startup by `airdash-server --check-config`.
 
+> **Kestrel University Capstone — Stage 3:** In Part III (Chapters 7–9), Kestrel University locks down its edge (`book/examples/03-hardened-radsec.yaml`) with `strict_profile: true`, TLS 1.3 RadSec (`radius/1.1` + `radius/1.0`), X.509 `cert_san_dns` matching for `*.wlc.kestrel.edu`, and RFC 7585 dynamic eduroam peering (`1kestrel.edu`).
+
 ## 1. Post-Blast-RADIUS Defaults & `security.strict_profile`
 
 Even with an empty `security:` block, Airdash enables safe baseline protections out of the box:
