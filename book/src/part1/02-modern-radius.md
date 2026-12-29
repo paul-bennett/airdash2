@@ -2,6 +2,8 @@
 
 If you have operated RADIUS for years, this chapter is a quick refresher on the wire details that matter when configuring Airdash. If you are new to RADIUS, it gives you just enough protocol background to read packet captures, understand Blast-RADIUS, and choose between UDP, TCP, RadSec, and RADIUS/1.1.
 
+> **Tip:** Unfamiliar acronym? [Appendix E: Glossary](../appendices/appendix-e-glossary.md) defines every term used in this book and points to the chapter that explains it.
+
 ## The Cast of Characters
 
 RADIUS splits network access into three roles:
