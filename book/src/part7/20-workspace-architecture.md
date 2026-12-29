@@ -1,29 +1,116 @@
 # Chapter 20: Inside the Six-Package Workspace
 
-> **Status:** Scaffold — planned chapter outline.
+Airdash is not a monolith — it is organized as a clean **six-package Cabal workspace** (`cabal.project`) in GHC2021 Haskell. That modularity lets you depend on just the dictionary compiler (`proto-dict`), the pure RADIUS wire & crypto library (`radius-prime`), or the embeddable client (`airdash-client`) in your own Haskell services without pulling in the full server daemon.
 
-## Overview
+*(If you are new to GHC or Cabal, see [Appendix D: Haskell, GHC & Cabal Essentials](../appendices/appendix-d-haskell-essentials.md) before diving in.)*
 
-Tour Airdash's modular Cabal workspace so you can reuse `proto-dict` and `radius-prime` in your own Haskell applications or contribute cleanly to the server.
+---
 
-## Package Dependency Graph: `proto-dict` → `radius-prime` → `airdash-common` → `airdash-client` / `airdash-ctl` / `airdash-server`
+## 1. The Six-Package Dependency Graph
 
-*TODO: Author section.*
+```text
+                    ┌──────────────┐
+                    │  proto-dict  │  (RADIUS dictionaries, RFC 6929, VSA codecs)
+                    └──────┬───────┘
+                           │
+                    ┌──────▼───────┐
+                    │ radius-prime │  (Pure wire codec, crypto, PAP/CHAP/MS-CHAP, NAI, TH)
+                    └──────┬───────┘
+                           │
+                 ┌─────────▼─────────┐
+                 │  airdash-common   │  (Shared TLS/mTLS, Happy Eyeballs, TransportKind)
+                 └────┬────┬────┬────┘
+                      │    │    │
+        ┌─────────────┘    │    └──────────────┐
+        ▼                  ▼                   ▼
+┌────────────────┐ ┌──────────────┐   ┌────────────────┐
+│ airdash-client │ │ airdash-ctl  │   │ airdash-server │
+│ (lib + exe)    │ │ (lib + exe)  │   │ (lib + 2 exes) │
+└────────────────┘ └──────────────┘   └────────────────┘
+```
 
-## Lossless Wire Pass-Through & Dictionary Compilation in `proto-dict`
+| Package | Exports & Binaries | Key Responsibility |
+|---|---|---|
+| `proto-dict` | Library + unit & fuzz suites | Parses FreeRADIUS-style dictionaries (`$INCLUDE`, `VENDOR`, `ATTRIBUTE`, `VALUE`, `BEGIN-TLV`) and compiles fast lookup tables with zero network I/O. |
+| `radius-prime` | Library + unit & fuzz suites | Lossless RADIUS/1.0 & RFC 9765 RADIUS/1.1 wire codec, `Message-Authenticator` / password / MPPE crypto, PAP/CHAP/MS-CHAPv1/v2, RFC 7542 NAI parser, and Template Haskell attribute codegen (`Network.Radius'.TH`). |
+| `airdash-common` | Library + unit suite | Shared `TlsConfig`, pure-Haskell TLS 1.2/1.3 & ALPN builder (`Airdash.Common.Tls`), and RFC 8305 Happy Eyeballs dialer (`Airdash.Common.Dial`). |
+| `airdash-client` | Library + `exe:airdash-client` | Embeddable UDP/TCP/RadSec/RADIUS 1.1 client with RFC 5080 retransmissions and `radclient`-compatible attribute parsing. |
+| `airdash-ctl` | Library + `exe:airdash-ctl` | HTTPS/mTLS Admin API client library and operator CLI. |
+| `airdash-server` | Library + `exe:airdash-server`, `exe:airdash-bench` | Listeners, `ClientStore`, `Airdash.Mux`, `RadiusM` policy engine, local EAP, LDAP/PostgreSQL backends, durable WAL, sessions/CoA, Redis clustering, telemetry, and Admin API. |
 
-*TODO: Author section.*
+---
 
-## Compile-Time Type-Safe Attributes with `Network.Radius'.TH`
+## 2. Lossless Wire Pass-Through & Dictionary Compilation (`proto-dict`)
 
-*TODO: Author section.*
+A common failure mode in RADIUS proxies is silently corrupting unknown Vendor-Specific Attributes (VSAs) or future RFC 6929 Extended attributes when decoding and re-encoding packets.
 
-## Embedding `airdash-client` as a Library
+Airdash avoids this by representing packet attributes as **`[RawAvp]`** (`RawAvp !Word8 !ByteString`) at the wire layer:
 
-*TODO: Author section.*
+- Attributes you do not modify pass through **byte-for-byte intact** (lossless wire pass-through), even if a vendor dictionary is not loaded.
+- When you read, validate, filter, or rewrite an attribute, `proto-dict` resolves its `AttrOid` (standard 1–255, VSA 26 with vendor format, RFC 6929 Short-Extended 241–244, Long-Extended 245–246 with M-bit fragmentation, or EVS) and enforces strict length and TLV recursion bounds.
+- Bundled dictionaries live under `packages/proto-dict/dictionaries/` (overridable at runtime via `proto_dict_datadir`).
 
-## Key Source & Documentation References
+---
 
-- `cabal.project`
-- `packages/proto-dict/proto-dict.cabal`
-- `packages/radius-prime/src/Network/Radius'/TH.hs`
+## 3. Compile-Time Type-Safe Attributes with `Network.Radius'.TH`
+
+String-based lookups (`getAttrByName "User-Name"`) are flexible for YAML configs, but when writing custom Haskell policies you want the compiler to catch misspelled attribute names and type mismatches at build time.
+
+`Network.Radius'.TH` reads FreeRADIUS-style dictionary files (and all transitive `$INCLUDE`s) at **compile time** via Template Haskell, registers every file with `addDependentFile` for automatic incremental recompilation, lifts the compiled `Dictionary` (`radiusDictionary`), and generates strongly typed bindings:
+
+```haskell
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE TemplateHaskell #-}
+
+import Network.Radius'
+import Network.Radius'.TH
+
+-- Generates:
+--   radiusDictionary :: Dictionary
+--   getUserName      :: Packet -> Either CodecError (Maybe Text)
+--   setUserName      :: Text -> Packet -> Either CodecError Packet
+--   setServiceType   :: Word32 -> Packet -> Either CodecError Packet
+--   valServiceTypeFramedUser :: Word32
+$(generateDictionaryBindings "dictionaries/radius/dictionary.rfc2865")
+```
+
+With `generateDictionaryBindingsWith`, you can customize `cgDictBindingName`, toggle `VALUE` enum generation (`cgIncludeValues`), or supply extra `cgSearchPaths` for proprietary vendor dictionaries.
+
+---
+
+## 4. Embedding `airdash-client` as a Library
+
+Need to trigger a RADIUS authentication check, health probe, or CoA test from another Haskell service or integration test suite? Depend on `airdash-client` directly instead of shelling out to `radclient`:
+
+```haskell
+{-# LANGUAGE OverloadedStrings #-}
+
+import Airdash.Client
+import Airdash.Common.Types (TransportKind (..))
+import Network.ProtoDict (loadDefaultDictionary)
+import Network.Radius'.Types (PacketCode (..), SharedSecret (..))
+
+checkUser :: IO ()
+checkUser = do
+  Right dict <- loadDefaultDictionary
+  let target =
+        ClientTarget
+          { ctHost = "127.0.0.1"
+          , ctPort = 18120
+          , ctSecret = SharedSecret "quickstart-shared-secret-16b"
+          , ctTransport = TransportUDP
+          , ctTls = Nothing
+          }
+  -- Construct and send with RFC 5080 retransmissions & Message-Authenticator verification
+  eRes <- sendClientRequest dict target AccessRequest [("User-Name", "alice@example.com"), ("User-Password", "secret")]
+  print eRes
+```
+
+---
+
+## Key Source References
+
+- `cabal.project` — Six-package workspace layout and compiler flags
+- `packages/proto-dict/proto-dict.cabal` & `packages/radius-prime/src/Network/Radius'/TH.hs` — Dictionary compiler and Template Haskell codegen
+- `packages/airdash-client/src/Airdash/Client.hs` — Embeddable RADIUS client API
+- `examples/CustomMux.hs` — End-to-end Haskell library usage example
