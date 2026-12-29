@@ -153,7 +153,18 @@ tls:
 
 **Transparent 1.0 ↔ 1.1 Bridging:** When an inbound request arrives on UDP or RadSec RADIUS/1.0 and routes to a RADIUS/1.1 upstream (or vice versa), Airdash automatically bridges the wire format (`bridgeRequestTo11` / `bridgeResponseTo10` in `Network.Radius'.Crypto`), stripping or regenerating `Message-Authenticator`, re-encrypting or decrypting password/MPPE attributes, and preserving `Proxy-State`.
 
-![RADIUS/1.0 to RFC 9765 RADIUS/1.1 Protocol Bridging](../images/radsec-radius11-bridge.svg)
+![Diagram showing Airdash bridging a legacy RADIUS/1.0 client using MD5 and Message-Authenticator to a zero-MD5 RFC 9765 RADIUS/1.1 upstream over TLS 1.3](../images/radsec-radius11-bridge.svg)
+
+<details>
+<summary>Text description of the RADIUS/1.0 to RADIUS/1.1 bridging diagram</summary>
+
+Three components appear from left to right with bidirectional arrows between them:
+
+1. **Legacy NAS / Proxy (RADIUS/1.0):** Speaks UDP/1812 or RadSec 1.0 using MD5 Response Authenticator, `Message-Authenticator` (Attr 80), and 8-bit Packet IDs (`0..255`).
+2. **Airdash Gateway:** Runs `bridgeRequestTo11` and `bridgeResponseTo10`, decrypting and re-encrypting secrets, stripping or regenerating Attribute 80, and preserving `Proxy-State`.
+3. **FIPS / Modern IdP (ALPN `"radius/1.1"`):** Speaks RadSec TLS 1.3 on TCP/2083 with zero MD5 on the wire, TLS 1.3 AEAD integrity, and no 256-ID ceiling.
+
+</details>
 
 Static RadSec peering works well when you know every partner ahead of time. Chapter 9 puts RadSec together with RFC 7585 DNS discovery to connect dynamically to eduroam and WBA OpenRoaming federations.
 

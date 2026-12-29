@@ -6,7 +6,19 @@ Airdash is not a monolith — it is organized as a clean **six-package Cabal wor
 
 ## 1. The Six-Package Dependency Graph
 
-![Six-Package Cabal Workspace Dependency Graph](../images/workspace-architecture.svg)
+![Dependency graph of Airdash's six Cabal packages flowing from proto-dict to radius-prime to airdash-common, then fanning out to airdash-client, airdash-ctl, and airdash-server](../images/workspace-architecture.svg)
+
+<details>
+<summary>Text description of the six-package Cabal workspace dependency graph</summary>
+
+Dependencies flow top to bottom in four tiers:
+
+1. `proto-dict` (RADIUS dictionaries, RFC 6929 Extended & VSA codecs)
+2. `radius-prime` (wire codec, crypto, PAP/CHAP/MS-CHAP, NAI, Template Haskell codegen) — depends on `proto-dict`
+3. `airdash-common` (shared TLS 1.2/1.3, Happy Eyeballs, `TransportKind`) — depends on `radius-prime`
+4. Three application packages depend on `airdash-common`: `airdash-client` (library + CLI test client), `airdash-ctl` (library + Admin API CLI), and `airdash-server` (library + server & benchmark executables).
+
+</details>
 
 | Package | Exports & Binaries | Key Responsibility |
 |---|---|---|

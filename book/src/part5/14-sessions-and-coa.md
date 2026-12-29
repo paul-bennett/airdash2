@@ -108,7 +108,17 @@ Classic RFC 5176 CoA requires opening a *separate* inbound UDP port (`3799`) bac
 
 **`draft-ietf-radext-reverse-coa-08` (Reverse CoA)** solves this by sending `CoA-Request` and `Disconnect-Request` packets **backwards over the existing peer-initiated RadSec TLS connection**:
 
-![Classic RFC 5176 CoA vs. Reverse CoA over RadSec](../images/reverse-coa-vs-classic.svg)
+![Comparison diagram showing classic RFC 5176 UDP/3799 CoA blocked by a NAT firewall versus Reverse CoA traveling backwards through an existing RadSec TLS tunnel](../images/reverse-coa-vs-classic.svg)
+
+<details>
+<summary>Text description of the classic CoA vs. Reverse CoA diagram</summary>
+
+The diagram compares two panels:
+
+- **Top panel (Classic RFC 5176 CoA):** A Branch NAS behind NAT sends outbound Auth/Acct packets (ports 1812/1813) to the Airdash Server, but when Airdash attempts to send an unsolicited `CoA-Request` back to UDP port 3799, the NAT/Firewall blocks it.
+- **Bottom panel (Reverse CoA over RadSec):** The Branch NAS initiates an outbound RadSec TLS connection (TCP port 2083) to Airdash. Auth and Acct packets flow NAS-to-Server, while Airdash's `ReverseCoaRegistry` (using `Acct-Session-Id` affinity) dispatches `CoA-Request` and `Disconnect-Request` frames backwards Server-to-NAS inside that same TLS tunnel.
+
+</details>
 
 ### Enabling Reverse CoA on Clients, Upstreams & Routes
 

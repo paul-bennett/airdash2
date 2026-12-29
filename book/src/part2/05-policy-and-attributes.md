@@ -161,7 +161,15 @@ A matcher entry can be either a plain string (`User-Name` matches by dictionary 
 
 You can attach a named profile with `attr_filter: <profile-name>` at three layers — on a **client**, on a **route**, and on an **upstream**:
 
-![Attribute Filter Execution Order](../images/attr-filter-pipeline.svg)
+![Diagram of inbound request and outbound reply attribute filter execution order across client, route, and upstream boundaries](../images/attr-filter-pipeline.svg)
+
+<details>
+<summary>Text description of the attribute filter execution order diagram</summary>
+
+- **Inbound request path (left to right):** Client sends request to `client.attr_filter` (request rules), then Route Match, then `route.attr_filter` (request rules), then Route Transforms, then `upstream.attr_filter` (request rules), and finally to the Upstream.
+- **Outbound reply path (right to left):** Upstream sends reply to `upstream.attr_filter` (reply rules), then `route.attr_filter` (reply rules), then `client.attr_filter` (reply rules), and finally back to the Client.
+
+</details>
 
 This onion-layered model lets you enforce global NAS hygiene on `clients:`, service-specific policies on `routes:`, and strict federation boundaries on individual `upstreams:`. Every stripped attribute is recorded in structured audit logs and telemetry counters so you can see immediately when a peer tries to inject forbidden AVPs.
 

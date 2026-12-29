@@ -14,7 +14,18 @@ RADIUS splits network access into three roles:
 
 Every classic RADIUS/1.0 packet (RFC 2865) has a fixed 20-byte header followed by zero or more **Attributes** (often called **AVPs**, for Attribute-Value Pairs):
 
-![RADIUS/1.0 Packet Anatomy](../images/radius-packet-anatomy.svg)
+![Diagram of the 32-bit RADIUS/1.0 wire packet layout showing Code, Identifier, Length, 16-byte Authenticator, and variable-length Type-Length-Value attributes, detailed in the table below](../images/radius-packet-anatomy.svg)
+
+<details>
+<summary>Text description of the RADIUS/1.0 packet anatomy diagram</summary>
+
+The diagram shows a RADIUS/1.0 packet laid out in 32-bit (4-byte) rows:
+
+- **Bytes 0 to 3:** Code (1 byte, bits 0–7, e.g., `1` for Access-Request), Identifier (1 byte, bits 8–15, values `0..255`), and Length (2 bytes, bits 16–31, `20..4096` bytes on UDP or up to `65535` bytes on TCP/RadSec).
+- **Bytes 4 to 19:** Authenticator (16 bytes / 128 bits), carrying a random nonce on `Access-Request` or an MD5 integrity hash on responses, accounting, and CoA packets.
+- **Bytes 20 onward:** Zero or more Attributes (AVPs) repeated up to the packet Length, where each AVP consists of a 1-byte Type (`1..255`), a 1-byte Length (`2..255`), and a 0–253 byte Value (UTF-8, IPv4/IPv6, integer, Vendor-Specific Attribute Type 26, or RFC 6929 Extended attribute).
+
+</details>
 
 | Byte Offset | Field | Size | Purpose |
 |---:|---|---:|---|
