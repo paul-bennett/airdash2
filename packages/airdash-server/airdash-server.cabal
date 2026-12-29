@@ -134,6 +134,7 @@ test-suite airdash-server-test
     type:               exitcode-stdio-1.0
     hs-source-dirs:     test
     main-is:            Main.hs
+    other-modules:      BookSnippets
     ghc-options:        -threaded -rtsopts -with-rtsopts=-N
     build-tool-depends:
         airdash-ctl:airdash-ctl >= 0.1 && < 0.2,

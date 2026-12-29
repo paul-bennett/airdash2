@@ -79,6 +79,7 @@ import Airdash.Transport.Stream
 import Airdash.Transport.TCP (startTcpListenerWithLimits)
 import Airdash.Transport.UDP (sockAddrToPeer, startUdpListenerReusePort, startUdpListenerWithFilter, startUdpListenerWithOptions)
 import Airdash.Types
+import BookSnippets (bookSnippetTests)
 
 main :: IO ()
 main = do
@@ -93,6 +94,7 @@ main = do
         , rfc7585DiscoveryTests dict
         , roamingFederationTests dict
         , configAndReloadTests dict
+        , bookSnippetTests dict
         , cacheTests
         , propertyTests
         , liveIntegrationTests dict
