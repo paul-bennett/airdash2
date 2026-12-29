@@ -84,6 +84,22 @@ airdash-ctl metrics
 
 Most commands accept `--json` for scripting, and `airdash-ctl raw` lets you hit any Admin API path directly when building custom automation.
 
+For example, `airdash-ctl status` prints a live runtime snapshot of listeners, upstreams, and caches:
+
+```text
+METRIC             VALUE
+generation         3
+draining           false
+inflight_requests  14
+admin_port         9443
+sessions_enabled   true
+
+Upstreams:
+ID              ENDPOINT                   TRANSPORT  HEALTH   DRAINED  SLOTS
+billing-udp     10.10.1.10:1812            udp        healthy  false    2
+partner-radsec  idp.partner.example:2083   radsec     healthy  false    1
+```
+
 ## Pairing the Control Plane with GitOps
 
 A clean production split is to keep structural configuration (listeners, routes, `attr_filters`, upstreams, and core infrastructure NAS clients) in Git-tracked `airdash.yaml`, validated in CI with `airdash-server --check-config` and applied via `airdash-ctl reload`. Let your inventory or tenant provisioning system manage dynamic edge NAS clients through `/v1/clients`, and point your ACME/certbot or Vault Agent deploy hook at `airdash-ctl reload-tls`.

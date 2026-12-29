@@ -14,6 +14,8 @@ RADIUS splits network access into three roles:
 
 Every classic RADIUS/1.0 packet (RFC 2865) has a fixed 20-byte header followed by zero or more **Attributes** (often called **AVPs**, for Attribute-Value Pairs):
 
+![RADIUS/1.0 Packet Anatomy](../images/radius-packet-anatomy.svg)
+
 | Byte Offset | Field | Size | Purpose |
 |---:|---|---:|---|
 | `0` | **Code** | 1 byte | Identifies the packet type (`Access-Request`, `Access-Accept`, `Accounting-Request`, etc.). |

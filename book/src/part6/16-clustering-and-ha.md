@@ -11,6 +11,8 @@ The moment you put two RADIUS servers behind a stateless load balancer, four sub
 
 Airdash handles all four through a pure-Haskell Redis/Valkey clustering layer (`Airdash.Cluster.Redis` and `Airdash.Cluster.State`) that shares ephemeral state across nodes while refusing to make Redis a single point of failure.
 
+![Active-Active Airdash HA Cluster with Fail-Open Valkey/Redis State](../images/ha-cluster-failopen.svg)
+
 ## Configuring `cluster:` with Redis or Valkey
 
 Add the `cluster:` block to every node in the pool, pointing at the same Valkey or Redis endpoint and using the same `key_prefix`:
@@ -69,7 +71,8 @@ When running the multi-stage `Dockerfile` image in Kubernetes:
 - Set `livenessProbe` to `GET /healthz` and `readinessProbe` to `GET /readyz` on `admin.listen`.
 - Give `terminationGracePeriodSeconds` a comfortable margin above `security.shutdown_drain_timeout_ms` (for example, `15s` vs. `5000 ms`) so in-flight requests finish before the pod is killed.
 - Mount `secret_file`, `bearer_token_file`, and TLS certificates from Kubernetes Secrets or a CSI provider, and trigger `airdash-ctl reload-tls` on rotation.
-- Remember that UDP load balancing in Kubernetes (`externalTrafficPolicy: Local` on a `LoadBalancer` Service or MetalLB) preserves real NAS source IPs so `clients[].address` CIDR matching works accurately.
+
+> **Gotcha:** On a Kubernetes `LoadBalancer` Service (or MetalLB), always set `externalTrafficPolicy: Local` for UDP RADIUS listeners. Without it, kube-proxy SNATs inbound packets to the cluster node IP, breaking `clients[].address` CIDR matching and causing Airdash to drop NAS traffic as `unknown_client`.
 
 Running multiple nodes is only half the operational story: you also need to know what those nodes are doing at 3 a.m. In the next chapter, we wire up OpenTelemetry traces, structured logs, and Prometheus metrics so every packet leaves a clear trail.
 

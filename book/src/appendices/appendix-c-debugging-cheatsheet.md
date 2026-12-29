@@ -53,6 +53,23 @@ airdash-client --host 127.0.0.1 --port 1812 --secret testing123 \
   -a 'User-Name = "alice@example.com", User-Password = "secret"'
 ```
 
+Sample `--json` output:
+
+```json
+{
+  "response_code": "Access-Accept",
+  "packet_id": 42,
+  "attempts": 1,
+  "elapsed_ms": 1.42,
+  "response_auth_valid": true,
+  "message_authenticator_valid": true,
+  "attributes": [
+    { "name": "Filter-Id", "value": "staff-vlan-100" },
+    { "name": "Session-Timeout", "value": "3600" }
+  ]
+}
+```
+
 ---
 
 ## 3. Common Failure Signatures

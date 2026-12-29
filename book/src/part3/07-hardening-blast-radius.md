@@ -35,6 +35,8 @@ Setting `strict_profile: true` switches the baseline defaults to:
 
 You can override any individual field alongside `strict_profile: true` — for example, enabling `strict_profile: true` while temporarily setting `disable_udp: false` during a staged NAS migration to RadSec.
 
+> **Gotcha:** `strict_profile: true` enforces `min_udp_secret_bytes: 16`. If you temporarily re-enable `disable_udp: false` for legacy switches that still use short shared secrets (like `"testing123"`), `--check-config` will reject them until you either lengthen the secret or explicitly lower `min_udp_secret_bytes`.
+
 ## 2. Enforcing `Message-Authenticator` & `limit_proxy_state`
 
 To eliminate Blast-RADIUS (CVE-2024-3596) on UDP deployments that cannot move to RadSec immediately:

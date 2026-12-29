@@ -10,6 +10,8 @@ Airdash implements pure-Haskell RFC 1035 / RFC 2782 (SRV) / RFC 3403 (NAPTR) DNS
 
 When a route with `action: { type: dynamic_discovery }` matches an `Access-Request`:
 
+![RFC 7585 Dynamic RadSec Peer Discovery Flow](../images/rfc7585-discovery-flow.svg)
+
 1. **Realm Extraction & Safety Check:** Airdash parses `User-Name` per RFC 7542, extracts the routing realm, and rejects single-label, IP-literal, or disallowed realms (`isSafeRealmForDiscovery`, checked against `allowed_realms` if configured) before issuing any DNS query.
 2. **NAPTR → SRV Resolution:** Airdash queries `NAPTR` records for the realm, filtering for the configured service tags (in preference order, defaulting to `["aaa+auth:radius.tls.tcp", "x-eduroam:radius.tls"]`). For `"s"`-flag NAPTR records, it resolves the target `SRV` record and orders peers by RFC 2782 priority and weight; for `"a"`-flag records, it dials the target hostname on port 2083 directly.
 3. **Bounded TTL & Negative Caching:** Positive lookups are clamped between `min_ttl_seconds` (default `30`) and `max_ttl_seconds` (default `3600`). NXDOMAIN, empty responses, and DNS timeouts are negatively cached for `negative_ttl_seconds` (default `60`) so floods of bogus realms (`user@random123.invalid`) cannot amplify DNS traffic.

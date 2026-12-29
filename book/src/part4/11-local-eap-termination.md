@@ -42,9 +42,13 @@ Unlike HTTPS or RadSec, EAP-TLS, EAP-TTLS, and PEAP do not run over a TCP socket
 
 `Airdash.EAP.Server` bridges the two worlds purely in memory:
 
+![Pure-Haskell Local 802.1X EAP Termination Architecture](../images/eap-in-memory-tls.svg)
+
 1. **In-Memory TLS Pipes:** When a supplicant starts a TLS-based EAP method, Airdash spawns an in-memory `Network.TLS` backend backed by STM channels (`TBQueue` / `TVar`) instead of a network socket.
 2. **Bounded Session Store (`max_sessions` & `session_ttl_seconds`):** Each active multi-round handshake is keyed by a cryptographically random RADIUS `State` (Attr 24) token in a bounded session table (default `max_sessions: 8192`, `session_ttl_seconds: 60`). Expired or abandoned handshakes are evicted automatically so half-open 802.1X floods cannot exhaust memory.
 3. **Fragmentation & Reassembly (`max_fragment_size`):** Outbound TLS records (such as server certificate chains) larger than `max_fragment_size` (default `1024` bytes, keeping total UDP RADIUS packets well below standard 1500-byte MTUs) are split with the RFC 5216 `L` (Length Included) and `M` (More Fragments) flags and reassembled symmetrically on inbound client flights.
+
+> **Gotcha:** If EAP-TLS handshakes stall right after the server sends its certificate chain over UDP, check `max_fragment_size`. VPN/GRE tunnels and some campus switches have effective MTUs below 1400 bytes; lowering `max_fragment_size` to `1000` (or `900` over IPsec) prevents silent IP-fragmentation drops.
 
 ### `type: eap` Fields Reference
 

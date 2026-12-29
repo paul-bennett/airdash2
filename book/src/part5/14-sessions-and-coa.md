@@ -37,6 +37,14 @@ airdash-ctl session list --user alice@corp.example --limit 20
 airdash-ctl session get 81a0-4f9b-0012
 ```
 
+Example `session list` output:
+
+```text
+SESSION_ID      USER                CLIENT       FRAMED_IP    NAS_ID     LAST_SEEN
+81a0-4f9b-0012  alice@corp.example  campus-edge  10.20.4.18   wlc-01     2026-12-28T19:42:11Z
+92c4-11de-0087  bob@corp.example    campus-edge  10.20.4.42   wlc-01     2026-12-28T19:43:05Z
+```
+
 ## 2. RFC 5176 CoA, Disconnect & `Authorize-Only`
 
 ### Originating CoA / Disconnect via Admin API & `airdash-ctl`
@@ -98,7 +106,9 @@ routes:
 
 Classic RFC 5176 CoA requires opening a *separate* inbound UDP port (`3799`) back to every NAS — which fails whenever NAS devices sit behind NAT, strict enterprise firewalls, or roaming federation boundaries.
 
-**`draft-ietf-radext-reverse-coa-08` (Reverse CoA)** solves this by sending `CoA-Request` and `Disconnect-Request` packets **backwards over the existing peer-initiated RadSec TLS connection**.
+**`draft-ietf-radext-reverse-coa-08` (Reverse CoA)** solves this by sending `CoA-Request` and `Disconnect-Request` packets **backwards over the existing peer-initiated RadSec TLS connection**:
+
+![Classic RFC 5176 CoA vs. Reverse CoA over RadSec](../images/reverse-coa-vs-classic.svg)
 
 ### Enabling Reverse CoA on Clients, Upstreams & Routes
 

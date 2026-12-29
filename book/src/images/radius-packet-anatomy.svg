@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 350" role="img" aria-labelledby="title desc">
+  <title id="title">RADIUS/1.0 Packet Anatomy (RFC 2865)</title>
+  <desc id="desc">32-bit wire layout of a RADIUS packet showing Code, Identifier, Length, 16-byte Authenticator, and variable-length Type-Length-Value AVPs.</desc>
+  <defs>
+    <style>
+      .bg { fill: #0f172a; stroke: #334155; stroke-width: 1.5; }
+      .heading { font: 600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #94a3b8; letter-spacing: 0.04em; text-transform: uppercase; }
+      .ruler { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #94a3b8; }
+      .offset { font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #64748b; }
+      .f-title { font: 700 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #f8fafc; }
+      .f-sub { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #cbd5e1; }
+      .b-hdr { fill: #172554; stroke: #60a5fa; stroke-width: 1.8; }
+      .b-auth { fill: #1e1b4b; stroke: #a78bfa; stroke-width: 1.8; }
+      .b-avp { fill: #064e3b; stroke: #34d399; stroke-width: 1.8; }
+      .b-avp-sub { fill: #065f46; stroke: #6ee7b7; stroke-width: 1.4; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="1" y="1" width="758" height="348" rx="12"/>
+  <text class="heading" x="28" y="32">RADIUS/1.0 Wire Packet Layout (RFC 2865 — 32-Bit Rows)</text>
+
+  <!-- Bit ruler -->
+  <text class="ruler" x="88" y="58">0</text>
+  <text class="ruler" x="242" y="58" text-anchor="middle">8</text>
+  <text class="ruler" x="402" y="58" text-anchor="middle">16</text>
+  <text class="ruler" x="562" y="58" text-anchor="middle">24</text>
+  <text class="ruler" x="720" y="58" text-anchor="end">31</text>
+
+  <!-- Row 0: Bytes 0..3 -->
+  <text class="offset" x="74" y="96" text-anchor="end">0..3</text>
+  <rect class="b-hdr" x="84" y="66" width="160" height="54" rx="6"/>
+  <text class="f-title" x="164" y="90" text-anchor="middle">Code</text>
+  <text class="f-sub" x="164" y="108" text-anchor="middle">1 byte (e.g. 1 = Access-Req)</text>
+
+  <rect class="b-hdr" x="244" y="66" width="160" height="54" rx="6"/>
+  <text class="f-title" x="324" y="90" text-anchor="middle">Identifier</text>
+  <text class="f-sub" x="324" y="108" text-anchor="middle">1 byte (0..255)</text>
+
+  <rect class="b-hdr" x="404" y="66" width="320" height="54" rx="6"/>
+  <text class="f-title" x="564" y="90" text-anchor="middle">Length</text>
+  <text class="f-sub" x="564" y="108" text-anchor="middle">2 bytes (20..4096 B UDP; up to 65535 B TCP/RadSec)</text>
+
+  <!-- Row 1..4: Bytes 4..19 Authenticator -->
+  <text class="offset" x="74" y="176" text-anchor="end">4..19</text>
+  <rect class="b-auth" x="84" y="128" width="640" height="88" rx="6"/>
+  <text class="f-title" x="404" y="166" text-anchor="middle">Authenticator (16 bytes / 128 bits)</text>
+  <text class="f-sub" x="404" y="190" text-anchor="middle">Random nonce on Access-Request  •  MD5 integrity hash on Responses, Accounting &amp; CoA</text>
+
+  <!-- Row 5+: Bytes 20+ AVPs -->
+  <text class="offset" x="74" y="276" text-anchor="end">20+</text>
+  <rect class="b-avp" x="84" y="226" width="640" height="96" rx="6"/>
+  <text class="f-title" x="404" y="250" text-anchor="middle">Attributes (AVPs — repeated to packet Length)</text>
+
+  <!-- Inner TLV anatomy -->
+  <rect class="b-avp-sub" x="104" y="264" width="120" height="44" rx="5"/>
+  <text class="f-title" x="164" y="284" text-anchor="middle">Type</text>
+  <text class="f-sub" x="164" y="300" text-anchor="middle">1 byte (1..255)</text>
+
+  <rect class="b-avp-sub" x="232" y="264" width="120" height="44" rx="5"/>
+  <text class="f-title" x="292" y="284" text-anchor="middle">Length</text>
+  <text class="f-sub" x="292" y="300" text-anchor="middle">1 byte (2..255)</text>
+
+  <rect class="b-avp-sub" x="360" y="264" width="344" height="44" rx="5"/>
+  <text class="f-title" x="532" y="284" text-anchor="middle">Value (0..253 bytes)</text>
+  <text class="f-sub" x="532" y="300" text-anchor="middle">UTF-8, IPv4/IPv6, integer, VSA (Type 26), or RFC 6929 Extended</text>
+</svg>

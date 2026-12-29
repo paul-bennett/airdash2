@@ -153,6 +153,8 @@ tls:
 
 **Transparent 1.0 ↔ 1.1 Bridging:** When an inbound request arrives on UDP or RadSec RADIUS/1.0 and routes to a RADIUS/1.1 upstream (or vice versa), Airdash automatically bridges the wire format (`bridgeRequestTo11` / `bridgeResponseTo10` in `Network.Radius'.Crypto`), stripping or regenerating `Message-Authenticator`, re-encrypting or decrypting password/MPPE attributes, and preserving `Proxy-State`.
 
+![RADIUS/1.0 to RFC 9765 RADIUS/1.1 Protocol Bridging](../images/radsec-radius11-bridge.svg)
+
 Static RadSec peering works well when you know every partner ahead of time. Chapter 9 puts RadSec together with RFC 7585 DNS discovery to connect dynamically to eduroam and WBA OpenRoaming federations.
 
 ## Key Source References

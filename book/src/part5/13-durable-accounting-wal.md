@@ -73,6 +73,20 @@ airdash-ctl acct-wal status
 airdash-ctl acct-wal flush
 ```
 
+A healthy `acct-wal status` check looks like this:
+
+```text
+FIELD           VALUE
+Enabled         true
+Directory       /var/lib/airdash/acct-wal
+Queue Depth     0
+Spooled Bytes   0
+Max Disk Bytes  268435456
+Write Segment   4
+Read Segment    4
+Read Offset     12840
+```
+
 Prometheus also exposes WAL queue depth, replay throughput, and append/failure counters on `/metrics` so you can alert before `max_disk_bytes` is approached (Chapter 17).
 
 Accounting records do more than feed billing databases: they also tell Airdash who is online right now and which NAS owns each session. Chapter 14 puts that live session table to work with RFC 5176 CoA/Disconnect, RFC 8559 CoA proxying, and Reverse CoA over RadSec.

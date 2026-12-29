@@ -27,10 +27,14 @@ routes:
 
 When `executeMux` runs for a matched request:
 
+![Airdash.Mux Concurrent Fan-Out and Streaming Reduction](../images/mux-fanout-flow.svg)
+
 1. **Per-Leg Independence:** Each target in `targets:` is dispatched concurrently on its own lightweight GHC green thread (`async`), using that upstream's own transport (**UDP**, **TCP**, or **RadSec TLS 1.2/1.3**), its own shared secret, its own RFC 5080 retransmission policy, and its own `attr_filter`.
 2. **Per-Leg Cryptography & Hop Tracking:** Because each upstream has an independent shared secret, Airdash re-encrypts password/tunnel attributes (`User-Password`, `Tunnel-Password`, `MS-MPPE-*`) and computes a fresh `Request Authenticator` and `Message-Authenticator` per leg. When `proxy_state: true` *(default)*, Airdash appends a unique `Proxy-State` (Attr 33) tag per hop and strips its own tag before replying to the NAS (while preserving any inbound `Proxy-State` sent by the client).
 3. **Health-Aware Filtering:** Before spawning legs, `Airdash.Mux` consults `HealthTracker` (Chapter 4) so `Dead` or administratively drained targets do not slow down healthy legs.
 4. **Streaming Reduction:** As upstream replies arrive on an STM channel, Airdash evaluates the pure `stepResponsePolicy` reducer incrementally — it does **not** wait for the slowest leg if the policy has already reached a decision.
+
+> **Gotcha:** `attr_merge` only merges attributes from replies that have *already arrived* when `response_policy` decides. Under `primary_only` or `first_accept`, Airdash returns immediately on the winning reply without waiting for slower targets; use `all_accept` or `quorum` when you need attributes combined from multiple upstreams.
 
 ## 2. The Six Streaming Response Policies
 

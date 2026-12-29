@@ -9,8 +9,8 @@ You can run Airdash in three ways:
 ### Option A: Build from Source (GHC 9.10–9.12 + Cabal 3.10+)
 
 ```bash
-git clone https://github.com/paul-bennett/airdash2.git
-cd airdash2
+git clone https://github.com/paul-bennett/airdash.git
+cd airdash
 cabal build all
 ```
 
