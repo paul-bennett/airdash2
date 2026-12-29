@@ -49,3 +49,4 @@
 [Appendix A: Complete YAML Configuration Reference](appendices/appendix-a-yaml-reference.md)
 [Appendix B: RFC & Standards Compliance Matrix](appendices/appendix-b-rfc-matrix.md)
 [Appendix C: Wire-Level Debugging & Packet Capture Cheat Sheet](appendices/appendix-c-debugging-cheatsheet.md)
+[Appendix D: Haskell, GHC & Cabal Essentials](appendices/appendix-d-haskell-essentials.md)

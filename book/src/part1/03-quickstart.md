@@ -20,7 +20,7 @@ That builds all six packages, including three command-line binaries:
 - `airdash-client` — a standalone RADIUS test client (UDP, TCP, RadSec, and RADIUS/1.1)
 - `airdash-ctl` — the remote operator CLI for Airdash's Admin API
 
-To run a binary without installing it globally, prefix commands with `cabal run exe:<name> -- ...`.
+To run a binary without installing it globally, prefix commands with `cabal run exe:<name> -- ...`. New to Haskell, GHC, or Cabal? See [Appendix D: Haskell, GHC & Cabal Essentials](../appendices/appendix-d-haskell-essentials.md) for installation instructions and a Cabal workflow guide.
 
 ### Option B: Docker
 
