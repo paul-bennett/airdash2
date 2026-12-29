@@ -2,8 +2,6 @@
 
 Airdash decouples authentication protocols (PAP, CHAP, MS-CHAPv1/v2, EAP-TLS, EAP-TTLS, PEAP, EAP-PWD) from where user records live via the **`AuthBackendDriver`** abstraction (`Airdash.Auth.Backend`). Every built-in backend — **File**, **HTTP/REST JSON**, **LDAPv3/LDAPS/StartTLS**, and **PostgreSQL v3** — is written in **100% pure Haskell with zero C-FFI libraries**, meaning no `libldap` or `libpq` version mismatches in containers and zero C wire-parser attack surface.
 
----
-
 ## 1. The `AuthBackendDriver` Abstraction (`lookup` vs. `external`)
 
 Every backend driver implements up to three operations:
@@ -16,8 +14,6 @@ Choose the mode that fits your identity store:
 
 - Use **`mode: lookup`** *(default)* when your backend stores password hashes (Argon2id, scrypt, PBKDF2, bcrypt, `{nt}` NT-hash) or cleartext passwords and you want Airdash to handle PAP, CHAP, MS-CHAPv2, or EAP locally.
 - Use **`mode: external`** when the backend itself must verify the password (such as an LDAP directory that does not expose `userPassword`, or an HTTP identity API). Note that `mode: external` works with PAP and EAP-TTLS/PAP, where Airdash has the user's plaintext password.
-
----
 
 ## 2. File & HTTP/REST JSON Backends
 
@@ -62,8 +58,6 @@ backends:
 - `mode: lookup` calls the lookup endpoint to retrieve the user's password/hash and reply attributes.
 - `mode: external` submits the username and PAP password to the verification endpoint and receives accept/reject plus reply attributes.
 
----
-
 ## 3. Pure-Haskell LDAPv3 / LDAPS / StartTLS (`type: ldap` / `ldaps`)
 
 `Airdash.Auth.LDAP` implements a complete **RFC 4511** BER/TLV LDAPv3 client in pure Haskell — supporting implicit TLS (**LDAPS**, port 636, `use_tls: true` default), **StartTLS** upgrade over port 389 (`use_tls: false`, `start_tls: true`), Happy Eyeballs dialing, and full X.509 CA verification:
@@ -100,8 +94,6 @@ Untrusted RADIUS `User-Name` values can contain characters like `*`, `(`, `)`, `
 - With **`mode: external`**, Airdash binds with `bind_dn`/`bind_password`, searches `base_dn` for `(user_attr=<escaped>)` to locate the user's real DN and mapped `attr_map:` attributes, and then performs an LDAP **Simple Bind as the user's DN** with their password.
 - With **`mode: lookup`**, Airdash searches for the user entry, reads `password_attr` (default `userPassword`) and `attr_map:` attributes, and verifies credentials locally in Airdash.
 
----
-
 ## 4. Pure-Haskell PostgreSQL v3 (`type: postgres` / `postgresql`)
 
 `Airdash.Auth.Postgres` implements the **PostgreSQL v3.0 wire protocol** directly in Haskell — with zero `libpq` dependency:
@@ -133,7 +125,7 @@ backends:
 - **`lookup_query`** (takes `$1` = `User-Name`): Column 1 is the stored password or KDF hash; optionally, column 2 (`attr_name`) and column 3 (`attr_value`) can return reply attributes in a single round trip.
 - **`attrs_query`** *(optional, takes `$1` = `User-Name`)*: Returns zero or more `(attr_name, attr_value)` rows mapped directly into RADIUS reply attributes.
 
----
+With authentication and identity backends covered, **Part V** turns to what happens *after* a user logs in: durable disk-backed accounting, live session tracking, and dynamic CoA/Disconnect control.
 
 ## Key Source References
 

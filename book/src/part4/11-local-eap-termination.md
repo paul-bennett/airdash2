@@ -4,8 +4,6 @@ Enterprise Wi-Fi (WPA2-Enterprise / WPA3-Enterprise) and wired 802.1X ports auth
 
 Airdash includes a **100% pure-Haskell local EAP server** (`type: eap`) supporting **EAP-TLS** (TLS 1.2 & TLS 1.3), **EAP-TTLSv0**, **PEAPv0 / EAP-MSCHAPv2**, and **EAP-PWD (Group 19 NIST P-256)** — with zero OpenSSL C-FFI dependencies and automatic **RFC 3079** `MS-MPPE-Send-Key` / `MS-MPPE-Recv-Key` derivation.
 
----
-
 ## 1. Configuring `type: eap` & Architecture of In-Memory TLS Tunnels
 
 A local EAP route terminates EAP directly on Airdash instead of proxying `EAP-Message` to an upstream RADIUS server:
@@ -62,8 +60,6 @@ Unlike HTTPS or RadSec, EAP-TLS, EAP-TTLS, and PEAP do not run over a TCP socket
 | `require_client_cert` | `true` | Require mutual client X.509 certificate for EAP-TLS. |
 | `cert_match` | — | Optional X.509 `CertMatchConfig` (`subject_cn`, `san_dns`, `san_uri`, `san_ip`, `sha256`) enforced on EAP-TLS client certificates. |
 
----
-
 ## 2. EAP-TLS (RFC 5216 & RFC 9190)
 
 **EAP-TLS** (EAP Type 13) is the gold standard for 802.1X because both the server and client authenticate with X.509 certificates and no passwords ever traverse the network:
@@ -74,8 +70,6 @@ Unlike HTTPS or RadSec, EAP-TLS, EAP-TTLS, and PEAP do not run over a TCP socket
   - **TLS 1.2:** PRF (`deriveEapTls12Msk` with `"client EAP encryption"`)
   - **TLS 1.3:** RFC 9190 `EXPORTER_EAP_TLS_Key_Material` via `HKDF-Expand-Label` (`deriveEapTls13Msk`)
   The 64-byte MSK is split via `splitMskToMppeKeys` into 32-byte `MS-MPPE-Recv-Key` and `MS-MPPE-Send-Key`, encrypted per RFC 3079, and returned in `Access-Accept` alongside `EAP-Success`.
-
----
 
 ## 3. EAP-TTLSv0 (RFC 5281) & PEAPv0 / EAP-MSCHAPv2
 
@@ -93,8 +87,6 @@ When client certificates are impractical (BYOD devices, guest onboarding, or pas
 2. Inside the tunnel, Airdash runs **EAP-MSCHAPv2** (EAP Type 26) — challenge, peer response, mutual `S=` authenticator verification, and inner EAP-Success — against `backend:` (which must supply a cleartext password or `{nt}<32-hex>` NT-hash).
 3. Airdash derives the outer PEAP MSK, attaches encrypted `MS-MPPE-Send-Key` / `MS-MPPE-Recv-Key`, and replies with `Access-Accept`.
 
----
-
 ## 4. EAP-PWD (RFC 5931) & EAP-NAK Negotiation
 
 ### EAP-PWD (EAP Type 52, RFC 5931)
@@ -109,9 +101,9 @@ When client certificates are impractical (BYOD devices, guest onboarding, or pas
 
 ### EAP-NAK Negotiation
 
-When a supplicant connects, Airdash offers `default_method` (for example, `eap-tls`) after receiving `EAP-Response/Identity`. If the supplicant does not support `default_method`, it replies with an **`EAP-Response/NAK` (Type 3)** listing its preferred EAP type(s). Airdash selects the first mutually supported method in `allowed_methods` and starts that handshake seamlessly — or responds with `EAP-Failure` + `Access-Reject` if no allowed method matches.
+When a supplicant connects, Airdash offers `default_method` (for example, `eap-tls`) after receiving `EAP-Response/Identity`. If the supplicant does not support `default_method`, it replies with an **`EAP-Response/NAK` (Type 3)** listing its preferred EAP type(s). Airdash selects the first mutually supported method in `allowed_methods` and starts that handshake cleanly, or responds with `EAP-Failure` + `Access-Reject` if no allowed method matches.
 
----
+Both local non-EAP auth and tunneled EAP methods need somewhere to look up users and reply attributes. Chapter 12 covers Airdash's File, REST, LDAPS, and PostgreSQL backends.
 
 ## Key Source References
 

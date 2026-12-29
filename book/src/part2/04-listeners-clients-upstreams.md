@@ -8,8 +8,6 @@ Before Airdash can match a route, filter an attribute, or fan out a request, it 
 
 This chapter walks through each block in detail, showing how the wire-level mechanics work under the hood and how to tune them safely for production.
 
----
-
 ## 1. Listeners: Roles, Transports & Dual-Stack IPv6
 
 A listener binds a `(host, port, transport, role)` tuple. Every inbound packet is immediately checked against the listener's **role** so that authentication, accounting, and dynamic authorization traffic cannot accidentally cross-pollinate on the wrong port.
@@ -90,8 +88,6 @@ Operating systems differ in how a `::` bind behaves: Linux defaults to dual-stac
 
 > **Multi-core UDP scaling:** On Linux, Airdash automatically leverages `SO_REUSEPORT` multi-worker UDP listeners so incoming datagrams are distributed across CPU cores without a single-socket bottleneck (explored in detail in Chapter 18).
 
----
-
 ## 2. Clients: CIDR Matching, Secrets & Rate Limiting
 
 Every inbound UDP or TCP packet must match a configured entry in `clients:` before Airdash decodes its attributes or evaluates routes. Packets from unknown source IPs are silently dropped (and counted in Prometheus under `airdash_packets_dropped_total`).
@@ -148,7 +144,7 @@ To stop a misbehaving NAS or credential-stuffing burst from starving other clien
 security:
   max_client_pps: 500          # Sustained per-peer-IP limit (packets/sec; 0 = unlimited)
   client_burst: 1000           # Token-bucket burst capacity (0 = defaults to max_client_pps)
-  max_in_flight_requests: 2048 # Global cap across all listeners
+  max_inflight_requests: 2048  # Global cap across all listeners
   max_tcp_connections: 512     # Max concurrent TCP/RadSec connections per listener
   max_tcp_connections_per_ip: 16
   stream_read_timeout_ms: 30000
@@ -157,8 +153,6 @@ security:
 ```
 
 Packets exceeding a peer's token bucket are dropped immediately before policy evaluation and recorded under `airdash.packets.rate_limited`.
-
----
 
 ## 3. Upstreams: Auto-Scaling Pools & Happy Eyeballs
 
@@ -224,8 +218,6 @@ When an upstream `host` is a DNS hostname that resolves to both `AAAA` (IPv6) an
 
 By default, setting `timeout_ms` (default `3000`) and `retries` (default `1`) derives an RFC 5080 exponential-backoff retransmission policy with jitter. For fine-grained control over `irt_ms` (initial retransmission time), `mrt_ms` (maximum retransmission time), `mrc` (maximum retransmission count), and `mrd_ms` (maximum retransmission duration), you can supply an explicit `retransmit:` block on the upstream. On accounting retransmissions, Airdash automatically recalculates `Acct-Delay-Time` (Attr 41) before re-signing the packet.
 
----
-
 ## 4. RFC 5997 Status-Server Probes & Passive Circuit Breakers
 
 Routing traffic to a dead upstream wastes worker threads and forces NAS devices to wait through full timeout cycles. Airdash combines **active RFC 5997 health probing** with a **passive traffic circuit breaker** in `Airdash.StatusServer` (`HealthTracker`).
@@ -273,7 +265,7 @@ Even with a 5-second active probe interval, a sudden upstream crash can hit thou
 
 Operators can also gracefully take an upstream out of service without editing YAML using the Admin API / `airdash-ctl` (`drainTarget` / `undrainTarget`, covered in Chapter 15). When you reload configuration (`SIGHUP` or Admin API), `syncHealthTracker` reconciles probe workers cleanly and **preserves administrative drain state** for surviving upstreams.
 
----
+With listeners, clients, and healthy upstream pools in place, the next step is deciding what happens to each packet once it arrives. Chapter 5 covers declarative route matching, attribute transforms, NAI normalization, and trust-boundary filtering.
 
 ## Key Source References
 

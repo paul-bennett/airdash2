@@ -9,8 +9,6 @@ Once a packet passes client authentication, Blast-RADIUS checks, and deduplicati
 
 Because the entire YAML pipeline compiles down to pure Haskell `Policy` combinators, every rule is validated at startup by `airdash-server --check-config` and behaves deterministically with zero hidden side effects.
 
----
-
 ## 1. Route Matching: Order, Criteria & Predicates
 
 Routes are evaluated **top to bottom** in the order they appear under `routes:`. The **first** route whose `match:` block succeeds handles the packet; if no route matches, Airdash falls back to its default behavior (rejecting or dropping the unmatched request).
@@ -51,8 +49,6 @@ routes:
 
 > **Tip:** Put specific routes (such as `realm_exact: "guest.corp.example"` or `client_ids: [vpn-gateway]`) **above** broader suffix or catch-all routes. Because first-match wins, ordering is explicit and easy to audit in code review.
 
----
-
 ## 2. AVP Transforms (`set`, `add`, `delete`, `strip_decoration`)
 
 Before a matched route executes its `action:`, Airdash runs the route's `transforms:` list sequentially on the request packet. Terminal actions `accept`, `reject`, and `authenticate` also accept a `reply_attrs:` list using the exact same mutation syntax to stamp attributes onto locally generated replies.
@@ -89,8 +85,6 @@ routes:
 
 Attribute names are validated against the compiled RADIUS dictionaries (including standard RFC attributes, VSAs, and RFC 6929 Extended attributes) during `--check-config`, catching typos before reload.
 
----
-
 ## 3. RFC 7542 NAI Normalization & Realm Decoration Stripping
 
 In roaming federations and multi-tenant networks, the `User-Name` attribute (Attr 1) carries a **Network Access Identifier (NAI)** defined by **RFC 7542**. Real-world devices send four distinct shapes:
@@ -110,8 +104,6 @@ Airdash parses every `User-Name` strictly in `Network.Radius'.NAI` (`parseNai`):
   - Undecorated NAIs (`alice@home.example`) are left untouched.
 
 This guarantees that intermediate proxies never accidentally leak visited-network routing decorations into the home IdP's authentication backend.
-
----
 
 ## 4. Trust-Boundary Attribute Filtering (`attr_filters`)
 
@@ -183,9 +175,9 @@ Outbound Reply:
          ◄── [upstream.attr_filter (reply)]   ◄── Upstream
 ```
 
-This onion-layered model lets you enforce global NAS hygiene on `clients:`, service-specific policies on `routes:`, and strict federation boundaries on individual `upstreams:` — and every stripped attribute is recorded in structured audit logs and telemetry counters so you can see immediately when a peer tries to inject forbidden AVPs.
+This onion-layered model lets you enforce global NAS hygiene on `clients:`, service-specific policies on `routes:`, and strict federation boundaries on individual `upstreams:`. Every stripped attribute is recorded in structured audit logs and telemetry counters so you can see immediately when a peer tries to inject forbidden AVPs.
 
----
+Now that you can match, rewrite, and sanitize packets cleanly, Chapter 6 introduces Airdash's signature feature: fanning requests out concurrently across multiple upstreams and load-balancing stateful EAP traffic with `Airdash.Mux`.
 
 ## Key Source References
 

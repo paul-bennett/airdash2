@@ -9,8 +9,6 @@ Airdash provides the complete **Dynamic Authorization** stack:
 3. **RFC 8559** multi-hop Dynamic Authorization proxying (`type: dyn_auth_proxy`).
 4. **`draft-ietf-radext-reverse-coa-08`** Reverse CoA / Disconnect backwards over existing RadSec TLS tunnels (`type: reverse_coa`).
 
----
-
 ## 1. Live Sharded `SessionTable` Ingestion
 
 Enable the in-memory session tracker under `sessions:` in your YAML configuration:
@@ -38,8 +36,6 @@ airdash-ctl session list
 airdash-ctl session list --user alice@corp.example --limit 20
 airdash-ctl session get 81a0-4f9b-0012
 ```
-
----
 
 ## 2. RFC 5176 CoA, Disconnect & `Authorize-Only`
 
@@ -70,8 +66,6 @@ When Airdash originates an `Authorize-Only` CoA (`Service-Type = Authorize-Only`
 
 On inbound `CoA-Request` / `Disconnect-Request` listeners (`role: coa` or `radsec`), Airdash also enforces **RFC 5176 §2.3 `Event-Timestamp` replay windows** (`security.coa_replay_window_seconds`, default `300` seconds).
 
----
-
 ## 3. RFC 8559 Dynamic Authorization Proxying (`dyn_auth_proxy`)
 
 In multi-tier AAA topologies, a central policy engine sends `CoA-Request` / `Disconnect-Request` packets to an edge proxy, which must route each packet to the correct downstream NAS. **RFC 8559** standardizes this routing using NAS identification attributes.
@@ -99,8 +93,6 @@ routes:
 1. Airdash inspects the inbound CoA/Disconnect packet in RFC 8559 §3 priority order: `Operator-NAS-Identifier`, `Operator-Name`, `NAS-Identifier`, `NAS-IP-Address`, and `NAS-IPv6-Address`, matching against `nas_targets:` (or falling back to `default_target`).
 2. When `health_aware: true` *(default)* and the resolved target is `Dead` or administratively drained, Airdash immediately returns a signed `CoA-NAK` / `Disconnect-NAK` with **RFC 8559 `Error-Cause = 506` (`Resources Unavailable`)** instead of hanging until timeout.
 3. When `proxy_state: true` *(default)*, Airdash appends a `Proxy-State` hop tag and strips it cleanly on the return `CoA-ACK` / `Disconnect-ACK`.
-
----
 
 ## 4. Reverse CoA / Disconnect over RadSec (`reverse_coa`)
 
@@ -134,7 +126,7 @@ routes:
 
 If `client_id` is omitted, Airdash resolves the target client automatically from the packet's `Acct-Session-Id` affinity entry. If no live Reverse-CoA RadSec tunnel exists for the target client, Airdash returns a clean `CoA-NAK` / `Disconnect-NAK` with `Error-Cause = 502` (`Request Not Routable`).
 
----
+That completes the protocol and AAA feature stack. In **Part VI**, we shift focus to day-two production operations: the Dynamic Control Plane, multi-node Valkey clustering, observability, carrier-scale benchmarking, and migrating safely from FreeRADIUS and `radsecproxy`.
 
 ## Key Source References
 

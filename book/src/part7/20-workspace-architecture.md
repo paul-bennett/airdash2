@@ -4,8 +4,6 @@ Airdash is not a monolith — it is organized as a clean **six-package Cabal wor
 
 *(If you are new to GHC or Cabal, see [Appendix D: Haskell, GHC & Cabal Essentials](../appendices/appendix-d-haskell-essentials.md) before diving in.)*
 
----
-
 ## 1. The Six-Package Dependency Graph
 
 ```text
@@ -38,8 +36,6 @@ Airdash is not a monolith — it is organized as a clean **six-package Cabal wor
 | `airdash-ctl` | Library + `exe:airdash-ctl` | HTTPS/mTLS Admin API client library and operator CLI. |
 | `airdash-server` | Library + `exe:airdash-server`, `exe:airdash-bench` | Listeners, `ClientStore`, `Airdash.Mux`, `RadiusM` policy engine, local EAP, LDAP/PostgreSQL backends, durable WAL, sessions/CoA, Redis clustering, telemetry, and Admin API. |
 
----
-
 ## 2. Lossless Wire Pass-Through & Dictionary Compilation (`proto-dict`)
 
 A common failure mode in RADIUS proxies is silently corrupting unknown Vendor-Specific Attributes (VSAs) or future RFC 6929 Extended attributes when decoding and re-encoding packets.
@@ -49,8 +45,6 @@ Airdash avoids this by representing packet attributes as **`[RawAvp]`** (`RawAvp
 - Attributes you do not modify pass through **byte-for-byte intact** (lossless wire pass-through), even if a vendor dictionary is not loaded.
 - When you read, validate, filter, or rewrite an attribute, `proto-dict` resolves its `AttrOid` (standard 1–255, VSA 26 with vendor format, RFC 6929 Short-Extended 241–244, Long-Extended 245–246 with M-bit fragmentation, or EVS) and enforces strict length and TLV recursion bounds.
 - Bundled dictionaries live under `packages/proto-dict/dictionaries/` (overridable at runtime via `proto_dict_datadir`).
-
----
 
 ## 3. Compile-Time Type-Safe Attributes with `Network.Radius'.TH`
 
@@ -76,8 +70,6 @@ $(generateDictionaryBindings "dictionaries/radius/dictionary.rfc2865")
 
 With `generateDictionaryBindingsWith`, you can customize `cgDictBindingName`, toggle `VALUE` enum generation (`cgIncludeValues`), or supply extra `cgSearchPaths` for proprietary vendor dictionaries.
 
----
-
 ## 4. Embedding `airdash-client` as a Library
 
 Need to trigger a RADIUS authentication check, health probe, or CoA test from another Haskell service or integration test suite? Depend on `airdash-client` directly instead of shelling out to `radclient`:
@@ -87,6 +79,7 @@ Need to trigger a RADIUS authentication check, health probe, or CoA test from an
 
 import Airdash.Client
 import Airdash.Common.Types (TransportKind (..))
+import Airdash.Retransmit (defaultClientRetransmitPolicy)
 import Network.ProtoDict (loadDefaultDictionary)
 import Network.Radius'.Types (PacketCode (..), SharedSecret (..))
 
@@ -101,12 +94,21 @@ checkUser = do
           , ctTransport = TransportUDP
           , ctTls = Nothing
           }
-  -- Construct and send with RFC 5080 retransmissions & Message-Authenticator verification
-  eRes <- sendClientRequest dict target AccessRequest [("User-Name", "alice@example.com"), ("User-Password", "secret")]
+  -- Send with RFC 5080 retransmissions, auto-assigned PacketId, and mandatory Message-Authenticator
+  eRes <-
+    sendClientRequest
+      dict
+      target
+      defaultClientRetransmitPolicy
+      Nothing
+      True
+      AccessRequest
+      [("User-Name", "alice@example.com"), ("User-Password", "secret")]
+      (\_ _ -> pure ())
   print eRes
 ```
 
----
+Now that you know how the six packages fit together, the final chapter puts `radius-prime`, `Network.Radius'.TH`, and `airdash-server` to work writing custom programmable policies in `RadiusM` and testing them without a single socket.
 
 ## Key Source References
 

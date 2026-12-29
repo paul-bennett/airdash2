@@ -2,8 +2,6 @@
 
 Most RADIUS proxies treat forwarding as a one-to-one pipe: one inbound packet goes to one upstream, and its reply comes back. Airdash treats **concurrent multi-target multiplexing** (`Airdash.Mux`) as a first-class primitive — whether you are migrating from FreeRADIUS to a new IdP with live shadow traffic, combining attributes from two identity backends, fanning out accounting to billing and analytics simultaneously, or load-balancing across a fleet of home servers.
 
----
-
 ## 1. How `Airdash.Mux` Fans Out Across Mixed Transports
 
 In YAML, `type: mux` and `type: forward` compile to the same `ForwardActionConfig` — use `forward` when targeting a single upstream and `mux` when fanning out to multiple upstreams:
@@ -33,8 +31,6 @@ When `executeMux` runs for a matched request:
 2. **Per-Leg Cryptography & Hop Tracking:** Because each upstream has an independent shared secret, Airdash re-encrypts password/tunnel attributes (`User-Password`, `Tunnel-Password`, `MS-MPPE-*`) and computes a fresh `Request Authenticator` and `Message-Authenticator` per leg. When `proxy_state: true` *(default)*, Airdash appends a unique `Proxy-State` (Attr 33) tag per hop and strips its own tag before replying to the NAS (while preserving any inbound `Proxy-State` sent by the client).
 3. **Health-Aware Filtering:** Before spawning legs, `Airdash.Mux` consults `HealthTracker` (Chapter 4) so `Dead` or administratively drained targets do not slow down healthy legs.
 4. **Streaming Reduction:** As upstream replies arrive on an STM channel, Airdash evaluates the pure `stepResponsePolicy` reducer incrementally — it does **not** wait for the slowest leg if the policy has already reached a decision.
-
----
 
 ## 2. The Six Streaming Response Policies
 
@@ -76,8 +72,6 @@ routes:
       post_decision: cancel_remaining
 ```
 
----
-
 ## 3. Attribute Merging & Bounded Background Draining
 
 ### Deterministic Attribute Merging (`attr_merge`)
@@ -102,8 +96,6 @@ Once `stepResponsePolicy` picks a winner (for example, `primary_only` receives `
     max_concurrent: 128
   ```
   If all `max_concurrent` drain slots are busy, excess trailing legs are cancelled immediately rather than exhausting memory.
-
----
 
 ## 4. Load Balancing (`consistent_hash` & `weighted`)
 
@@ -152,8 +144,6 @@ routes:
 - **`health_aware: true`** *(default)* — Excludes `Dead` and administratively drained targets from selection, and ranks `Healthy` targets ahead of `Zombie` targets.
 - **`failover: true`** *(default `false`)* — If the selected upstream times out or encounters a transport error, Airdash automatically fails over to the next ranked healthy target in the pool before giving up.
 
----
-
 ## 5. Multi-Round EAP & MFA Stickiness: `State` Pinning
 
 Multi-round authentication protocols — **802.1X EAP** (EAP-TLS, PEAP, EAP-TTLS, EAP-PWD) and challenge-response MFA — span 4 to 15 sequential `Access-Request` / `Access-Challenge` round trips. Each `Access-Challenge` from an upstream carries an opaque **`State` (Attr 24)** token that the NAS echoes back in the next `Access-Request`.
@@ -175,7 +165,7 @@ state_pinning:
   max_entries_per_shard: 4096
 ```
 
----
+You now have the full proxying and multiplexing toolkit. In **Part III**, we harden that proxy for hostile networks: defending against Blast-RADIUS, deploying mutual-TLS RadSec and zero-MD5 RADIUS/1.1, and peering dynamically with global roaming federations.
 
 ## Key Source References
 

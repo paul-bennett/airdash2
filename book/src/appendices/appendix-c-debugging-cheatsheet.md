@@ -36,19 +36,21 @@ tshark -r radius-debug.pcap -Y "tcp.port == 2083 && tls.handshake" \
 Before blaming a NAS or upstream, reproduce the exact exchange with `airdash-client`:
 
 ```bash
-# UDP Access-Request with Message-Authenticator
+# UDP Access-Request with Message-Authenticator (-m)
 airdash-client --host 127.0.0.1 --port 1812 --transport udp \
   --secret quickstart-shared-secret-16b \
-  auth -a "User-Name=alice@example.com" -a "User-Password=secret"
+  --code auth -m \
+  -a 'User-Name = "alice@example.com", User-Password = "secret"'
 
-# RadSec TLS 1.3 + RFC 9765 RADIUS/1.1 test
+# RadSec TLS 1.3 Status-Server probe
 airdash-client --host radsec.example --port 2083 --transport radsec \
   --ca-file /etc/airdash/ca.crt --cert-file /etc/airdash/client.crt --key-file /etc/airdash/client.key \
-  status
+  --code status-server -m -a ""
 
-# JSON output for scripting / diffing reply AVPs
-airdash-client --host 127.0.0.1 --port 1812 --secret testing123 --json \
-  auth -a "User-Name=alice@example.com" -a "User-Password=secret"
+# JSON output for scripting or diffing reply AVPs
+airdash-client --host 127.0.0.1 --port 1812 --secret testing123 \
+  --code auth -m --json \
+  -a 'User-Name = "alice@example.com", User-Password = "secret"'
 ```
 
 ---

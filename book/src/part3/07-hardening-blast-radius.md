@@ -4,8 +4,6 @@ Classic RADIUS over UDP was designed in the 1990s around MD5 response authentica
 
 Airdash ships with Blast-RADIUS defenses, DoS limits, and protocol hardening built directly into the `security:` block (`Airdash.Types.SecurityConfig`), validated at startup by `airdash-server --check-config`.
 
----
-
 ## 1. Post-Blast-RADIUS Defaults & `security.strict_profile`
 
 Even with an empty `security:` block, Airdash enables safe baseline protections out of the box:
@@ -37,8 +35,6 @@ Setting `strict_profile: true` switches the baseline defaults to:
 
 You can override any individual field alongside `strict_profile: true` — for example, enabling `strict_profile: true` while temporarily setting `disable_udp: false` during a staged NAS migration to RadSec.
 
----
-
 ## 2. Enforcing `Message-Authenticator` & `limit_proxy_state`
 
 To eliminate Blast-RADIUS (CVE-2024-3596) on UDP deployments that cannot move to RadSec immediately:
@@ -57,8 +53,6 @@ security:
 2. **Inbound Verification (`require_message_authenticator`):** Every inbound `Access-Request` (and every `Access-Accept` / `Access-Reject` / `Access-Challenge` from an upstream) must carry a valid `Message-Authenticator`. Unsigned or tampered packets are silently discarded and counted in Prometheus (`airdash_packets_dropped_total`).
 3. **Proxy-State Attack Block (`limit_proxy_state`):** Even when `require_message_authenticator` is left `false` for legacy single-hop NAS compatibility, `limit_proxy_state: true` *(default)* rejects any `Access-Request` that contains `Proxy-State` (Attr 33) without `Message-Authenticator` — blocking the classic Blast-RADIUS proxy-injection vector.
 4. **All-Packet Signing (`require_message_authenticator_all`):** Extends mandatory `Message-Authenticator` checks to `Accounting-*`, `CoA-*`, and `Disconnect-*` packets as recommended by `draft-ietf-radext-deprecating-radius`.
-
----
 
 ## 3. DoS Defenses: Rate Limits, Stream Timeouts, AVP Bombs & Realm Allowlists
 
@@ -103,8 +97,6 @@ security:
 - **Slowloris & Slow-Reader Protection:** `tls_handshake_timeout_ms`, `stream_read_timeout_ms`, and `stream_write_timeout_ms` tear down stalled TCP/RadSec peers before they exhaust file descriptors (`max_tcp_connections` and `max_tcp_connections_per_ip`).
 - **Pre-Routing Realm Allowlist (`allowed_realms`):** Drops or rejects traffic for unauthorized realms before any DNS discovery, upstream lookup, or backend query occurs.
 
----
-
 ## 4. Zero-MD5 FIPS Mode & Anti-Downgrade Controls
 
 Regulated environments (such as FIPS 140-3) prohibit MD5 entirely — including RADIUS/1.0's MD5 Response Authenticator, `User-Password` MD5 obfuscation, `Message-Authenticator` HMAC-MD5, and local CHAP-MD5.
@@ -130,7 +122,7 @@ Even outside FIPS mode, `forbid_plaintext_fallback: true` and `strict_radsec_por
 - **`forbid_plaintext_fallback: true`** — Fails config validation if any route mixes RadSec upstreams with plaintext UDP or TCP upstreams.
 - **`strict_radsec_ports: true`** — Fails config validation if a RadSec listener is bound to legacy plaintext ports `1812`, `1813`, or `3799` instead of dedicated RadSec ports such as `2083`.
 
----
+Hardening UDP buys you time, but moving traffic onto TLS solves the underlying transport problem for good. Chapter 8 walks through mutual-TLS RadSec, X.509 identity matching, certificate rotation, and zero-MD5 RADIUS/1.1.
 
 ## Key Source References
 

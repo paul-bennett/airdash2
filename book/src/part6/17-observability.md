@@ -1,10 +1,10 @@
 # Chapter 17: Observability & Troubleshooting
 
-Debugging a RADIUS outage from flat syslog lines is slow and painful — especially when a single `Access-Request` fans out across two upstreams or spans eight EAP-TLS round trips. Airdash treats observability as a first-class, non-blocking subsystem (`Airdash.Telemetry`), emitting **OpenTelemetry traces, metrics, and trace-correlated structured logs** alongside a native **Prometheus `/metrics`** endpoint with **RFC 4668–4673** counter parity.
+When a user reports *"Wi-Fi keeps asking for my password,"* grepping plain syslog on a busy RADIUS server is miserable work. One login attempt might involve eight EAP-TLS packets, a DNS NAPTR lookup, an LDAP query, and a fan-out across two upstreams. Without structured correlation, you end up stitching timestamps together by hand.
 
----
+Airdash builds **OpenTelemetry** (traces, metrics, and trace-correlated structured logs) and **Prometheus `/metrics`** directly into the server (`Airdash.Telemetry`), with no external sidecar exporters and strict non-blocking queues so a slow collector can never stall packet processing.
 
-## 1. Native OpenTelemetry (OTLP/HTTP & OTLP/gRPC)
+## Native OpenTelemetry (OTLP/HTTP & OTLP/gRPC)
 
 Configure telemetry under the top-level `telemetry:` block:
 
@@ -28,47 +28,45 @@ telemetry:
   pii_hash_key: "${AIRDASH_PII_HMAC_KEY}"
 ```
 
-### Trace-Correlated Logs & End-to-End Spans
+When a packet arrives, Airdash opens a root span carrying the listener role, transport, client ID, and packet code. Every downstream step — `attr_filters` stripping, LDAP or PostgreSQL queries, EAP rounds, and each concurrent `Airdash.Mux` upstream leg — becomes a child span. Because structured access logs include the exact `trace_id` and `span_id`, you can copy a `trace_id` straight out of a failed login log line and pull up the entire multi-hop waterfall in Grafana Tempo, Jaeger, or Honeycomb.
 
-Every inbound RADIUS packet starts a root span carrying transport, client ID, listener role, and packet code. Child spans track backend lookups (LDAP/PostgreSQL/REST), EAP rounds, and each concurrent `Airdash.Mux` upstream leg. When `log_requests: true` *(default)*, structured access logs include the exact `trace_id` and `span_id`, letting you jump straight from a failed login log line to the full multi-upstream waterfall trace in Grafana Tempo, Jaeger, or Honeycomb.
+### Choosing a Sampling Ratio
 
----
+In a lab or staging environment, leave `sampling_ratio: 1.0` so every request is traced. On a busy production server pushing thousands of packets per second, drop `sampling_ratio` to `0.05`–`0.25`: metrics and access logs still cover 100% of traffic, while trace volume stays affordable.
 
-## 2. Prometheus `/metrics` & RFC 4668–4673 Counter Parity
+## Prometheus `/metrics` & RFC 4668–4673 Counters
 
-Setting `prometheus_listen` (e.g., `0.0.0.0:9090`) or scraping `GET /metrics` on the Admin API (`airdash-ctl metrics`) exposes native Prometheus exposition metrics with zero external exporter sidecars:
+Expose Prometheus metrics either on a dedicated listener (`prometheus_listen: 0.0.0.0:9090`) or through the Admin API (`airdash-ctl metrics`). Airdash exports:
 
-- **Packet & Decision Counters:** `airdash.packets.received`, `airdash.packets.sent`, `airdash.packets.dropped` (labeled by bounded `reason`: `rate_limited`, `bad_authenticator`, `unknown_client`, etc.), `airdash.packets.rate_limited`.
-- **RFC 4668–4673 MIB Parity:** Auth client/server and Accounting client/server counters (`Access-Requests`, `Access-Accepts`, `Access-Rejects`, `Access-Challenges`, `Accounting-Requests`, `Accounting-Responses`, malformed packets, bad authenticators, timeouts, unknown types).
-- **Upstream Health & Pool Gauges:** Per-target health state (`Healthy`/`Zombie`/`Dead`), active pool size, circuit-breaker trips, and per-leg latency histograms.
-- **Durable WAL & Session Gauges:** Active session count, WAL pending records, disk bytes used, and replay throughput.
+- **Core packet counters:** `airdash.packets.received`, `airdash.packets.sent`, `airdash.packets.dropped` (labeled by bounded `reason`: `unknown_client`, `bad_authenticator`, `rate_limited`, etc.), and `airdash.packets.rate_limited`.
+- **RFC 4668–4673 MIB parity:** Standard RADIUS Auth/Acct Client and Server counters (`Access-Requests`, `Access-Accepts`, `Access-Rejects`, `Access-Challenges`, `Accounting-Requests`, `Accounting-Responses`, malformed packets, bad authenticators, timeouts, and unknown types) so existing NOC dashboards translate cleanly.
+- **Upstream health & pooling:** Per-target health state (`Healthy` / `Zombie` / `Dead`), active pool size, circuit-breaker trips, and per-leg latency histograms.
+- **Sessions & accounting WAL:** Active session count, WAL pending records, disk bytes used, and replay throughput.
 
----
+## Protecting the Hot Path & User Privacy
 
-## 3. Non-Blocking Queues, Bounded Cardinality & PII Redaction
+Three safeguards keep telemetry safe in production:
 
-Observability must never slow down or OOM the RADIUS hot path:
-
-1. **Bounded Non-Blocking Export Queues:** Telemetry records enter a bounded queue (`queue_capacity`, default `4096`) and are flushed asynchronously in batches (`batch_size`, `flush_interval_ms`). If the OTLP collector goes down, Airdash drops excess telemetry events rather than blocking packet handlers.
-2. **Bounded-Cardinality Labels:** High-cardinality fields like `User-Name` or `Calling-Station-Id` are **never** attached as Prometheus metric labels — they appear only in structured logs and sampled traces.
-3. **Configurable PII Redaction (`pii_mode`):** Control how `User-Name`, `Calling-Station-Id`, and IP addresses appear in logs and trace attributes:
-   - `raw` *(default)* — log values verbatim (useful in private labs).
-   - `hash` — deterministic keyed HMAC-SHA256 pseudonymization using `pii_hash_key` so you can still correlate a single user's multi-round EAP failures without storing plaintext usernames or MAC addresses.
+1. **Bounded non-blocking queues:** Telemetry records go into a fixed-capacity queue (`queue_capacity`, default `4096`) flushed asynchronously in batches (`batch_size`, `flush_interval_ms`). If your OTLP collector goes offline, Airdash drops excess telemetry rather than blocking RADIUS threads or growing memory without bound.
+2. **Bounded label cardinality:** High-cardinality fields such as `User-Name` and `Calling-Station-Id` are never used as Prometheus metric labels, preventing time-series explosions. They appear only in structured logs and sampled traces.
+3. **PII redaction (`pii_mode`):** RADIUS logs naturally contain usernames, MAC addresses, and client IPs. Set `pii_mode` to match your privacy policy:
+   - `raw` *(default)* — log values verbatim (fine for private labs).
+   - `hash` — deterministic keyed HMAC-SHA256 using `pii_hash_key`. You can still correlate all eight rounds of one user's broken EAP session without storing plaintext usernames or MAC addresses.
    - `redact` — replace PII fields with a static redacted placeholder.
 
----
+## Starter Alerting Rules
 
-## 4. Production Alerting Rules (Starter Checklist)
+If you are building your first Prometheus/Alertmanager ruleset for Airdash, start with these five high-signal alerts:
 
-| Signal | Suggested Alert Condition |
-|---|---|
-| Upstream health | Any production upstream in `Dead` state for > 60 s |
-| Packet drops | Spike in `rate_limited` or `bad_authenticator` drops (indicates NAS secret mismatch or flood) |
-| Tail latency | p99 authentication latency > 250 ms for 5 m |
-| Accounting WAL | `detail_wal` disk usage > 75% of `max_disk_bytes` |
-| Cluster circuit breaker | Redis/Valkey fallback active for > 2 m |
+| Signal | Suggested Threshold | What It Usually Means |
+|---|---|---|
+| Upstream health | Any production upstream `Dead` for > 60 s | Upstream outage, firewall change, or expired RadSec cert. |
+| Packet drops | Spike in `bad_authenticator` or `unknown_client` | Shared secret mismatch or unconfigured NAS subnet after a network change. |
+| Tail latency | p99 auth latency > 250 ms for 5 m | Slow LDAP/PostgreSQL query, saturated upstream pool, or GC pressure. |
+| Accounting WAL | `detail_wal` usage > 75% of `max_disk_bytes` | Billing upstream has been down long enough that the spool is filling up. |
+| Cluster fallback | Redis/Valkey circuit open for > 2 m | Valkey unreachable; nodes are running safely on local STM, but cross-node state is paused. |
 
----
+Good observability also tells you *where* every millisecond goes under load. In the next chapter, we look under the hood at how Airdash sustains 50k+ packets per second and how to benchmark your own hardware.
 
 ## Key Source References
 

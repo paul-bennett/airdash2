@@ -1,12 +1,12 @@
 # Chapter 15: Dynamic Control Plane (Admin API & `airdash-ctl`)
 
-In traditional RADIUS servers, adding a new branch Wi-Fi controller, rotating a shared secret, or draining a sick upstream requires editing flat files and restarting or reloading the daemon. Airdash ships a built-in **HTTPS/mTLS Dynamic Control Plane** (`Airdash.Admin`) paired with the standalone **`airdash-ctl`** operator CLI so you can inspect and mutate live state safely without dropping packets.
+Every network engineer has lived through the same Tuesday afternoon ritual: a branch office brings up a new wireless controller, somebody edits `clients.conf` on two RADIUS servers, reloads the daemon, and hopes a typo didn't take down campus Wi-Fi. Rotating a shared secret across fifty switches is even worse, because the switches and the RADIUS server never flip at the exact same second.
 
----
+Airdash separates day-to-day operational changes from static YAML deploys using a built-in HTTPS/mTLS **Admin API** (`Airdash.Admin`) and its companion CLI, **`airdash-ctl`**. You can check health, drain an upstream before maintenance, add or update NAS clients, rotate shared secrets with a zero-downtime overlap window, disconnect a compromised session, and flush the accounting WAL without restarting the server or editing a file on disk.
 
-## 1. Securing the Admin API
+## Securing the Control Plane
 
-Configure the control plane under the top-level `admin:` block:
+Enable the Admin API with the top-level `admin:` block:
 
 ```yaml
 admin:
@@ -23,59 +23,58 @@ admin:
     require_client_cert: true
 ```
 
-### Defense-in-Depth Security Controls
+Three design decisions keep the control plane safe by default:
 
-- **Unauthenticated Probes vs. Authenticated Control:** `/healthz` (liveness) and `/readyz` (readiness) are intentionally unauthenticated for Kubernetes and load-balancer probes. Every `/v1/*` operational endpoint requires a valid Bearer token (`bearer_token` or `bearer_token_file`, compared in constant time) and — whenever `admin.tls` is configured — TLS/mTLS.
-- **Least-Privilege Mutations (`allow_client_mutations`):** Runtime NAS client CRUD and secret rotation endpoints (`PUT`/`POST`/`DELETE /v1/clients/*`) are **disabled by default** (`allow_client_mutations: false`) and must be explicitly opted into.
-- **Loopback / Management-VRF Binding:** Bind `admin.listen` to `127.0.0.1:9443` or an internal management interface; never expose it on an untrusted public interface.
+- **Probes stay unauthenticated; everything else is locked down.** `GET /healthz` and `GET /readyz` require no credentials so Kubernetes and load balancers can probe them directly. Every `/v1/*` route requires a valid Bearer token (`bearer_token` or `bearer_token_file`, checked in constant time) and, whenever `admin.tls` is configured, TLS or mutual TLS.
+- **Client mutations are opt-in.** Runtime NAS client CRUD and secret rotation (`PUT`/`POST`/`DELETE /v1/clients/*`) are rejected with `403` unless you explicitly set `allow_client_mutations: true`. If you run a purely GitOps-managed fleet where nobody should change clients out of band, leave it `false`.
+- **Keep it off untrusted networks.** Bind `admin.listen` to `127.0.0.1:9443` or a dedicated management VRF, never to the same public interface that accepts roaming traffic.
 
----
+## A Real-World Secret Rotation Walkthrough
 
-## 2. Runtime NAS Client CRUD & Zero-Downtime Dual-Secret Rotation
+Suppose you need to rotate the shared secret on `branch-09` (a subnet of 12 access points) during business hours without kicking anyone off Wi-Fi.
 
-`Airdash.ClientStore` maintains an atomic, STM-backed live client registry with an exact-IP fast index (`cssExactByHost`) alongside CIDR and X.509 certificate matchers.
-
-### Zero-Downtime Dual-Secret Rotation (`SecondarySecret`)
-
-Rotating a RADIUS shared secret across hundreds of switches or APs normally causes an outage window because the NAS and RADIUS server cannot flip secrets at the exact same millisecond.
-
-Airdash eliminates that outage window via **grace-window dual-secret rotation**:
-
-1. Call `airdash-ctl client rotate-secret` (or `POST /v1/clients/<id>/rotate-secret`) with the new secret and a grace period (e.g., `3600` seconds).
-2. Airdash promotes the new secret to primary and retains the previous secret as a time-bounded **`SecondarySecret`**.
-3. During the grace window, inbound packets signed with **either** the new or the previous secret are accepted seamlessly (and replies are signed with whichever secret the client used).
-4. Once all NAS devices have been updated — or as soon as the grace TTL expires — the secondary secret is automatically discarded.
-
----
-
-## 3. Operating with `airdash-ctl`
-
-`airdash-ctl` talks directly to the Admin API over HTTPS/mTLS with Bearer token authentication (`--url`, `--token-file`, `--ca-file`, `--cert-file`, `--key-file`, or corresponding environment variables):
+Behind the scenes, `Airdash.ClientStore` holds an STM-backed client registry with an exact-IP index (`cssExactByHost`) alongside CIDR and certificate matchers. When you rotate a secret with a grace window, Airdash promotes the new secret to primary and keeps the old secret as a time-bounded **`SecondarySecret`**:
 
 ```bash
-# Liveness, readiness, and full runtime status
+# 1. Confirm the current client metadata (secrets are always redacted)
+airdash-ctl client get branch-09
+
+# 2. Rotate to the new secret with a 1-hour overlap window
+airdash-ctl client rotate-secret branch-09 \
+  --secret "$BRANCH_09_NEW_SECRET" \
+  --grace-seconds 3600
+```
+
+For the next 60 minutes, packets from `branch-09` signed with **either** the old secret or the new secret authenticate normally, and Airdash signs each reply with whichever secret the access point used. Your automation (Ansible, NetBox, or controller API) can roll the new secret across all 12 access points at a comfortable pace. Once the grace timer expires, Airdash drops the old secret automatically.
+
+## Everyday `airdash-ctl` Commands
+
+Point `airdash-ctl` at your server using flags (`--url`, `--token-file`, `--ca-file`, `--cert-file`, `--key-file`) or environment variables, then use the subcommands that match your workflow:
+
+```bash
+# Health, readiness, and full runtime snapshot
 airdash-ctl health
 airdash-ctl ready
 airdash-ctl status
 
-# Zero-downtime reloads
+# Hot reloads (zero dropped packets)
 airdash-ctl reload              # POST /v1/reload (full config + TLS)
-airdash-ctl reload-tls          # POST /v1/reload-tls (certs/CRLs only)
+airdash-ctl reload-tls          # POST /v1/reload-tls (certs and CRLs only)
 
-# Upstream maintenance draining (survives SIGHUP config reloads)
+# Maintenance draining (survives SIGHUP reloads)
 airdash-ctl upstream drain idp-primary
 airdash-ctl upstream undrain idp-primary
 
-# Runtime NAS client management & dual-secret rotation
+# Runtime NAS client management
 airdash-ctl client list
-airdash-ctl client get campus-edge
-airdash-ctl client upsert --id branch-09 --name "Branch 09" \
-  --address 10.90.0.0/24 --secret-file /run/secrets/branch-09.key
-airdash-ctl client rotate-secret branch-09 \
-  --secret-file /run/secrets/branch-09-new.key --grace-seconds 3600
+airdash-ctl client upsert branch-09 \
+  --name "Branch 09" \
+  --address 10.90.0.0/24 \
+  --secret "$BRANCH_09_SECRET" \
+  --attr-filter nas-ingress
 airdash-ctl client delete branch-09
 
-# Sessions, CoA/Disconnect, Durable WAL & Prometheus metrics
+# Sessions, CoA/Disconnect, WAL, and Prometheus metrics
 airdash-ctl session list --user alice@corp.example
 airdash-ctl coa disconnect --session 81a0-4f9b-0012
 airdash-ctl acct-wal status
@@ -83,14 +82,13 @@ airdash-ctl acct-wal flush
 airdash-ctl metrics
 ```
 
----
+Most commands accept `--json` for scripting, and `airdash-ctl raw` lets you hit any Admin API path directly when building custom automation.
 
-## 4. Integrating with GitOps & Provisioning Pipelines
+## Pairing the Control Plane with GitOps
 
-- **Declarative + Dynamic Hybrid:** Keep core listeners, routes, security policy, and static infrastructure NAS devices in Git-managed `airdash.yaml` (validated in CI with `airdash-server --check-config` and applied via `airdash-ctl reload`), while letting automated provisioning systems (NetBox, Ansible, Terraform, or a tenant portal) upsert/rotate edge NAS clients via `/v1/clients`.
-- **Certificate Automation:** Point your ACME/certbot or Vault Agent deploy hook at `airdash-ctl reload-tls` (or `kill -USR1`) for zero-downtime certificate and CRL rotation.
+A clean production split is to keep structural configuration (listeners, routes, `attr_filters`, upstreams, and core infrastructure NAS clients) in Git-tracked `airdash.yaml`, validated in CI with `airdash-server --check-config` and applied via `airdash-ctl reload`. Let your inventory or tenant provisioning system manage dynamic edge NAS clients through `/v1/clients`, and point your ACME/certbot or Vault Agent deploy hook at `airdash-ctl reload-tls`.
 
----
+One server is easy to manage with `airdash-ctl`. In the next chapter, we scale out to an active-active cluster of Airdash nodes behind a load balancer and keep EAP sessions, deduplication, and accounting state in sync across them.
 
 ## Key Source References
 

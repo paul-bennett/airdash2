@@ -4,8 +4,6 @@ Declarative YAML handles 95% of RADIUS deployments, but complex enterprises and 
 
 Rather than bolting on an untyped scripting language, Airdash exposes **`RadiusM`**: a pure, operational monad (`Packet -> RadiusM ext PacketDecision`) with **zero `IO`** inside policy code. Every custom policy runs in production over real sockets via `runServerWithPolicy`, and runs in milliseconds inside deterministic unit and Hedgehog property tests via `runPolicyPure`.
 
----
-
 ## 1. The Pure Operational `RadiusM` Monad & Open `PolicyExt` GADT
 
 In `Airdash.Policy`, a policy is a pure function returning a `RadiusM` program:
@@ -36,8 +34,6 @@ checkDeviceRisk mac = liftExt (CheckDeviceRisk mac)
 ```
 
 In production, you pass an `IO` interpreter for `RiskExt` to `runPolicyIOWith`; in tests, you pass a pure function `(forall x. RiskExt x -> x)` to `runPolicyPureWith`.
-
----
 
 ## 2. Writing Custom Multiplexing Logic (`examples/CustomMux.hs`)
 
@@ -85,8 +81,6 @@ Right cfg <- loadConfigFile "examples/airdash.yaml"
 _ <- runServerWithPolicy cfg customPolicy
 ```
 
----
-
 ## 3. Deterministic Zero-IO Testing with `runPolicyPure`
 
 Because `customPolicy` performs no `IO`, you can test every branch — upstream timeouts, malformed NAIs, failover paths, and attribute mutations — deterministically in microseconds with `runPolicyPure`:
@@ -97,8 +91,6 @@ runPolicyPureWith :: (forall x. ext x -> x) -> PureEnv -> PolicyExt ext -> Packe
 ```
 
 `PureEnv` supplies mock upstream responses, target health states, challenge pins, user records, and a fixed `UTCTime`; `PureTrace` returns every log event (`ptLogs`), counter increment (`ptCounters`), and span attribute emitted during execution. Pairing `runPolicyPure` with **Hedgehog** property tests lets you fuzz thousands of synthetic RADIUS packets against your custom policy on every CI commit without opening a single socket.
-
----
 
 ## 4. Implementing a Custom `AuthBackendDriver`
 
@@ -115,7 +107,7 @@ data AuthBackendDriver = AuthBackendDriver
 
 Register your driver in a `BackendRegistry` via `registerBackend`: Airdash automatically reference-counts in-flight requests (`withBackend`) and invokes `abdClose` cleanly on shutdown or hot reload once active queries drain.
 
----
+That concludes the main chapters of *The Airdash Book*. Keep **Appendices A–D** nearby as quick references for the YAML schema, RFC compliance matrix, packet-capture debugging commands, and the GHC/Cabal toolchain.
 
 ## Key Source References
 

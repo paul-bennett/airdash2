@@ -4,8 +4,6 @@ Moving RADIUS from UDP to **RadSec** (RADIUS over TLS, RFC 6614 and `draft-ietf-
 
 Airdash implements its entire TLS 1.2/1.3, X.509 identity matching, CRL/OCSP revocation, and RADIUS/1.1 stack in **100% pure Haskell** with zero OpenSSL C-FFI dependencies.
 
----
-
 ## 1. RadSec Server & Client TLS Configuration (RFC 6614 / RFC 9325)
 
 Airdash enforces RFC 9325 TLS recommendations by default: minimum TLS 1.2 (`min_version: "1.2"`), strict certificate verification (`insecure_skip_verify: false`), and mandatory mutual TLS (`require_client_cert: true`) on RadSec listeners.
@@ -71,8 +69,6 @@ upstreams:
 | `ocsp_timeout_ms` | `3000` | HTTP OCSP responder timeout in milliseconds. |
 | `insecure_skip_verify` | `false` | Disable server certificate verification (testing only — never use in production). |
 
----
-
 ## 2. X.509 Identity Matching & CRL/OCSP Revocation
 
 With mTLS enabled, authenticating a RadSec client solely by source IP is brittle — roaming proxies and cloud gateways frequently sit behind NAT or dynamic IPs. Airdash lets you match RadSec clients directly by their verified X.509 leaf certificate in `clients:` (`Airdash.Transport.CertMatch`):
@@ -104,8 +100,6 @@ clients:
 
 During every TLS handshake, Airdash validates the peer certificate chain against `ca_file`, checks any configured `crl_file` (verifying CRL signatures against the CA store), and — when `ocsp_enabled: true` — performs an RFC 6960 HTTP OCSP check with response caching (`Airdash.Transport.Revocation`). If a certificate is listed in the CRL or returns OCSP `revoked`, the TLS handshake fails immediately before any RADIUS packet is accepted.
 
----
-
 ## 3. Zero-Downtime Certificate Rotation
 
 Short-lived certificates (Let's Encrypt, ACME, Vault PKI, SPIFFE) require frequent rotation without dropping live 802.1X or roaming sessions. Airdash supports three zero-downtime rotation triggers:
@@ -119,8 +113,6 @@ Short-lived certificates (Let's Encrypt, ACME, Vault PKI, SPIFFE) require freque
    Reloads `airdash.yaml`, routes, clients, upstreams, and TLS certificates together after validating the new configuration.
 3. **Admin API / `airdash-ctl`:**
    Trigger a TLS-only reload remotely over mTLS (covered in Chapter 15) directly from your certbot/ACME deploy hook.
-
----
 
 ## 4. RFC 7930 Large Packets, `Protocol-Error` (Code 52) & RFC 9765 RADIUS/1.1
 
@@ -159,9 +151,9 @@ tls:
   require_alpn: true
 ```
 
-**Seamless 1.0 ↔ 1.1 Bridging:** When an inbound request arrives on UDP or RadSec RADIUS/1.0 and routes to a RADIUS/1.1 upstream (or vice versa), Airdash automatically bridges the wire format (`bridgeRequestTo11` / `bridgeResponseTo10` in `Network.Radius'.Crypto`), stripping or regenerating `Message-Authenticator`, re-encrypting or decrypting password/MPPE attributes, and preserving `Proxy-State` transparently.
+**Transparent 1.0 ↔ 1.1 Bridging:** When an inbound request arrives on UDP or RadSec RADIUS/1.0 and routes to a RADIUS/1.1 upstream (or vice versa), Airdash automatically bridges the wire format (`bridgeRequestTo11` / `bridgeResponseTo10` in `Network.Radius'.Crypto`), stripping or regenerating `Message-Authenticator`, re-encrypting or decrypting password/MPPE attributes, and preserving `Proxy-State`.
 
----
+Static RadSec peering works well when you know every partner ahead of time. Chapter 9 puts RadSec together with RFC 7585 DNS discovery to connect dynamically to eduroam and WBA OpenRoaming federations.
 
 ## Key Source References
 

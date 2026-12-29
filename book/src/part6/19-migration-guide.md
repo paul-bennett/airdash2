@@ -2,8 +2,6 @@
 
 Replacing a live RADIUS server is high-stakes: a single missing attribute or mismatched secret can lock every laptop and VPN user off the network. Airdash is designed to make migrations **incremental and reversible** — starting with clear side-by-side configuration mappings and culminating in a **zero-risk live shadow-traffic cutover** powered by `Airdash.Mux`.
 
----
-
 ## 1. FreeRADIUS → Airdash Translation Guide
 
 | FreeRADIUS Concept | FreeRADIUS File | Airdash Equivalent |
@@ -53,8 +51,6 @@ routes:
       targets: [home-idp-1]
 ```
 
----
-
 ## 2. `radsecproxy.conf` → Airdash Translation Guide
 
 | `radsecproxy.conf` Block | Airdash Equivalent |
@@ -65,8 +61,6 @@ routes:
 | `server` (`type tls`, `statusServer on`) | `upstreams:` with `transport: radsec` and `status_server_probe: { enabled: true }` |
 | `realm` + `dynamicLookupCommand` / NAPTR | `dynamic_discovery:` + `action: { type: dynamic_discovery }` (pure-Haskell RFC 7585) |
 | `rewrite` / `addAttribute` / `removeAttribute` | `transforms:` + `attr_filters:` |
-
----
 
 ## 3. The Zero-Risk Shadow-Traffic Canary Cutover
 
@@ -115,8 +109,6 @@ action:
 ### Phase 4: Cutover & Decommission
 Drain `legacy-freeradius` cleanly via `airdash-ctl upstream drain legacy-freeradius`, monitor for 24–48 hours, then remove the legacy upstream and reload with `airdash-ctl reload`.
 
----
-
 ## 4. Cross-Implementation Interop Verification
 
 Before moving production traffic, verify wire compatibility directly against FreeRADIUS and `radsecproxy` using the repository's automated interoperability suite:
@@ -127,7 +119,7 @@ bash tests/interop/run-interop.sh
 
 The script spins up live FreeRADIUS, `radclient`, `radsecproxy`, and `airdash-server` instances to verify UDP, TCP, and mutual-TLS RadSec exchanges end to end.
 
----
+That wraps up production operations and migration. If declarative YAML covers everything your network needs, you can stop here and keep Appendices A–C handy as field references. If you want to reuse Airdash's libraries in your own Haskell services or write custom programmable AAA policies, **Part VII** takes you inside the codebase.
 
 ## Key Source References
 
