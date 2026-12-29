@@ -52,5 +52,8 @@ jobs:
       - name: Run all unit, property, and fuzz test suites
         run: cabal test all --test-show-details=direct
 
+      - name: Validate book & example YAML configs with airdash-server --check-config
+        run: python3 scripts/check-book.py --airdash-server "$(cabal list-bin exe:airdash-server)"
+
       - name: Build Haddock documentation
         run: cabal haddock all
