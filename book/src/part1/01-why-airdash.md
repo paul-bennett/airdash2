@@ -23,9 +23,9 @@ A short, honest comparison helps set expectations before you commit to a deploym
 
 | Tool | Where it is strongest | Where Airdash differs |
 |---|---|---|
-| **FreeRADIUS** | Broadest legacy ecosystem (AD `ntlm_auth`, MySQL/Oracle, EAP-SIM/AKA, DHCP/TACACS+ in v4). | Airdash gives you first-class concurrent multi-upstream fan-out, memory safety, native OpenTelemetry, a built-in HTTPS Admin API + `airdash-ctl`, and an Apache-2.0 license (vs. GPLv2). |
+| **FreeRADIUS** | Broadest legacy ecosystem (AD `ntlm_auth`, MySQL/Oracle, EAP-SIM/AKA, DHCP/TACACS+ in v4). | Airdash gives you first-class concurrent multi-upstream fan-out, memory safety, native OpenTelemetry, a built-in HTTPS Admin API + `airdash-ctl`, and an Apache-2.0 licence (vs. GPLv2). |
 | **radsecproxy** | Tiny C binary, battle-tested in eduroam, supports DTLS (RFC 7360). | Airdash matches RFC 7585 NAPTR/SRV discovery and eduroam/OpenRoaming profiles while adding fan-out multiplexing, local EAP/LDAP/PostgreSQL auth, zero-downtime TLS reload, and full telemetry. |
-| **Radiator AAA** | 60+ auth methods (including SIM/AKA and MFA) and commercial support. | Airdash is compiled native multi-core code (50k–64k+ packets/sec on 4 shared vCPUs) rather than Perl, with strong static typing and no commercial license fee. |
+| **Radiator AAA** | 60+ auth methods (including SIM/AKA and MFA) and commercial support. | Airdash is compiled native multi-core code (50k–64k+ packets/sec on 4 shared vCPUs) rather than Perl, with strong static typing and no commercial licence fee. |
 | **Cisco ISE / ClearPass** | Full campus NAC: web GUIs, guest portals, posture assessment, device profiling. | Airdash is not a NAC appliance. It works well *in front of* ISE or ClearPass as a RadSec gateway, load balancer, or traffic-shadowing migration proxy. |
 | **Nokia AAA** | Tier-1 telco 4G/5G converged AAA, Diameter, 3GPP HSS/UDM integration. | Airdash is RADIUS-only, lightweight, single-binary, and Apache-2.0. |
 
@@ -41,7 +41,7 @@ In Airdash, multiplexing (`Airdash.Mux`) is the default mental model. A single i
 
 - `primary_only` — return the primary upstream's reply immediately, while letting secondary legs finish in the background (`drain_in_background`) so you can compare results without adding latency.
 - `first_accept` — return as soon as any upstream accepts, cancelling or draining the rest.
-- `all_accept` or `all_ack` — require every target to agree (useful for synchronized CoA/Disconnect fan-out).
+- `all_accept` or `all_ack` — require every target to agree (useful for synchronised CoA/Disconnect fan-out).
 - `quorum` — require at least *N* upstreams to agree.
 
 ### 2. Pure Haskell, Zero C-FFI Protocol Drivers

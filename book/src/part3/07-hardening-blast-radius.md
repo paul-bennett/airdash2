@@ -1,10 +1,10 @@
-# Chapter 7: Hardening & Blast-RADIUS Defense
+# Chapter 7: Hardening & Blast-RADIUS Defence
 
 Classic RADIUS over UDP was designed in the 1990s around MD5 response authenticators and optional packet signing. The **Blast-RADIUS** vulnerability (CVE-2024-3596) demonstrated that an on-path attacker can forge an `Access-Accept` in response to an `Access-Request` over UDP whenever `Message-Authenticator` is missing — using a chosen-prefix MD5 collision in minutes.
 
-Airdash ships with Blast-RADIUS defenses, DoS limits, and protocol hardening built directly into the `security:` block (`Airdash.Types.SecurityConfig`), validated at startup by `airdash-server --check-config`.
+Airdash ships with Blast-RADIUS defences, DoS limits, and protocol hardening built directly into the `security:` block (`Airdash.Types.SecurityConfig`), validated at startup by `airdash-server --check-config`.
 
-> **Kestrel University Capstone — Stage 3:** In Part III (Chapters 7–9), Kestrel University locks down its edge (`book/examples/03-hardened-radsec.yaml`) with `strict_profile: true`, TLS 1.3 RadSec (`radius/1.1` + `radius/1.0`), X.509 `cert_san_dns` matching for `*.wlc.kestrel.edu`, and RFC 7585 dynamic eduroam peering (`1kestrel.edu`).
+> **Thistle University Capstone — Stage 3:** In Part III (Chapters 7–9), Thistle University locks down its edge (`book/examples/03-hardened-radsec.yaml`) with `strict_profile: true`, TLS 1.3 RadSec (`radius/1.1` + `radius/1.0`), X.509 `cert_san_dns` matching for `*.wlc.thistle.example.com`, and RFC 7585 dynamic eduroam peering (`1thistle.example.com`).
 
 ## 1. Post-Blast-RADIUS Defaults & `security.strict_profile`
 
@@ -58,7 +58,7 @@ security:
 3. **Proxy-State Attack Block (`limit_proxy_state`):** Even when `require_message_authenticator` is left `false` for legacy single-hop NAS compatibility, `limit_proxy_state: true` *(default)* rejects any `Access-Request` that contains `Proxy-State` (Attr 33) without `Message-Authenticator` — blocking the classic Blast-RADIUS proxy-injection vector.
 4. **All-Packet Signing (`require_message_authenticator_all`):** Extends mandatory `Message-Authenticator` checks to `Accounting-*`, `CoA-*`, and `Disconnect-*` packets as recommended by `draft-ietf-radext-deprecating-radius`.
 
-## 3. DoS Defenses: Rate Limits, Stream Timeouts, AVP Bombs & Realm Allowlists
+## 3. DoS Defences: Rate Limits, Stream Timeouts, AVP Bombs & Realm Allowlists
 
 RADIUS servers sit directly on network edges and often face misconfigured Wi-Fi controllers, credential-stuffing loops, or malformed packet floods. Airdash provides layered resource controls in `security:`:
 
@@ -86,20 +86,20 @@ security:
 
   # Pre-routing realm allowlist (exact domain or ".suffix")
   allowed_realms:
-    - "corp.example"
-    - ".partner.example"
+    - "corp.example.com"
+    - ".partner.example.com"
 
   # Graceful shutdown drain deadline
   shutdown_drain_timeout_ms: 5000
 ```
 
-### What Each Defense Stops
+### What Each Defence Stops
 
 - **Token-Bucket Rate Limiting (`max_client_pps` / `client_burst`):** Caps sustained packets per second per peer IP before policy evaluation or cryptography runs.
 - **Credential-Stuffing Throttling (`auth_fail_max_per_min`):** Tracks failed authentications per `(client, user)` tuple without blocking worker threads, fast-throttling brute-force bursts. (`reject_delay_ms` optionally adds an RFC 5080 §2.4 delay to locally generated `Access-Reject` packets.)
 - **AVP & TLV Recursion Bounds (`max_avps_per_packet`):** Rejects crafted packets containing hundreds of tiny AVPs designed to trigger O(N²) attribute processing; `proto-dict` also bounds nested TLV decoding depth.
 - **Slowloris & Slow-Reader Protection:** `tls_handshake_timeout_ms`, `stream_read_timeout_ms`, and `stream_write_timeout_ms` tear down stalled TCP/RadSec peers before they exhaust file descriptors (`max_tcp_connections` and `max_tcp_connections_per_ip`).
-- **Pre-Routing Realm Allowlist (`allowed_realms`):** Drops or rejects traffic for unauthorized realms before any DNS discovery, upstream lookup, or backend query occurs.
+- **Pre-Routing Realm Allowlist (`allowed_realms`):** Drops or rejects traffic for unauthorised realms before any DNS discovery, upstream lookup, or backend query occurs.
 
 ## 4. Zero-MD5 FIPS Mode & Anti-Downgrade Controls
 

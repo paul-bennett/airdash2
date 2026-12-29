@@ -1,4 +1,4 @@
-# Kestrel University Capstone — Stage 4 (Part IV: Local Auth, 802.1X EAP & Backends)
+# Thistle University Capstone — Stage 4 (Part IV: Local Auth, 802.1X EAP & Backends)
 # Terminates 802.1X EAP locally and authenticates against pure-Haskell LDAPS
 # (faculty/staff) and PostgreSQL SCRAM-SHA-256 (students/guests).
 
@@ -19,30 +19,30 @@ listeners:
     transport: radsec
     role: radsec
     tls:
-      cert_file: /etc/airdash/certs/kestrel-server.crt
-      key_file: /etc/airdash/certs/kestrel-server.key
-      ca_file: /etc/airdash/certs/kestrel-ca.crt
+      cert_file: /etc/airdash/certs/thistle-server.crt
+      key_file: /etc/airdash/certs/thistle-server.key
+      ca_file: /etc/airdash/certs/thistle-ca.crt
       require_client_cert: true
 
 clients:
-  - id: kestrel-wlc-01
-    name: Kestrel Campus Wi-Fi Controllers
+  - id: thistle-wlc-01
+    name: Thistle Campus Wi-Fi Controllers
     address: 10.20.0.0/16
-    secret: kestrel-wlc-shared-secret-32b
-  - id: kestrel-vpn-01
-    name: Kestrel Campus VPN Gateway
+    secret: thistle-wlc-shared-secret-32b
+  - id: thistle-vpn-01
+    name: Thistle Campus VPN Gateway
     address: 10.30.0.0/24
-    secret: kestrel-vpn-shared-secret-32b
+    secret: thistle-vpn-shared-secret-32b
 
 backends:
-  - id: kestrel-ldap
+  - id: thistle-ldap
     type: ldaps
-    host: ldaps.kestrel.edu
+    host: ldaps.thistle.example.com
     port: 636
     use_tls: true
-    bind_dn: cn=airdash-svc,ou=services,dc=kestrel,dc=edu
+    bind_dn: cn=airdash-svc,ou=services,dc=thistle,dc=example,dc=com
     bind_password: replace-with-ldap-bind-secret
-    base_dn: ou=people,dc=kestrel,dc=edu
+    base_dn: ou=people,dc=thistle,dc=example,dc=com
     user_attr: uid
     password_attr: userPassword
     attr_map:
@@ -50,32 +50,32 @@ backends:
       radiusSessionTimeout: Session-Timeout
     timeout_ms: 3000
     tls:
-      ca_file: /etc/airdash/certs/kestrel-ca.crt
+      ca_file: /etc/airdash/certs/thistle-ca.crt
 
-  - id: kestrel-pg
+  - id: thistle-pg
     type: postgres
-    host: pg.kestrel.edu
+    host: pg.thistle.example.com
     port: 5432
-    database: kestrel_radius
+    database: thistle_radius
     user: airdash
     password: replace-with-pg-scram-secret
     lookup_query: "SELECT password_hash FROM radius_users WHERE username = $1 AND active = true"
     attrs_query: "SELECT attr_name, attr_value FROM radius_reply_attrs WHERE username = $1"
     timeout_ms: 3000
     tls:
-      ca_file: /etc/airdash/certs/kestrel-ca.crt
+      ca_file: /etc/airdash/certs/thistle-ca.crt
 
 routes:
-  - name: kestrel-8021x-eap
+  - name: thistle-8021x-eap
     match:
       packet_codes: [access-request]
-      client_ids: [kestrel-wlc-01]
-      realm_suffix: kestrel.edu
+      client_ids: [thistle-wlc-01]
+      realm_suffix: thistle.example.com
     action:
       type: eap
       default_method: eap-tls
       allowed_methods: [eap-tls, eap-ttls, peap, eap-pwd]
-      backend: kestrel-pg
+      backend: thistle-pg
       max_fragment_size: 1024
       session_ttl_seconds: 60
       max_sessions: 8192
@@ -83,26 +83,26 @@ routes:
       tls:
         cert_file: /etc/airdash/certs/eap-server.crt
         key_file: /etc/airdash/certs/eap-server.key
-        ca_file: /etc/airdash/certs/kestrel-client-ca.crt
+        ca_file: /etc/airdash/certs/thistle-client-ca.crt
         require_client_cert: true
       cert_match:
-        san_dns: ["*.kestrel.edu"]
+        san_dns: ["*.thistle.example.com"]
 
-  - name: kestrel-vpn-ldap
+  - name: thistle-vpn-ldap
     match:
       packet_codes: [access-request]
-      client_ids: [kestrel-vpn-01]
-      realm_suffix: kestrel.edu
+      client_ids: [thistle-vpn-01]
+      realm_suffix: thistle.example.com
     action:
       type: authenticate
-      backend: kestrel-ldap
+      backend: thistle-ldap
       mode: external
       reply_attrs:
         - op: add
           attr: Session-Timeout
           value: "28800"
 
-  - name: kestrel-acct-local
+  - name: thistle-acct-local
     match:
       packet_codes: [accounting-request]
     action:

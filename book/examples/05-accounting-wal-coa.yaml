@@ -1,4 +1,4 @@
-# Kestrel University Capstone — Stage 5 (Part V: Durable Accounting WAL, Sessions & CoA)
+# Thistle University Capstone — Stage 5 (Part V: Durable Accounting WAL, Sessions & CoA)
 # Adds disk-backed ADW1 accounting WAL, live sharded SessionTable,
 # RFC 8559 CoA proxying, and Reverse CoA for NATted research stations.
 
@@ -24,36 +24,36 @@ listeners:
     transport: radsec
     role: radsec
     tls:
-      cert_file: /etc/airdash/certs/kestrel-server.crt
-      key_file: /etc/airdash/certs/kestrel-server.key
-      ca_file: /etc/airdash/certs/kestrel-ca.crt
+      cert_file: /etc/airdash/certs/thistle-server.crt
+      key_file: /etc/airdash/certs/thistle-server.key
+      ca_file: /etc/airdash/certs/thistle-ca.crt
       require_client_cert: true
 
 clients:
-  - id: kestrel-wlc-01
-    name: Kestrel Campus Wi-Fi Controllers
+  - id: thistle-wlc-01
+    name: Thistle Campus Wi-Fi Controllers
     address: 10.20.0.0/16
-    secret: kestrel-wlc-shared-secret-32b
+    secret: thistle-wlc-shared-secret-32b
     coa_port: 3799
-  - id: kestrel-branch-radsec
-    name: Kestrel Marine Research Station (NATted)
+  - id: thistle-branch-radsec
+    name: Thistle Highland Field Station (NATted)
     address: "*"
-    cert_san_dns: ["wlc.marine.kestrel.edu"]
+    cert_san_dns: ["wlc.highland.thistle.example.com"]
     reverse_coa: true
 
 upstreams:
-  - id: kestrel-acct-billing
+  - id: thistle-acct-billing
     host: 10.40.3.10
     port: 1813
     transport: udp
-    secret: kestrel-billing-secret-32b
+    secret: thistle-billing-secret-32b
     timeout_ms: 3000
     retries: 1
-  - id: kestrel-nas-wlc-01
+  - id: thistle-nas-wlc-01
     host: 10.20.1.10
     port: 3799
     transport: udp
-    secret: kestrel-wlc-shared-secret-32b
+    secret: thistle-wlc-shared-secret-32b
 
 detail_wal:
   enabled: true
@@ -69,34 +69,34 @@ sessions:
   max_entries_per_shard: 4096
 
 routes:
-  - name: kestrel-acct-durable
+  - name: thistle-acct-durable
     match:
       packet_codes: [accounting-request]
     action:
       type: acct_spool
-      target: kestrel-acct-billing
+      target: thistle-acct-billing
       mode: fallback
       proxy_state: true
 
-  - name: kestrel-reverse-coa-marine
+  - name: thistle-reverse-coa-highland
     match:
       packet_codes: [coa-request, disconnect-request]
       attr_equals:
-        NAS-Identifier: "marine-wlc-01"
+        NAS-Identifier: "highland-wlc-01"
     action:
       type: reverse_coa
-      client_id: kestrel-branch-radsec
+      client_id: thistle-branch-radsec
       timeout_ms: 3000
 
-  - name: kestrel-coa-proxy
+  - name: thistle-coa-proxy
     match:
       packet_codes: [coa-request, disconnect-request]
     action:
       type: dyn_auth_proxy
       nas_targets:
-        "1kestrel.edu:wlc-01": kestrel-nas-wlc-01
-        "10.20.1.10": kestrel-nas-wlc-01
-      default_target: kestrel-nas-wlc-01
+        "1thistle.example.com:wlc-01": thistle-nas-wlc-01
+        "10.20.1.10": thistle-nas-wlc-01
+      default_target: thistle-nas-wlc-01
       health_aware: true
       proxy_state: true
 

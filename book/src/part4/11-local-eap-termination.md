@@ -13,7 +13,7 @@ routes:
   - name: local-8021x-eap
     match:
       packet_codes: [access-request]
-      realm_suffix: campus.example
+      realm_suffix: campus.example.com
     action:
       type: eap
       default_method: eap-tls
@@ -33,7 +33,7 @@ routes:
         ca_file: /etc/airdash/client-ca.crt
         require_client_cert: true
       cert_match:
-        san_dns: ["*.campus.example"]
+        san_dns: ["*.campus.example.com"]
 ```
 
 ### How Airdash Runs TLS Inside RADIUS Packets

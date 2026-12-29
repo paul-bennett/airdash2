@@ -139,7 +139,7 @@ At the root of the repository, `cabal.project` declares six local packages that 
 | `airdash-ctl` | Operator CLI for the HTTPS/mTLS Admin API | library, `exe:airdash-ctl`, `airdash-ctl-test` |
 | `airdash-server` | Main RADIUS proxy, multiplexer, RadSec gateway, and local auth/EAP server | library, `exe:airdash-server`, `exe:airdash-bench`, `airdash-server-test` |
 
-`cabal.project` also enables `tests: True` and `benchmarks: True`, and applies strict compiler warnings plus `-O2` optimization to every local package.
+`cabal.project` also enables `tests: True` and `benchmarks: True`, and applies strict compiler warnings plus `-O2` optimisation to every local package.
 
 ### Initial Setup and Full Build
 

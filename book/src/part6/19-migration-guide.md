@@ -41,11 +41,11 @@ routes:
   - name: corp-realm
     match:
       packet_codes: [access-request]
-      realm_suffix: corp.example
+      realm_suffix: corp.example.com
     transforms:
       - op: set
         attr: Operator-Name
-        value: "1campus.example"
+        value: "1campus.example.com"
     action:
       type: forward
       targets: [home-idp-1]

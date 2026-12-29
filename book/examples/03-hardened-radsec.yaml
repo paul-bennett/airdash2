@@ -1,4 +1,4 @@
-# Kestrel University Capstone — Stage 3 (Part III: Security, RadSec & eduroam)
+# Thistle University Capstone — Stage 3 (Part III: Security, RadSec & eduroam)
 # Enables strict_profile, TLS 1.3 RadSec with RADIUS/1.1 ALPN negotiation,
 # X.509 certificate client matching, and RFC 7585 eduroam dynamic discovery.
 
@@ -10,8 +10,8 @@ listeners:
     role: radsec
     max_packet_length: 16384
     tls:
-      cert_file: /etc/airdash/certs/kestrel-server.crt
-      key_file: /etc/airdash/certs/kestrel-server.key
+      cert_file: /etc/airdash/certs/thistle-server.crt
+      key_file: /etc/airdash/certs/thistle-server.key
       ca_file: /etc/airdash/certs/eduroam-ca.crt
       require_client_cert: true
       min_version: "1.3"
@@ -25,7 +25,7 @@ security:
   strict_radsec_ports: true
 
 attr_filters:
-  kestrel-eduroam-boundary:
+  thistle-eduroam-boundary:
     request:
       allow_attrs:
         - User-Name
@@ -67,27 +67,27 @@ dynamic_discovery:
   max_dynamic_peers: 64
   peer_idle_timeout_seconds: 300
   tls:
-    cert_file: /etc/airdash/certs/kestrel-client.crt
-    key_file: /etc/airdash/certs/kestrel-client.key
+    cert_file: /etc/airdash/certs/thistle-client.crt
+    key_file: /etc/airdash/certs/thistle-client.key
     ca_file: /etc/airdash/certs/eduroam-ca.crt
     insecure_skip_verify: false
 
 clients:
-  - id: kestrel-wlc-radsec
-    name: Kestrel RadSec Wi-Fi Controllers
+  - id: thistle-wlc-radsec
+    name: Thistle RadSec Wi-Fi Controllers
     address: "10.20.0.0/16"
-    cert_san_dns: ["*.wlc.kestrel.edu"]
-    attr_filter: kestrel-eduroam-boundary
+    cert_san_dns: ["*.wlc.thistle.example.com"]
+    attr_filter: thistle-eduroam-boundary
 
 routes:
-  - name: kestrel-eduroam-outbound
+  - name: thistle-eduroam-outbound
     match:
       packet_codes: [access-request]
     transforms:
       - op: set
         attr: Operator-Name
-        value: "1kestrel.edu"
-    attr_filter: kestrel-eduroam-boundary
+        value: "1thistle.example.com"
+    attr_filter: thistle-eduroam-boundary
     action:
       type: dynamic_discovery
       services: ["x-eduroam:radius.tls", "aaa+auth:radius.tls.tcp"]

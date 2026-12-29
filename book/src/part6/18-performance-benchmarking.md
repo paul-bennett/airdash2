@@ -6,7 +6,7 @@ This chapter explains the hot-path engineering behind those numbers, how to tune
 
 ## 1. Hot-Path Architecture
 
-Five focused optimizations drive Airdash's throughput and p99 tail latency:
+Five focused optimisations drive Airdash's throughput and p99 tail latency:
 
 1. **Multi-Core `SO_REUSEPORT` UDP Listeners (`security.udp_listener_workers`):**
    Setting `security.udp_listener_workers: 0` binds one independent `SO_REUSEPORT` UDP socket per CPU core (`getNumCapabilities`) and pins each receive loop to a distinct GHC capability (`asyncOn`), letting the Linux kernel hash incoming datagrams across cores with zero lock contention. Each worker reuses a single 4 KiB pinned receive buffer (`recvBufFrom`) and dispatches via `forkIOWithUnmask`.
@@ -85,6 +85,6 @@ Once you have verified that Airdash comfortably meets your throughput and latenc
 
 ## Key Source References
 
-- `docs/benchmarks.md` — Full benchmark methodology, optimization deltas, and script reference
+- `docs/benchmarks.md` — Full benchmark methodology, optimisation deltas, and script reference
 - `scripts/benchmark.sh` — Cross-platform Docker & native benchmark runner
 - `packages/airdash-server/bench/Main.hs` — `airdash-bench` 4-workload harness

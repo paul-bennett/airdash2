@@ -1,4 +1,4 @@
-# Kestrel University Capstone — Stage 2 (Part II: Core Proxying, Routing & Multiplexing)
+# Thistle University Capstone — Stage 2 (Part II: Core Proxying, Routing & Multiplexing)
 # Adds campus NAS CIDRs, upstream pools with RFC 5997 probes, attr_filters,
 # Airdash.Mux shadow fan-out, and consistent_hash load balancing.
 
@@ -19,28 +19,28 @@ listeners:
     transport: radsec
     role: radsec
     tls:
-      cert_file: /etc/airdash/certs/kestrel-server.crt
-      key_file: /etc/airdash/certs/kestrel-server.key
-      ca_file: /etc/airdash/certs/kestrel-ca.crt
+      cert_file: /etc/airdash/certs/thistle-server.crt
+      key_file: /etc/airdash/certs/thistle-server.key
+      ca_file: /etc/airdash/certs/thistle-ca.crt
       require_client_cert: true
 
 clients:
-  - id: kestrel-wlc-01
-    name: Kestrel Campus Wi-Fi Controllers
+  - id: thistle-wlc-01
+    name: Thistle Campus Wi-Fi Controllers
     address: 10.20.0.0/16
-    secret: kestrel-wlc-shared-secret-32b
-    attr_filter: kestrel-nas-ingress
-  - id: kestrel-vpn-01
-    name: Kestrel Campus VPN Gateway
+    secret: thistle-wlc-shared-secret-32b
+    attr_filter: thistle-nas-ingress
+  - id: thistle-vpn-01
+    name: Thistle Campus VPN Gateway
     address: 10.30.0.0/24
-    secret: kestrel-vpn-shared-secret-32b
+    secret: thistle-vpn-shared-secret-32b
 
 upstreams:
-  - id: kestrel-idp-1
+  - id: thistle-idp-1
     host: 10.40.1.11
     port: 1812
     transport: udp
-    secret: kestrel-idp-shared-secret-32b
+    secret: thistle-idp-shared-secret-32b
     timeout_ms: 3000
     retries: 1
     min_pool_size: 2
@@ -54,11 +54,11 @@ upstreams:
       passive_failure_threshold: 5
       circuit_open_ms: 10000
 
-  - id: kestrel-idp-2
+  - id: thistle-idp-2
     host: 10.40.1.12
     port: 1812
     transport: udp
-    secret: kestrel-idp-shared-secret-32b
+    secret: thistle-idp-shared-secret-32b
     timeout_ms: 3000
     retries: 1
     min_pool_size: 2
@@ -70,49 +70,49 @@ upstreams:
       unhealthy_threshold: 3
       revival_count: 2
 
-  - id: kestrel-analytics-tcp
+  - id: thistle-analytics-tcp
     host: 10.40.2.20
     port: 2082
     transport: tcp
-    secret: kestrel-analytics-secret-32b
+    secret: thistle-analytics-secret-32b
     timeout_ms: 3000
     retries: 1
 
 attr_filters:
-  kestrel-nas-ingress:
+  thistle-nas-ingress:
     request:
       deny_attrs:
         - "vendor:Cisco"
 
 routes:
-  - name: kestrel-auth-lb
+  - name: thistle-auth-lb
     match:
       packet_codes: [access-request]
-      realm_suffix: kestrel.edu
+      realm_suffix: thistle.example.com
     transforms:
       - op: strip_decoration
       - op: set
         attr: Operator-Name
-        value: "1kestrel.edu"
+        value: "1thistle.example.com"
     action:
       type: load_balance
       strategy: consistent_hash
-      targets: [kestrel-idp-1, kestrel-idp-2]
+      targets: [thistle-idp-1, thistle-idp-2]
       hash_attrs: [User-Name, Calling-Station-Id, NAS-IP-Address]
       health_aware: true
       failover: true
       state_pinning: true
       proxy_state: true
 
-  - name: kestrel-acct-shadow
+  - name: thistle-acct-shadow
     match:
       packet_codes: [accounting-request]
     action:
       type: mux
-      targets: [kestrel-idp-1, kestrel-analytics-tcp]
+      targets: [thistle-idp-1, thistle-analytics-tcp]
       response_policy:
         type: primary_only
-        primary: kestrel-idp-1
+        primary: thistle-idp-1
       post_decision:
         mode: drain_in_background
         max_concurrent: 64

@@ -1,0 +1,12 @@
+# Thistle University local test user database (Stage 1 / Part I & IV)
+users:
+  alice@thistle.example.com:
+    password: "correct-horse-battery"
+    reply_attrs:
+      Filter-Id: "thistle-staff-vlan-100"
+      Session-Timeout: "3600"
+  bob@thistle.example.com:
+    password: "campus-lab-password"
+    reply_attrs:
+      Filter-Id: "thistle-student-vlan-200"
+      Session-Timeout: "7200"

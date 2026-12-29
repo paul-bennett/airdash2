@@ -4,7 +4,7 @@ Every network engineer has lived through the same Tuesday afternoon ritual: a br
 
 Airdash separates day-to-day operational changes from static YAML deploys using a built-in HTTPS/mTLS **Admin API** (`Airdash.Admin`) and its companion CLI, **`airdash-ctl`**. You can check health, drain an upstream before maintenance, add or update NAS clients, rotate shared secrets with a zero-downtime overlap window, disconnect a compromised session, and flush the accounting WAL without restarting the server or editing a file on disk.
 
-> **Kestrel University Capstone — Stage 6:** Part VI (Chapters 15–19) brings Kestrel University's full production configuration together in `book/examples/06-production-ha.yaml`: mTLS Admin API, Valkey HA clustering (`valkey.kestrel.edu`), OTLP + Prometheus telemetry with `pii_mode: hash`, and `udp_listener_workers: 0`.
+> **Thistle University Capstone — Stage 6:** Part VI (Chapters 15–19) brings Thistle University's full production configuration together in `book/examples/06-production-ha.yaml`: mTLS Admin API, Valkey HA clustering (`valkey.thistle.example.com`), OTLP + Prometheus telemetry with `pii_mode: hash`, and `udp_listener_workers: 0`.
 
 ## Securing the Control Plane
 
@@ -77,7 +77,7 @@ airdash-ctl client upsert branch-09 \
 airdash-ctl client delete branch-09
 
 # Sessions, CoA/Disconnect, WAL, and Prometheus metrics
-airdash-ctl session list --user alice@corp.example
+airdash-ctl session list --user alice@corp.example.com
 airdash-ctl coa disconnect --session 81a0-4f9b-0012
 airdash-ctl acct-wal status
 airdash-ctl acct-wal flush
@@ -99,7 +99,7 @@ sessions_enabled   true
 Upstreams:
 ID              ENDPOINT                   TRANSPORT  HEALTH   DRAINED  SLOTS
 billing-udp     10.10.1.10:1812            udp        healthy  false    2
-partner-radsec  idp.partner.example:2083   radsec     healthy  false    1
+partner-radsec  idp.partner.example.com:2083   radsec     healthy  false    1
 ```
 
 ## Pairing the Control Plane with GitOps

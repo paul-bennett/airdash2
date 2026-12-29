@@ -33,7 +33,7 @@ Operators can inspect live sessions at any time via `airdash-ctl` (or `GET /v1/s
 
 ```bash
 airdash-ctl session list
-airdash-ctl session list --user alice@corp.example --limit 20
+airdash-ctl session list --user alice@corp.example.com --limit 20
 airdash-ctl session get 81a0-4f9b-0012
 ```
 
@@ -41,8 +41,8 @@ Example `session list` output:
 
 ```text
 SESSION_ID      USER                CLIENT       FRAMED_IP    NAS_ID     LAST_SEEN
-81a0-4f9b-0012  alice@corp.example  campus-edge  10.20.4.18   wlc-01     2026-12-28T19:42:11Z
-92c4-11de-0087  bob@corp.example    campus-edge  10.20.4.42   wlc-01     2026-12-28T19:43:05Z
+81a0-4f9b-0012  alice@corp.example.com  campus-edge  10.20.4.18   wlc-01     2026-12-28T19:42:11Z
+92c4-11de-0087  bob@corp.example.com    campus-edge  10.20.4.42   wlc-01     2026-12-28T19:43:05Z
 ```
 
 ## 2. RFC 5176 CoA, Disconnect & `Authorize-Only`
@@ -56,8 +56,8 @@ With `sessions.enabled: true`, Airdash already knows which NAS (`ClientId`, peer
 airdash-ctl coa disconnect --session 81a0-4f9b-0012
 
 # Disconnect all active sessions for a user (with --dry-run preview first)
-airdash-ctl coa disconnect --user alice@corp.example --dry-run
-airdash-ctl coa disconnect --user alice@corp.example
+airdash-ctl coa disconnect --user alice@corp.example.com --dry-run
+airdash-ctl coa disconnect --user alice@corp.example.com
 
 # Push a live CoA attribute change (e.g., move to a quarantine VLAN / filter)
 airdash-ctl coa change --session 81a0-4f9b-0012 \
@@ -70,13 +70,13 @@ airdash-ctl coa authorize-only --session 81a0-4f9b-0012
 
 ### RFC 5176 `Authorize-Only` Enforcement & Replay Protection
 
-When Airdash originates an `Authorize-Only` CoA (`Service-Type = Authorize-Only`), `AuthorizeOnlyStore` mints a cryptographically random, single-use `State` token with a bounded TTL (`issueAuthorizeOnlyState`). When the NAS responds with an `Access-Request` carrying `Service-Type = Authorize-Only` and that `State`, `validateAuthorizeOnlyRequest` verifies `Message-Authenticator` (on RADIUS/1.0) and consumes the `State` token atomically — preventing unauthorized `Authorize-Only` bypasses.
+When Airdash originates an `Authorize-Only` CoA (`Service-Type = Authorize-Only`), `AuthorizeOnlyStore` mints a cryptographically random, single-use `State` token with a bounded TTL (`issueAuthorizeOnlyState`). When the NAS responds with an `Access-Request` carrying `Service-Type = Authorize-Only` and that `State`, `validateAuthorizeOnlyRequest` verifies `Message-Authenticator` (on RADIUS/1.0) and consumes the `State` token atomically — preventing unauthorised `Authorize-Only` bypasses.
 
 On inbound `CoA-Request` / `Disconnect-Request` listeners (`role: coa` or `radsec`), Airdash also enforces **RFC 5176 §2.3 `Event-Timestamp` replay windows** (`security.coa_replay_window_seconds`, default `300` seconds).
 
 ## 3. RFC 8559 Dynamic Authorization Proxying (`dyn_auth_proxy`)
 
-In multi-tier AAA topologies, a central policy engine sends `CoA-Request` / `Disconnect-Request` packets to an edge proxy, which must route each packet to the correct downstream NAS. **RFC 8559** standardizes this routing using NAS identification attributes.
+In multi-tier AAA topologies, a central policy engine sends `CoA-Request` / `Disconnect-Request` packets to an edge proxy, which must route each packet to the correct downstream NAS. **RFC 8559** standardises this routing using NAS identification attributes.
 
 Configure `action: { type: dyn_auth_proxy }`:
 
@@ -88,7 +88,7 @@ routes:
     action:
       type: dyn_auth_proxy
       nas_targets:
-        "1campus.example:wlc-01": nas-wlc-01
+        "1campus.example.com:wlc-01": nas-wlc-01
         "10.20.1.10": nas-wlc-01
         "2001:db8:10::10": nas-wlc-02
       default_target: nas-fallback
@@ -108,7 +108,7 @@ Classic RFC 5176 CoA requires opening a *separate* inbound UDP port (`3799`) bac
 
 **`draft-ietf-radext-reverse-coa-08` (Reverse CoA)** solves this by sending `CoA-Request` and `Disconnect-Request` packets **backwards over the existing peer-initiated RadSec TLS connection**:
 
-![Comparison diagram showing classic RFC 5176 UDP/3799 CoA blocked by a NAT firewall versus Reverse CoA traveling backwards through an existing RadSec TLS tunnel](../images/reverse-coa-vs-classic.svg)
+![Comparison diagram showing classic RFC 5176 UDP/3799 CoA blocked by a NAT firewall versus Reverse CoA travelling backwards through an existing RadSec TLS tunnel](../images/reverse-coa-vs-classic.svg)
 
 <details>
 <summary>Text description of the classic CoA vs. Reverse CoA diagram</summary>
@@ -131,7 +131,7 @@ clients:
   - id: branch-radsec-nas
     name: NATted Branch Controller
     address: "*"
-    cert_san_dns: ["wlc.branch.example"]
+    cert_san_dns: ["wlc.branch.example.com"]
     reverse_coa: true
 
 routes:

@@ -14,7 +14,7 @@ airdash-server --check-config /etc/airdash/airdash.yaml
 |---|---|---|---|
 | `dictionary` / `dictionaries` | string / list | bundled | Extra FreeRADIUS-style dictionary file(s) to load. |
 | `listeners` | list | `[]` | Inbound UDP, TCP, and RadSec sockets. |
-| `clients` | list | `[]` | Authorized NAS clients (IP/CIDR and/or X.509 certificate matchers). |
+| `clients` | list | `[]` | Authorised NAS clients (IP/CIDR and/or X.509 certificate matchers). |
 | `upstreams` *(alias `targets`)* | list | `[]` | Remote RADIUS/RadSec servers with pooling and health checks. |
 | `backends` | list | `[]` | Local auth/attribute stores (`file`, `rest`, `ldap`/`ldaps`, `postgres`/`postgresql`). |
 | `routes` | list | `[]` | Ordered first-match routing, transform, and action rules. |

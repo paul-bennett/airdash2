@@ -11,7 +11,7 @@ routes:
   - name: corp-auth-fanout
     match:
       packet_codes: [access-request]
-      realm_suffix: corp.example
+      realm_suffix: corp.example.com
     action:
       type: mux
       targets: [billing-udp, partner-radsec]
@@ -56,7 +56,7 @@ When `executeMux` runs for a matched request:
 | **First Response** | `first_response` | **Any** target replies (regardless of accept/reject code). | Active-active read-only lookups where lowest latency wins. |
 | **First Accept** | `first_accept` | **Any** target returns a positive reply (`Access-Accept`, `Access-Challenge`, `Accounting-Response`, `CoA-ACK`, `Disconnect-ACK`). If none accept, returns the first negative reply once all legs finish. | Multi-directory fallback (e.g., check local users and a partner IdP in parallel; accept if either recognizes the user). |
 | **All Accept** | `all_accept` | **Short-circuits immediately** on any negative reply (e.g., `Access-Reject`); otherwise succeeds once **all** targets return positive replies (merging attributes via `attr_merge`). | Dual-factor or dual-policy authorization where both an identity provider and a compliance/device-posture RADIUS server must agree. |
-| **All Ack** | `all_ack` | **All** targets return positive replies; if any fail, returns the first negative reply once all legs finish. | Synchronized accounting replication or `CoA-Request` / `Disconnect-Request` fan-out across multiple enforcement points. |
+| **All Ack** | `all_ack` | **All** targets return positive replies; if any fail, returns the first negative reply once all legs finish. | Synchronised accounting replication or `CoA-Request` / `Disconnect-Request` fan-out across multiple enforcement points. |
 | **Quorum** | `{ type: quorum, quorum: 2 }` | At least *K* targets return positive replies (merging attributes from those *K* replies via `attr_merge`). If quorum cannot be reached, returns a negative reply once all legs finish. | High-assurance 2-of-3 consensus across independent AAA clusters. |
 
 ### Example: Accounting Shadow Multiplexing & CoA Fan-Out
@@ -137,7 +137,7 @@ routes:
 ### Strategies
 
 1. **`consistent_hash`** *(default; alias `consistent-hash`)*:
-   Hashes the first present attribute from `hash_attrs` (defaulting to `["User-Name", "Calling-Station-Id", "NAS-IP-Address"]`) to rank `targets:` deterministically. Every packet for the same user or device lands on the same upstream, maximizing backend cache locality and keeping accounting sessions aligned with auth servers. When an upstream goes `Dead`, only the fraction of keys mapped to that target remaps to the next healthy target.
+   Hashes the first present attribute from `hash_attrs` (defaulting to `["User-Name", "Calling-Station-Id", "NAS-IP-Address"]`) to rank `targets:` deterministically. Every packet for the same user or device lands on the same upstream, maximising backend cache locality and keeping accounting sessions aligned with auth servers. When an upstream goes `Dead`, only the fraction of keys mapped to that target remaps to the next healthy target.
 2. **`weighted`**:
    Distributes requests proportionally according to `weights:` (positive integers; targets omitted from `weights` default to weight `1`):
    ```yaml

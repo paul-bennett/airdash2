@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 338" role="img" aria-labelledby="title desc">
   <title id="title">Classic RFC 5176 CoA vs. Reverse CoA over RadSec</title>
-  <desc id="desc">Comparison showing classic UDP/3799 CoA blocked by NAT and firewalls versus Reverse CoA traveling backwards over an existing peer-initiated RadSec TLS tunnel.</desc>
+  <desc id="desc">Comparison showing classic UDP/3799 CoA blocked by NAT and firewalls versus Reverse CoA travelling backwards over an existing peer-initiated RadSec TLS tunnel.</desc>
   <defs>
     <style>
       .bg { fill: #0f172a; stroke: #334155; stroke-width: 1.5; }

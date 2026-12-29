@@ -4,7 +4,7 @@ Authentication packets are ephemeral: if an `Access-Request` times out, the user
 
 Airdash includes a **zero-dependency, crash-safe, disk-backed accounting Write-Ahead Log (WAL)** (`Airdash.Accounting.Detail`) with automatic background store-and-forward replay and RFC 2866 §4.1 `Acct-Delay-Time` recalculation.
 
-> **Kestrel University Capstone — Stage 5:** In Part V (Chapters 13–14), Kestrel University protects its billing pipeline (`book/examples/05-accounting-wal-coa.yaml`) with `detail_wal` + `acct_spool` targeting `kestrel-acct-billing`, turns on live `sessions`, proxies campus CoA via RFC 8559, and enables Reverse CoA for its NATted marine research station (`kestrel-branch-radsec`).
+> **Thistle University Capstone — Stage 5:** In Part V (Chapters 13–14), Thistle University protects its billing pipeline (`book/examples/05-accounting-wal-coa.yaml`) with `detail_wal` + `acct_spool` targeting `thistle-acct-billing`, turns on live `sessions`, proxies campus CoA via RFC 8559, and enables Reverse CoA for its NATted Highland field station (`thistle-branch-radsec`).
 
 ## 1. RFC 2866 Accounting Flow & `acct_spool` Modes
 

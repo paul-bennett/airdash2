@@ -8,7 +8,7 @@ Before Airdash can match a route, filter an attribute, or fan out a request, it 
 
 This chapter walks through each block in detail, showing how the wire-level mechanics work under the hood and how to tune them safely for production.
 
-> **Kestrel University Capstone — Stage 2:** Across Part II (Chapters 4–6), Kestrel University grows from a local laptop test into a campus proxy (`book/examples/02-proxy-mux.yaml`) serving `kestrel-wlc-01` (`10.20.0.0/16`) and `kestrel-vpn-01` (`10.30.0.0/24`), load-balancing across `kestrel-idp-1` and `kestrel-idp-2`, and shadowing accounting to `kestrel-analytics-tcp`.
+> **Thistle University Capstone — Stage 2:** Across Part II (Chapters 4–6), Thistle University grows from a local laptop test into a campus proxy (`book/examples/02-proxy-mux.yaml`) serving `thistle-wlc-01` (`10.20.0.0/16`) and `thistle-vpn-01` (`10.30.0.0/24`), load-balancing across `thistle-idp-1` and `thistle-idp-2`, and shadowing accounting to `thistle-analytics-tcp`.
 
 ## 1. Listeners: Roles, Transports & Dual-Stack IPv6
 
@@ -84,7 +84,7 @@ On `tcp` and `radsec` listeners, **RFC 7930** allows larger packets (useful for 
 
 Operating systems differ in how a `::` bind behaves: Linux defaults to dual-stack (accepting IPv4-mapped IPv6 addresses), while BSDs often default to IPv6-only. Airdash exposes the `IPV6_V6ONLY` socket option directly via `ipv6_only`:
 
-- **Omitted (`null`)** — Uses the operating system's default behavior.
+- **Omitted (`null`)** — Uses the operating system's default behaviour.
 - **`ipv6_only: true`** — Enforces `IPV6_V6ONLY` on an IPv6 bind (`::`), letting you run separate `0.0.0.0` and `::` listeners on the exact same port with distinct telemetry labels or policies.
 - **`ipv6_only: false`** — Explicitly requests a single dual-stack socket on `::` that accepts both IPv6 and IPv4 clients.
 
@@ -113,8 +113,8 @@ clients:
     name: National Roaming Proxy
     address: "*"
     cert_san_dns:
-      - proxy1.roaming.example
-      - proxy2.roaming.example
+      - proxy1.roaming.example.com
+      - proxy2.roaming.example.com
     reverse_coa: true
 ```
 
@@ -163,7 +163,7 @@ An upstream entry defines a remote RADIUS server that routes can forward, load-b
 ```yaml
 upstreams:
   - id: idp-primary
-    host: idp-primary.corp.example
+    host: idp-primary.corp.example.com
     port: 1812
     transport: udp
     secret_env: IDP_PRIMARY_SECRET
@@ -181,7 +181,7 @@ upstreams:
       circuit_open_ms: 10000
 
   - id: partner-radsec
-    host: radsec.partner.example
+    host: radsec.partner.example.com
     port: 2083
     transport: radsec
     # secret omitted -> defaults to "radsec" per RFC 6614 §3.4.3
@@ -266,7 +266,7 @@ Even with a 5-second active probe interval, a sudden upstream crash can hit thou
 
 Operators can also gracefully take an upstream out of service without editing YAML using the Admin API / `airdash-ctl` (`drainTarget` / `undrainTarget`, covered in Chapter 15). When you reload configuration (`SIGHUP` or Admin API), `syncHealthTracker` reconciles probe workers cleanly and **preserves administrative drain state** for surviving upstreams.
 
-With listeners, clients, and healthy upstream pools in place, the next step is deciding what happens to each packet once it arrives. Chapter 5 covers declarative route matching, attribute transforms, NAI normalization, and trust-boundary filtering.
+With listeners, clients, and healthy upstream pools in place, the next step is deciding what happens to each packet once it arrives. Chapter 5 covers declarative route matching, attribute transforms, NAI normalisation, and trust-boundary filtering.
 
 ## Key Source References
 

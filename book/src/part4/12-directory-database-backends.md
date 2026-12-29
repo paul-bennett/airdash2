@@ -32,7 +32,7 @@ The referenced YAML/JSON file maps usernames to either `password` (cleartext) or
 
 ```yaml
 users:
-  alice@campus.example:
+  alice@campus.example.com:
     password_hash: "$argon2id$v=19$m=65536,t=3,p=1$..."
     reply_attrs:
       Filter-Id: "staff-vlan-100"
@@ -47,7 +47,7 @@ Connects Airdash to modern identity providers, SaaS APIs, or custom internal mic
 backends:
   - id: idp-api
     type: rest
-    base_url: https://identity.corp.example/radius
+    base_url: https://identity.corp.example.com/radius
     timeout_ms: 2000
     headers:
       Authorization: "Bearer ${IDP_API_TOKEN}"
@@ -66,7 +66,7 @@ backends:
 backends:
   - id: corp-ldap
     type: ldaps
-    host: ldaps.corp.example
+    host: ldaps.corp.example.com
     port: 636
     use_tls: true
     bind_dn: cn=airdash-svc,ou=services,dc=corp,dc=example
@@ -102,7 +102,7 @@ Untrusted RADIUS `User-Name` values can contain characters like `*`, `(`, `)`, `
 backends:
   - id: subscriber-pg
     type: postgres
-    host: pg-primary.corp.example
+    host: pg-primary.corp.example.com
     port: 5432
     database: radius_prod
     user: airdash
