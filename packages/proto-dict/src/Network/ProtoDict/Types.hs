@@ -106,7 +106,7 @@ data AttrFlags = AttrFlags
   , flagConcat :: !Bool
   -- ^ Whether multiple occurrences should be concatenated as a single value (@concat@).
   , flagVirtual :: !Bool
-  -- ^ Whether the attribute is internal/virtual and never serialized on the wire (@virtual@).
+  -- ^ Whether the attribute is internal/virtual and never serialised on the wire (@virtual@).
   , flagArray :: !Bool
   -- ^ Whether the value encodes a packed homogeneous array (@array@).
   }

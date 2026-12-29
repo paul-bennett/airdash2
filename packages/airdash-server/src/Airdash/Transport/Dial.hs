@@ -1,6 +1,6 @@
 -- |
 -- Module      : Airdash.Transport.Dial
--- Description : Re-export of Airdash.Common.Dial (RFC 8305 Happy Eyeballs dialing)
+-- Description : Re-export of Airdash.Common.Dial (RFC 8305 Happy Eyeballs dialling)
 -- Copyright   : (c) Paul Bennett
 -- License     : Apache-2.0
 --

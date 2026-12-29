@@ -6,7 +6,7 @@
 -- Copyright   : (c) Paul Bennett
 -- License     : Apache-2.0
 --
--- Serializes OpenTelemetry span, metric, and log batches into OTLP/HTTP JSON
+-- Serialises OpenTelemetry span, metric, and log batches into OTLP/HTTP JSON
 -- payloads (@ExportTraceServiceRequest@, @ExportMetricsServiceRequest@,
 -- @ExportLogsServiceRequest@) and posts them to an OTLP collector endpoint.
 module Airdash.Telemetry.OTLP

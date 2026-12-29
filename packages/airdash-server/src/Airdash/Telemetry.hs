@@ -29,6 +29,7 @@ module Airdash.Telemetry
   , emitLog
   , startRootSpanContext
   , startChildSpanContext
+  , telemetryPiiSanitiser
   , telemetryPiiSanitizer
   ) where
 
@@ -129,7 +130,7 @@ newNoopTelemetry = do
       , thNoop = True
       }
 
--- | Initialize a 't:TelemetryHandle' from a 't:TelemetryConfig', starting the
+-- | Initialise a 't:TelemetryHandle' from a 't:TelemetryConfig', starting the
 -- background flusher and optional Prometheus @/metrics@ HTTP listener when
 -- enabled.
 startTelemetry :: TelemetryConfig -> IO TelemetryHandle
@@ -363,9 +364,13 @@ startChildSpanContext parent = do
   sid <- newSpanId
   pure parent {scSpanId = sid}
 
--- | Return the active PII sanitizer function configured on this 't:TelemetryHandle'.
+-- | Return the active PII sanitiser function configured on this 't:TelemetryHandle'.
+telemetryPiiSanitiser :: TelemetryHandle -> Text -> Text
+telemetryPiiSanitiser th = sanitisePii (telPiiMode (thConfig th)) (telPiiHashKey (thConfig th))
+
+-- | US-spelling alias for 'telemetryPiiSanitiser'.
 telemetryPiiSanitizer :: TelemetryHandle -> Text -> Text
-telemetryPiiSanitizer th = sanitizePii (telPiiMode (thConfig th)) (telPiiHashKey (thConfig th))
+telemetryPiiSanitizer = telemetryPiiSanitiser
 
 -- | Execute an action inside an OpenTelemetry span.
 -- Supports always-sample-on-error and never blocks the RADIUS hot path.
@@ -393,7 +398,7 @@ withSpan th mParent name kind initAttrs action
           piiKey = telPiiHashKey (thConfig th)
           emitSpan status = do
             endNs <- currentEpochNanos
-            finalAttrs <- sanitizeTelemetryAttrs piiMode piiKey <$> readTVarIO attrsVar
+            finalAttrs <- sanitiseTelemetryAttrs piiMode piiKey <$> readTVarIO attrsVar
             let sp =
                   Span
                     { spanTraceId = scTraceId ctx
@@ -465,7 +470,7 @@ emitLog th mCtx lvl body attrs
               { lrTimestampNanos = ts
               , lrLevel = lvl
               , lrBody = body
-              , lrAttributes = sanitizeTelemetryAttrs piiMode piiKey attrs
+              , lrAttributes = sanitiseTelemetryAttrs piiMode piiKey attrs
               , lrTraceId = scTraceId <$> mCtx
               , lrSpanId = scSpanId <$> mCtx
               }

@@ -6,13 +6,14 @@
 -- Copyright   : (c) Paul Bennett
 -- License     : Apache-2.0
 --
--- Centralizes RFC 9325 strong cipher suites, TLS version selection, system and
--- custom CA store loading, PEM client credential loading, ALPN normalization,
+-- Centralises RFC 9325 strong cipher suites, TLS version selection, system and
+-- custom CA store loading, PEM client credential loading, ALPN normalisation,
 -- and baseline client 'TLS.ClientParams' construction for @airdash@,
 -- @airdash-client@, and @airdash-ctl@.
 module Airdash.Common.Tls
   ( rfc9325Ciphers
   , supportedTlsVersionsFor
+  , normaliseAlpnProtocols
   , normalizeAlpnProtocols
   , loadSystemCaStore
   , loadOptionalCaStore
@@ -48,8 +49,12 @@ supportedTlsVersionsFor TlsMin13 = [TLS.TLS13]
 
 -- | Strip whitespace and drop empty entries when converting ALPN protocol names
 -- to wire-format 'ByteString' identifiers.
+normaliseAlpnProtocols :: [Text] -> [ByteString]
+normaliseAlpnProtocols = filter (not . BS.null) . map (TE.encodeUtf8 . T.strip)
+
+-- | US-spelling alias for 'normaliseAlpnProtocols'.
 normalizeAlpnProtocols :: [Text] -> [ByteString]
-normalizeAlpnProtocols = filter (not . BS.null) . map (TE.encodeUtf8 . T.strip)
+normalizeAlpnProtocols = normaliseAlpnProtocols
 
 -- | Best-effort loader for the host OS CA certificate bundle (checking
 -- @SSL_CERT_FILE@ followed by standard Linux\/BSD\/macOS PEM paths).
@@ -106,7 +111,7 @@ buildBasicClientTlsParams ::
   IO (Either Text (TLS.ClientParams, Bool, [ByteString]))
 buildBasicClientTlsParams host port mCfg = do
   let cfg = fromMaybe (defaultTlsConfig {tlsRequireClientCert = False}) mCfg
-      alpnList = normalizeAlpnProtocols (tlsAlpnProtocols cfg)
+      alpnList = normaliseAlpnProtocols (tlsAlpnProtocols cfg)
       sniHost = fromMaybe host (tlsServerName cfg)
       effMinVer =
         if alpnList == ["radius/1.1"]

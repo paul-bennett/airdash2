@@ -195,8 +195,8 @@ newtype UserFileDoc = UserFileDoc
 instance FromJSON UserFileDoc where
   parseJSON = withObject "UserFileDoc" $ \o -> do
     rawMap <- o .: "users"
-    let normalized = Map.mapWithKey (\k rec -> if T.null (urUsername rec) then rec {urUsername = k} else rec) rawMap
-    pure (UserFileDoc normalized)
+    let normalised = Map.mapWithKey (\k rec -> if T.null (urUsername rec) then rec {urUsername = k} else rec) rawMap
+    pure (UserFileDoc normalised)
 
 -- | Load a YAML or JSON user database file into an in-memory 't:AuthBackendDriver'.
 newFileAuthBackend :: FilePath -> IO (Either Text AuthBackendDriver)
@@ -259,8 +259,8 @@ maxRestResponseBytes = 65536
 
 -- | Format an exception from 'Network.HTTP.Client' without printing the 'Request'
 -- record or its headers (preventing custom API key / token header leakage into logs).
-sanitizeRestException :: SomeException -> Text
-sanitizeRestException ex =
+sanitiseRestException :: SomeException -> Text
+sanitiseRestException ex =
   case fromException ex of
     Just (HttpExceptionRequest _ content) ->
       case content of
@@ -313,7 +313,7 @@ newRestAuthBackend cfg = do
                 eBody <- readBodyBounded maxRestResponseBytes (responseBody resp)
                 pure (statusCode (responseStatus resp), eBody)
         case eTimed of
-          Left ex -> pure (Left (sanitizeRestException ex))
+          Left ex -> pure (Left (sanitiseRestException ex))
           Right Nothing -> pure (Left "request timed out")
           Right (Just res) -> pure (Right res)
 
@@ -324,7 +324,7 @@ newRestAuthBackend cfg = do
             let encodedUser = percentEncodePathSegment uname
                 url = T.unpack (baseUrl <> "/users/" <> encodedUser)
             eRes <- trySync (parseRequest url) >>= \case
-              Left ex -> pure (Left (sanitizeRestException ex))
+              Left ex -> pure (Left (sanitiseRestException ex))
               Right req0 ->
                 execBounded
                   req0
@@ -371,7 +371,7 @@ newRestAuthBackend cfg = do
           Left outcome -> pure (Right outcome)
           Right payload -> do
             eRes <- trySync (parseRequest url) >>= \case
-              Left ex -> pure (Left (sanitizeRestException ex))
+              Left ex -> pure (Left (sanitiseRestException ex))
               Right req0 ->
                 execBounded
                   req0
@@ -397,7 +397,7 @@ newRestAuthBackend cfg = do
         let url = T.unpack (baseUrl <> "/attrs")
             payload = object ["key" .= key, "params" .= Map.fromList params]
         eRes <- trySync (parseRequest url) >>= \case
-          Left ex -> pure (Left (sanitizeRestException ex))
+          Left ex -> pure (Left (sanitiseRestException ex))
           Right req0 ->
             execBounded
               req0

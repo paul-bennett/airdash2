@@ -23,7 +23,9 @@ module Airdash.Telemetry.Types
   , PiiMode (..)
   , TelemetryConfig (..)
   , defaultTelemetryConfig
+  , sanitisePii
   , sanitizePii
+  , sanitiseTelemetryAttrs
   , sanitizeTelemetryAttrs
   , shouldSample
   , newTraceId
@@ -147,29 +149,37 @@ instance FromJSON PiiMode where
       "redact" -> pure PiiRedact
       other -> fail ("Unknown telemetry pii_mode (expected raw, hash, or redact): " <> T.unpack other)
 
--- | Sanitize a single PII value according to 't:PiiMode' and optional hash key.
-sanitizePii :: PiiMode -> Maybe Text -> Text -> Text
-sanitizePii PiiRaw _ val = val
-sanitizePii PiiRedact _ _ = "[redacted]"
-sanitizePii PiiHash mKey val =
+-- | Sanitise a single PII value according to 't:PiiMode' and optional hash key.
+sanitisePii :: PiiMode -> Maybe Text -> Text -> Text
+sanitisePii PiiRaw _ val = val
+sanitisePii PiiRedact _ _ = "[redacted]"
+sanitisePii PiiHash mKey val =
   let material = maybe val (\k -> k <> ":" <> val) mKey
    in "sha256:" <> T.take 16 (sha256Hex (TE.encodeUtf8 material))
 
--- | Sanitize known PII attribute keys (@radius.user@, @airdash.auth.user@,
+-- | US-spelling alias for 'sanitisePii'.
+sanitizePii :: PiiMode -> Maybe Text -> Text -> Text
+sanitizePii = sanitisePii
+
+-- | Sanitise known PII attribute keys (@radius.user@, @airdash.auth.user@,
 -- @radius.peer@) in a span or log attribute list.
-sanitizeTelemetryAttrs :: PiiMode -> Maybe Text -> [(Text, Text)] -> [(Text, Text)]
-sanitizeTelemetryAttrs PiiRaw _ attrs = attrs
-sanitizeTelemetryAttrs mode mKey attrs =
+sanitiseTelemetryAttrs :: PiiMode -> Maybe Text -> [(Text, Text)] -> [(Text, Text)]
+sanitiseTelemetryAttrs PiiRaw _ attrs = attrs
+sanitiseTelemetryAttrs mode mKey attrs =
   map
     ( \(k, v) ->
         if k `elem` piiAttrKeys
-          then (k, sanitizePii mode mKey v)
+          then (k, sanitisePii mode mKey v)
           else (k, v)
     )
     attrs
   where
     piiAttrKeys :: [Text]
     piiAttrKeys = ["radius.user", "airdash.auth.user", "radius.peer"]
+
+-- | US-spelling alias for 'sanitiseTelemetryAttrs'.
+sanitizeTelemetryAttrs :: PiiMode -> Maybe Text -> [(Text, Text)] -> [(Text, Text)]
+sanitizeTelemetryAttrs = sanitiseTelemetryAttrs
 
 -- | Configuration for OpenTelemetry tracing, metrics, and log export.
 data TelemetryConfig = TelemetryConfig

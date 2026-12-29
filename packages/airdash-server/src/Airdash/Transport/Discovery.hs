@@ -66,8 +66,8 @@ import Network.Radius'.Crypto
   , bridgeRequestTo11
   , bridgeResponseTo10
   , bridgeResponseTo11
-  , finalizeRadius11Response
-  , finalizeRequest
+  , finaliseRadius11Response
+  , finaliseRequest
   , generateRequestAuthenticator
   , hasMessageAuthenticator
   , rekeyRequest
@@ -877,7 +877,7 @@ discoverAndSendRadSec dm dict realm svcs ctx reqPkt = do
                   let finalReq =
                         if hasMessageAuthenticator dict rekeyed
                           then rekeyed
-                          else finalizeRequest dict upSec True rekeyed
+                          else finaliseRequest dict upSec True rekeyed
                   atomically (writeTVar sentAuthVar (pktAuthenticator finalReq))
                   pure finalReq
         )
@@ -900,7 +900,7 @@ discoverAndSendRadSec dm dict realm svcs ctx reqPkt = do
           if not authOk || not maOk
             then pure (Left "Dynamic RadSec peer returned invalid authenticator or Message-Authenticator")
             else case (outVer, inVer) of
-              (Radius11, Radius11) -> pure (Right (finalizeRadius11Response dict clientReqAuth upResp))
+              (Radius11, Radius11) -> pure (Right (finaliseRadius11Response dict clientReqAuth upResp))
               (Radius11, Radius10) ->
                 either (Left . T.pack . show) Right <$> bridgeResponseTo10 dict clientSec (pktId reqPkt) clientReqAuth True upResp
               (Radius10, Radius11) ->

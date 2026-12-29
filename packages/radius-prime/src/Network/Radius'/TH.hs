@@ -95,7 +95,7 @@ defaultCodegenOptions =
 generateDictionaryBindings :: FilePath -> Q [Dec]
 generateDictionaryBindings = generateDictionaryBindingsWith defaultCodegenOptions
 
--- | Like 'generateDictionaryBindings', parameterized by custom 't:CodegenOptions'.
+-- | Like 'generateDictionaryBindings', parameterised by custom 't:CodegenOptions'.
 generateDictionaryBindingsWith :: CodegenOptions -> FilePath -> Q [Dec]
 generateDictionaryBindingsWith opts entryPath = do
   res <- runIO (loadDictionaryWithPaths (cgSearchPaths opts) entryPath)

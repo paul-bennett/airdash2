@@ -24,6 +24,7 @@ module Airdash.Telemetry.Prometheus
   , observePrometheusMetric
   , snapshotPrometheusRegistry
   , renderPrometheusMetrics
+  , sanitisePrometheusName
   , sanitizePrometheusName
   , packetCodeMetricLabel
   , parseListenHostPort
@@ -121,11 +122,11 @@ newPrometheusRegistryWithMaxSeries maxSeries =
   PrometheusRegistry maxSeries <$> newTVarIO emptySnapshot
 
 -- | Aggregate a single OpenTelemetry 't:MetricPoint' into the 't:PrometheusRegistry'.
--- Deduplicates sanitized label keys and enforces the registry's max-series cap.
+-- Deduplicates sanitised label keys and enforces the registry's max-series cap.
 observePrometheusMetric :: PrometheusRegistry -> MetricPoint -> IO ()
 observePrometheusMetric (PrometheusRegistry maxSeries var) mp =
-  let normName = sanitizePrometheusName (mpName mp)
-      canonLabels = Map.toAscList (Map.fromList [(sanitizeLabelName k, v) | (k, v) <- mpAttributes mp])
+  let normName = sanitisePrometheusName (mpName mp)
+      canonLabels = Map.toAscList (Map.fromList [(sanitiseLabelName k, v) | (k, v) <- mpAttributes mp])
       seriesKey = (normName, canonLabels)
       val = mpValue mp
    in atomically $
@@ -167,10 +168,10 @@ observePrometheusMetric (PrometheusRegistry maxSeries var) mp =
 snapshotPrometheusRegistry :: PrometheusRegistry -> IO PrometheusSnapshot
 snapshotPrometheusRegistry (PrometheusRegistry _ var) = readTVarIO var
 
--- | Normalize an OpenTelemetry metric name (e.g. @airdash.packets.received@) to a
+-- | Normalise an OpenTelemetry metric name (e.g. @airdash.packets.received@) to a
 -- valid Prometheus metric identifier (@airdash_packets_received@).
-sanitizePrometheusName :: Text -> Text
-sanitizePrometheusName raw =
+sanitisePrometheusName :: Text -> Text
+sanitisePrometheusName raw =
   let replaced = T.map (\c -> if isValidMetricChar c then c else '_') raw
    in case T.uncons replaced of
         Nothing -> "airdash_unnamed"
@@ -180,8 +181,12 @@ sanitizePrometheusName raw =
   where
     isValidMetricChar c = (isAscii c && isAlphaNum c) || c == '_' || c == ':'
 
-sanitizeLabelName :: Text -> Text
-sanitizeLabelName raw =
+-- | US-spelling alias for 'sanitisePrometheusName'.
+sanitizePrometheusName :: Text -> Text
+sanitizePrometheusName = sanitisePrometheusName
+
+sanitiseLabelName :: Text -> Text
+sanitiseLabelName raw =
   let replaced = T.map (\c -> if (isAscii c && isAlphaNum c) || c == '_' then c else '_') raw
    in case T.uncons replaced of
         Nothing -> "_label"

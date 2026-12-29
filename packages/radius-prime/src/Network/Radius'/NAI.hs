@@ -2,17 +2,18 @@
 
 -- |
 -- Module      : Network.Radius'.NAI
--- Description : RFC 7542 Network Access Identifier parser, normalizer, and formatter
+-- Description : RFC 7542 Network Access Identifier parser, normaliser, and formatter
 -- Copyright   : (c) Paul Bennett
 -- License     : Apache-2.0
 --
--- Pure parser, canonicalizer, and proxy routing helper for RFC 7542 Network
+-- Pure parser, canonicaliser, and proxy routing helper for RFC 7542 Network
 -- Access Identifiers, including privacy NAIs (@\@realm@), bare usernames, and
 -- single- or multi-hop @!@-decorated roaming NAIs.
 module Network.Radius'.NAI
   ( NAI (..)
   , NAIError (..)
   , parseNai
+  , normaliseNai
   , normalizeNai
   , formatNai
   , naiRoutingRealm
@@ -186,13 +187,17 @@ validLabel lbl =
             && c /= '\xFF0E' -- Fullwidth full stop
             && c /= '\xFF61' -- Halfwidth ideographic full stop
 
--- | Normalize an NAI per RFC 7542 §2.4 (lowercasing ASCII realm labels while preserving username case).
-normalizeNai :: NAI -> NAI
-normalizeNai nai =
+-- | Normalise an NAI per RFC 7542 §2.4 (lowercasing ASCII realm labels while preserving username case).
+normaliseNai :: NAI -> NAI
+normaliseNai nai =
   let home' = lowerAsciiRealm <$> naiHomeRealm nai
       visited' = map lowerAsciiRealm (naiVisitedRealms nai)
       n' = nai {naiHomeRealm = home', naiVisitedRealms = visited'}
    in n' {naiRaw = formatNai n'}
+
+-- | US-spelling alias for 'normaliseNai'.
+normalizeNai :: NAI -> NAI
+normalizeNai = normaliseNai
 
 lowerAsciiRealm :: Text -> Text
 lowerAsciiRealm = T.map (\c -> if isAscii c then toLower c else c)

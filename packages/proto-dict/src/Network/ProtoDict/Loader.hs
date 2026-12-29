@@ -71,7 +71,7 @@ loadDictionaryWithPaths = loadDictionaryWithOptions defaultLoadOptions
 
 -- | Load and compile a dictionary with explicit 't:LoadOptions' and allowed
 -- search directories. All @$INCLUDE@ / @$INCLUDE-@ directives are confined to
--- the canonicalized directory of the entry file plus any existing @searchPaths@.
+-- the canonicalised directory of the entry file plus any existing @searchPaths@.
 loadDictionaryWithOptions :: LoadOptions -> [FilePath] -> FilePath -> IO (Either DictError LoadedDictionary)
 loadDictionaryWithOptions opts searchPaths entryPath = do
   res <- resolveEntryPath searchPaths entryPath
@@ -79,7 +79,7 @@ loadDictionaryWithOptions opts searchPaths entryPath = do
     Left err -> pure (Left err)
     Right canonEntry -> do
       let entryRoot = takeDirectory canonEntry
-      canonSearchDirs <- canonicalizeSearchDirs searchPaths
+      canonSearchDirs <- canonicaliseSearchDirs searchPaths
       let allowedRoots = dedupOrder (entryRoot : canonSearchDirs)
       loaded <- loadRec opts allowedRoots canonSearchDirs [canonEntry] 0 [] [] canonEntry
       case loaded of
@@ -109,11 +109,11 @@ dedupOrder = go Set.empty
       | Set.member x seen = go seen xs
       | otherwise = x : go (Set.insert x seen) xs
 
-canonicalizeSearchDirs :: [FilePath] -> IO [FilePath]
-canonicalizeSearchDirs [] = pure []
-canonicalizeSearchDirs (d : ds) = do
+canonicaliseSearchDirs :: [FilePath] -> IO [FilePath]
+canonicaliseSearchDirs [] = pure []
+canonicaliseSearchDirs (d : ds) = do
   eExists <- try @IOException (doesDirectoryExist d)
-  rest <- canonicalizeSearchDirs ds
+  rest <- canonicaliseSearchDirs ds
   case eExists of
     Right True -> do
       eCanon <- try @IOException (canonicalizePath d)

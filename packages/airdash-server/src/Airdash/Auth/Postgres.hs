@@ -13,7 +13,7 @@
 --   * @AuthenticationOk@, @AuthenticationCleartextPassword@,
 --     @AuthenticationMD5Password@, and @AuthenticationSASL@
 --     (@SCRAM-SHA-256@, RFC 5802 \/ RFC 7677).
---   * Parameterized Extended Query Protocol (@Parse@ \/ @Bind@ \/ @Execute@ \/
+--   * Parameterised Extended Query Protocol (@Parse@ \/ @Bind@ \/ @Execute@ \/
 --     @Sync@) with @$1@ parameter binding (immune to SQL injection).
 module Airdash.Auth.Postgres
   ( -- * Configuration & Driver
@@ -75,10 +75,10 @@ data PostgresBackendConfig = PostgresBackendConfig
   , pbcPassword :: !(Maybe Text)
   , pbcTls :: !(Maybe TlsConfig)
   , pbcLookupQuery :: !Text
-  -- ^ Parameterized SQL query with @$1@ = username. Column 1 = password hash
+  -- ^ Parameterised SQL query with @$1@ = username. Column 1 = password hash
   -- (or cleartext), optional column 2 = RADIUS attr name, column 3 = attr value.
   , pbcAttrsQuery :: !(Maybe Text)
-  -- ^ Optional parameterized SQL query with @$1@ = username returning @(attr_name, attr_value)@ rows.
+  -- ^ Optional parameterised SQL query with @$1@ = username returning @(attr_name, attr_value)@ rows.
   , pbcTimeoutMs :: !Int
   }
   deriving stock (Eq)
@@ -258,7 +258,7 @@ scramSha256ClientFinal password clientFirstBare serverFirstMsg = do
       expectedServerSigB64 = convertToBase Base64 serverSignature
   Right (clientFinalMsg, expectedServerSigB64)
 
--- | Encode a parameterized Extended Query sequence (@Parse@ + @Bind@ + @Execute@ + @Sync@).
+-- | Encode a parameterised Extended Query sequence (@Parse@ + @Bind@ + @Execute@ + @Sync@).
 encodePgExtendedQuery :: Text -> [Text] -> ByteString
 encodePgExtendedQuery sql params =
   let parseBody = "\0" <> TE.encodeUtf8 sql <> "\0" <> be16 0

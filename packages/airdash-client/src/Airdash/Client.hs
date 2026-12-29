@@ -100,7 +100,7 @@ defaultPortFor _ DisconnectRequest = 3799
 defaultPortFor _ _ = 1812
 
 -- | Return @True@ if the response 'PacketCode' represents a positive
--- acknowledgment ('AccessAccept', 'AccountingResponse', 'DisconnectAck', or 'CoAAck').
+-- acknowledgement ('AccessAccept', 'AccountingResponse', 'DisconnectAck', or 'CoAAck').
 isPositiveResponse :: PacketCode -> Bool
 isPositiveResponse AccessAccept = True
 isPositiveResponse AccountingResponse = True
@@ -302,7 +302,7 @@ unquoteValue t
        in go (ch : acc) cs
     go acc (c : cs) = go (c : acc) cs
 
--- | Purely construct and finalize a signed RADIUS request packet from dictionary-resolved
+-- | Purely construct and finalise a signed RADIUS request packet from dictionary-resolved
 -- @(AttributeName, ValueText)@ pairs under the RFC 2865 4,096-octet maximum.
 -- Automatically encrypts @encrypt=1/2/3@ attributes (e.g., @User-Password@,
 -- @Tunnel-Password@, @MS-MPPE-*@) and supports cleartext @CHAP-Password@
@@ -341,7 +341,7 @@ buildClientRequestWithMaxLen maxLen dict secret code pid reqAuth forceMa rawPair
   if estLen > effMax
     then Left ("Crafted RADIUS packet exceeds " <> T.pack (show effMax) <> "-byte maximum (" <> T.pack (show estLen) <> " bytes)")
     else
-      let finalPkt = finalizeRequest dict secret needMa pktWithAvps
+      let finalPkt = finaliseRequest dict secret needMa pktWithAvps
        in case encodePacketWithMaxLen effMax finalPkt of
             Left (CodecPacketTooLong wireLen) ->
               Left ("Crafted RADIUS packet exceeds " <> T.pack (show effMax) <> "-byte maximum (" <> T.pack (show wireLen) <> " bytes)")
@@ -575,7 +575,7 @@ sendUdpClient dict target policy reqPkt0 forceMa onAttempt =
                         let elapsedSec = max 1 (elapsedMs `div` 1000)
                             nextId = pktId reqPkt0 + fromIntegral (attempt - 1)
                             updated = applyAcctDelayTime dict (fromIntegral elapsedSec) (reqPkt0 {pktId = nextId})
-                         in finalizeRequest dict (ctSecret target) needMa updated
+                         in finaliseRequest dict (ctSecret target) needMa updated
                       else reqPkt0
                   wire = encodePacket sentPkt
               eSend <- trySync (SB.sendAll sock wire)

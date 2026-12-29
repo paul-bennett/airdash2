@@ -8,7 +8,7 @@
 --
 -- Manages the live set of pooled upstream RADIUS transports across UDP, TCP
 -- (RFC 6613), and RadSec (RFC 6614), supporting atomic configuration
--- synchronization and zero-downtime RadSec TLS certificate rotation.
+-- synchronisation and zero-downtime RadSec TLS certificate rotation.
 module Airdash.Transport
   ( UpstreamPool (..)
   , UpstreamPoolManager
@@ -66,11 +66,11 @@ data UpstreamPoolManager = UpstreamPoolManager
   , upmLock :: !(MVar ())
   }
 
--- | Initialize an 't:UpstreamPoolManager' for the given list of upstream definitions.
+-- | Initialise an 't:UpstreamPoolManager' for the given list of upstream definitions.
 newUpstreamPoolManager :: [UpstreamDef] -> IO UpstreamPoolManager
 newUpstreamPoolManager = newUpstreamPoolManagerWithDropHook (\_ _ -> pure ())
 
--- | Initialize an 't:UpstreamPoolManager' invoking @onDrop targetId reason@ whenever
+-- | Initialise an 't:UpstreamPoolManager' invoking @onDrop targetId reason@ whenever
 -- an upstream pool reader drops an unsolicited/late (@"unmatched_id"@) or
 -- undecodable (@"malformed"@) reply.
 newUpstreamPoolManagerWithDropHook :: (TargetId -> Text -> IO ()) -> [UpstreamDef] -> IO UpstreamPoolManager
@@ -169,7 +169,7 @@ closeUpstreamPoolManager mgr =
 syncUpstreamPools :: UpstreamPoolManager -> [UpstreamDef] -> IO ()
 syncUpstreamPools mgr newDefs = syncUpstreamPoolsWithTls mgr newDefs Map.empty
 
--- | Synchronize upstream pools with a reloaded configuration and freshly built
+-- | Synchronise upstream pools with a reloaded configuration and freshly built
 -- RadSec 't:RadSecClientContext' values. For existing RadSec upstreams at the same endpoint,
 -- swaps their 'TVar' in place and gracefully retires existing
 -- slots so new connections immediately present rotated client certificates,
@@ -272,7 +272,7 @@ sendToUpstreamVersioned mgr tid timeoutMs buildPkt = do
 -- | Send a request to an upstream using an RFC 5080 'RetransmitPolicy',
 -- authenticating each candidate reply against the upstream's shared secret before resolving.
 -- On UDP, preserves the exact 'PacketId' and @Authenticator@ across retransmits
--- on the same socket slot so upstream RFC 5080 dedup caches recognize retries.
+-- on the same socket slot so upstream RFC 5080 dedup caches recognise retries.
 -- Returns @(responsePacket, retransmitCount)@.
 sendToUpstreamWithRetransmit ::
   UpstreamPoolManager ->

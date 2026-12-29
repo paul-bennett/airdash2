@@ -105,7 +105,7 @@ renderCtlCommandList =
     , "  raw           Send an authenticated raw HTTP request to the Admin API"
     , ""
     , "Run 'airdash-ctl <command> --help' or 'airdash-ctl help <command>' for detailed"
-    , "usage, behavior, and option descriptions."
+    , "usage, behaviour, and option descriptions."
     , "Run 'airdash-ctl --help' for global connection, auth, and TLS/mTLS options."
     ]
 

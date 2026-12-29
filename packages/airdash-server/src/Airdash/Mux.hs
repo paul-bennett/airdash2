@@ -28,6 +28,7 @@ module Airdash.Mux
   , executeMux
   , runPolicyIO
   , runPolicyIOWith
+  , realiseDecision
   , realizeDecision
   , echoInboundProxyState
   , stripOurProxyState
@@ -251,7 +252,7 @@ newMuxRuntime poolMgr health pinCache tel = do
   spoolVar <- newTVarIO (\_ _ -> pure (Left "Durable accounting WAL (detail_wal) is not enabled"))
   filtersVar <- newTVarIO Map.empty
   discoverVar <- newTVarIO (\_ _ _ _ _ -> pure (Left "RFC 7585 dynamic peer discovery (dynamic_discovery) is not enabled"))
-  eapVar <- newTVarIO (\_ _ _ _ -> pure (DecisionReject [RawAvp 18 "Local EAP termination is not initialized"]))
+  eapVar <- newTVarIO (\_ _ _ _ -> pure (DecisionReject [RawAvp 18 "Local EAP termination is not initialised"]))
   pure
     MuxRuntime
       { mrPoolMgr = poolMgr
@@ -269,7 +270,7 @@ newMuxRuntime poolMgr health pinCache tel = do
       , mrEapHandler = eapVar
       }
 
--- | Atomically update the active 't:SecurityConfig' used during response realization and upstream checks.
+-- | Atomically update the active 't:SecurityConfig' used during response realisation and upstream checks.
 setMuxSecurity :: MuxRuntime -> SecurityConfig -> IO ()
 setMuxSecurity mr sc = atomically (writeTVar (mrSecurity mr) sc)
 
@@ -422,9 +423,7 @@ echoInboundProxyState dict req replyAvps =
         then replyAvps
         else replyAvps <> inboundPs
 
--- | Turn a 'PacketDecision' into an optional finalized response 't:Packet' for the NAS,
--- echoing inbound @Proxy-State@ (RFC 2865 §5.33), enforcing configurable @Access-Reject@
--- throttling (RFC 5080 §2.4), and checking the RFC 2865 §3 4096-byte maximum wire size.
+-- | US-spelling alias for 'realiseDecision'.
 realizeDecision ::
   Dictionary ->
   Map TargetId UpstreamDef ->
@@ -434,7 +433,21 @@ realizeDecision ::
   Packet ->
   PacketDecision ->
   IO (Maybe Packet)
-realizeDecision dict upMap mr ctx spanCtx req decision = do
+realizeDecision = realiseDecision
+
+-- | Turn a 'PacketDecision' into an optional finalised response 't:Packet' for the NAS,
+-- echoing inbound @Proxy-State@ (RFC 2865 §5.33), enforcing configurable @Access-Reject@
+-- throttling (RFC 5080 §2.4), and checking the RFC 2865 §3 4096-byte maximum wire size.
+realiseDecision ::
+  Dictionary ->
+  Map TargetId UpstreamDef ->
+  MuxRuntime ->
+  RequestContext ->
+  SpanContext ->
+  Packet ->
+  PacketDecision ->
+  IO (Maybe Packet)
+realiseDecision dict upMap mr ctx spanCtx req decision = do
   secCfg <- readTVarIO (mrSecurity mr)
   let secret = cdSecret (rcClient ctx)
       cidTxt = unClientId (cdId (rcClient ctx))
@@ -465,7 +478,7 @@ realizeDecision dict upMap mr ctx spanCtx req decision = do
             recordCounter (mrTelemetry mr) "airdash.packets.oversized_response" 1 []
             recordCounter (mrTelemetry mr) "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
             pure Nothing
-      safeFinalizeResp code avps =
+      safeFinaliseResp code avps =
         if any (\a -> BS.length (avpValue a) > maxAvpValueLength) avps
           then do
             emitLog (mrTelemetry mr) (Just spanCtx) LogError "Outbound response contains AVP exceeding 253 bytes" []
@@ -479,7 +492,7 @@ realizeDecision dict upMap mr ctx spanCtx req decision = do
                     estLen = 20 + withoutMaLen
                  in if estLen > maxTransportLen
                       then handleOversized estLen
-                      else pure (Just (finalizeRadius11Response dict reqAuth rawPkt))
+                      else pure (Just (finaliseRadius11Response dict reqAuth rawPkt))
               else
                 let rawPkt = Packet code (pktId req) reqAuth avps
                     willNeedMa = needMa || hasEapMessage dict rawPkt || code == ProtocolError || hasMessageAuthenticator dict rawPkt
@@ -487,7 +500,7 @@ realizeDecision dict upMap mr ctx spanCtx req decision = do
                     estLen = 20 + withoutMaLen + (if willNeedMa then 18 else 0)
                  in if estLen > maxTransportLen
                       then handleOversized estLen
-                      else pure (Just (finalizeResponse dict secret reqAuth needMa rawPkt))
+                      else pure (Just (finaliseResponse dict secret reqAuth needMa rawPkt))
   mPkt <-
     case decision of
       DecisionDrop reason -> do
@@ -503,22 +516,22 @@ realizeDecision dict upMap mr ctx spanCtx req decision = do
                 CoARequest -> CoAAck
                 _ -> AccessAccept
             avpsWithPs = echoInboundProxyState dict req avps
-        safeFinalizeResp code avpsWithPs
+        safeFinaliseResp code avpsWithPs
       DecisionReject avps -> do
         case pktCode req of
           DisconnectRequest ->
-            safeFinalizeResp DisconnectNak (echoInboundProxyState dict req avps)
+            safeFinaliseResp DisconnectNak (echoInboundProxyState dict req avps)
           CoARequest ->
-            safeFinalizeResp CoANak (echoInboundProxyState dict req avps)
+            safeFinaliseResp CoANak (echoInboundProxyState dict req avps)
           AccessRequest ->
-            safeFinalizeResp AccessReject (echoInboundProxyState dict req avps)
+            safeFinaliseResp AccessReject (echoInboundProxyState dict req avps)
           _ -> do
             -- Per RFC 2866, Accounting-Request has no reject reply code; drop silently.
             emitLog (mrTelemetry mr) (Just spanCtx) LogDebug ("Suppressed invalid reject reply for " <> reqCodeTxt) []
             recordCounter (mrTelemetry mr) "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "policy_reject")]
             pure Nothing
       DecisionRespond customPkt ->
-        safeFinalizeResp (pktCode customPkt) (echoInboundProxyState dict req (pktAvps customPkt))
+        safeFinaliseResp (pktCode customPkt) (echoInboundProxyState dict req (pktAvps customPkt))
       DecisionMux plan -> do
         eResp <- executeMux mr dict upMap ctx (Just spanCtx) plan
         case eResp of
@@ -621,7 +634,7 @@ executeMux mr dict upMap ctx mSpanCtx plan = do
               _ -> pure ()
           let clientReqAuth = pktAuthenticator (mpRequestPacket plan)
           if rcProtocolVersion ctx == Radius11
-            then pure (Right (finalizeRadius11Response dict clientReqAuth winningPkt))
+            then pure (Right (finaliseRadius11Response dict clientReqAuth winningPkt))
             else do
               secCfg <- readTVarIO (mrSecurity mr)
               let clientSec = cdSecret (rcClient ctx)
@@ -637,7 +650,7 @@ executeMux mr dict upMap ctx mSpanCtx plan = do
                       || (isAccessResp && secRequireMessageAuthenticator secCfg)
                   cleanedAvps = filter (\a -> avpType a /= maCode) (pktAvps winningPkt)
                   finalPkt =
-                    finalizeResponse
+                    finaliseResponse
                       dict
                       clientSec
                       clientReqAuth
@@ -836,7 +849,7 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
                   let addExtraMa = not (hasMessageAuthenticator dict rekeyed) && needOutMa
                       finalReq =
                         if addExtraMa
-                          then finalizeRequest dict upSec True rekeyed
+                          then finaliseRequest dict upSec True rekeyed
                           else rekeyed
                   atomically $ do
                     writeTVar sentAuthVar (pktAuthenticator finalReq)
@@ -898,7 +911,7 @@ sendOneTarget mr dict upMap ctx mParentCtx addProxyState tid reqPkt =
                                 pure fp
                           case (outVer, inVer) of
                             (Radius11, Radius11) ->
-                              pure (Right (finalizeRadius11Response dict clientReqAuth strippedResp, retxCount))
+                              pure (Right (finaliseRadius11Response dict clientReqAuth strippedResp, retxCount))
                             (Radius11, Radius10) -> do
                               let needCliMa =
                                     hasMessageAuthenticator dict reqPkt

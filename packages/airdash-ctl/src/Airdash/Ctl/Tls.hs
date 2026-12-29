@@ -49,7 +49,7 @@ data CtlTlsConfig = CtlTlsConfig
   , ctlKeyFile :: !(Maybe FilePath)
   -- ^ Optional PEM client private key paired with 'ctlCertFile'.
   , ctlServerName :: !(Maybe Text)
-  -- ^ Optional TLS SNI & X.509 hostname override (e.g., @\"localhost\"@ when dialing an IP).
+  -- ^ Optional TLS SNI & X.509 hostname override (e.g., @\"localhost\"@ when dialling an IP).
   , ctlInsecure :: !Bool
   -- ^ When @True@, skip server certificate verification (lab\/self-signed use only).
   , ctlTls13Only :: !Bool

@@ -115,7 +115,7 @@ import Network.ProtoDict.Compile (lookupByName)
 import Network.ProtoDict.Types (AttrDef (..), AttrOid (..), Dictionary)
 import Network.Radius'.Attribute (getAttrByName, getAttrsByName, setAttrByName)
 import Network.Radius'.Crypto
-import Network.Radius'.NAI (naiRoutingRealm, normalizeNai, parseNai)
+import Network.Radius'.NAI (naiRoutingRealm, normaliseNai, parseNai)
 import Network.Radius'.Types
 import Network.Radius'.Wire
   ( decodePacketWithMaxLen
@@ -534,7 +534,7 @@ originateCoaForSession srv kind rec extraAttrs rawTimeoutMs dryRun = do
               pure (mkResult transLabel targetLabel Nothing False Nothing Nothing)
           | useReverseCoa -> do
               eResp <- sendReverseCoa srv cid builtPkt timeoutMs
-              finalizeCoaOutcome dict transLabel targetLabel mkResult eResp
+              finaliseCoaOutcome dict transLabel targetLabel mkResult eResp
           | T.null udpHost -> do
               let errMsg = "Session has no reachable NAS IP/peer host for UDP CoA origination"
               recordCounter (srvTelemetry srv) "airdash.coa.originated" 1 [("kind", coaKindLabel kind), ("transport", "udp"), ("outcome", "error")]
@@ -558,10 +558,10 @@ originateCoaForSession srv kind rec extraAttrs rawTimeoutMs dryRun = do
                       }
               eEx <- sendClientRequest dict target policy (Just pid) True reqCode baseAttrs (\_ _ -> pure ())
               case eEx of
-                Left err -> finalizeCoaOutcome dict "udp" targetLabel mkResult (Left err)
-                Right cer -> finalizeCoaOutcome dict "udp" targetLabel mkResult (Right (cerResponse cer))
+                Left err -> finaliseCoaOutcome dict "udp" targetLabel mkResult (Left err)
+                Right cer -> finaliseCoaOutcome dict "udp" targetLabel mkResult (Right (cerResponse cer))
   where
-    finalizeCoaOutcome dict transLabel targetLabel mkResult eResp =
+    finaliseCoaOutcome dict transLabel targetLabel mkResult eResp =
       case eResp of
         Left err -> do
           recordCounter (srvTelemetry srv) "airdash.coa.originated" 1 [("kind", coaKindLabel kind), ("transport", transLabel), ("outcome", "error")]
@@ -1001,7 +1001,7 @@ startServerWithDict dict cfg mCustomPolicy runner =
                                                         let tok = maybe (pktAuthenticator pkt) id mTok
                                                          in pkt {pktId = 0, pktAuthenticator = tok, pktAvps = filter (\a -> avpType a /= 80) (pktAvps pkt)}
                                                       Radius10 ->
-                                                        finalizeRequest upDict upSec False (pkt {pktId = pid})
+                                                        finaliseRequest upDict upSec False (pkt {pktId = pid})
                                             eOut <- sendToUpstreamWithRetransmitVersioned poolMgr tid retx (\_ _ -> pure ()) buildOut
                                             pure (fmap (\(_, p, _) -> p) eOut)
                               startDetailWalReplayer dw (rcfgDictionary <$> readConfigStore store) deliverWal
@@ -1148,7 +1148,7 @@ stopServerWithTimeout drainMs srv = do
 
 -- | Validate and atomically hot-reload configuration, RadSec TLS parameters,
 -- upstream pools, health prober workers, local backends, and security controls
--- without downtime. Serialized against concurrent reloads and TLS refreshes.
+-- without downtime. Serialised against concurrent reloads and TLS refreshes.
 -- Returns the new configuration generation number on success.
 reloadServer :: AirdashServer -> AirdashConfig -> IO (Either Text Int)
 reloadServer srv newCfg = withMVar (srvReloadLock srv) $ \_ -> reloadServerLocked srv newCfg
@@ -1221,7 +1221,7 @@ reloadServerLocked srv newCfg = do
                                 pure (Right gen)
 
 -- | Load an 't:AirdashConfig' YAML file from disk and apply it via 'reloadServer',
--- serialized under the server reload lock so concurrent SIGHUPs cannot apply stale files out of order.
+-- serialised under the server reload lock so concurrent SIGHUPs cannot apply stale files out of order.
 reloadServerFromFile :: AirdashServer -> FilePath -> IO (Either Text Int)
 reloadServerFromFile srv fp =
   withMVar (srvReloadLock srv) $ \_ -> do
@@ -1237,7 +1237,7 @@ reloadServerFromFile srv fp =
 -- | Re-read PEM certificates, private keys, and CA trust stores from disk for
 -- the server's currently active configuration and swap all RadSec listener
 -- 'TLS.ServerParams', Admin HTTPS TLS contexts, and RadSec upstream
--- 'TLS.ClientParams' atomically with zero downtime. Serialized against
+-- 'TLS.ClientParams' atomically with zero downtime. Serialised against
 -- concurrent 'reloadServer' calls. Returns the number of TLS contexts refreshed.
 reloadTlsCertificates :: AirdashServer -> IO (Either Text Int)
 reloadTlsCertificates srv = withMVar (srvReloadLock srv) $ \_ -> do
@@ -1409,7 +1409,7 @@ startOneListener store clientStore dedup coaDedup sessionTbl authzStore muxRt re
               Just found -> pure (Just found)
       allowRadSecPeerSession peer sessInfo = do
         ok <- isJust <$> csLookupClient clientStore (rsiPeerLeafCert sessInfo) peer TransportRadSec (lcRole lc)
-        when (not ok) $ recordCounter tel "airdash.connections.unauthorized" 1 []
+        when (not ok) $ recordCounter tel "airdash.connections.unauthorised" 1 []
         pure ok
       onRadSecSession peer sessInfo handle = do
         mMatched <- csLookupClient clientStore (rsiPeerLeafCert sessInfo) peer TransportRadSec (lcRole lc)
@@ -1446,7 +1446,7 @@ startOneListener store clientStore dedup coaDedup sessionTbl authzStore muxRt re
                     -- runs immediately post-handshake in allowRadSecPeerSession.
                     TransportRadSec -> pure (any (\c -> addressMatches (cdAddress c) (paHost peer)) clients)
                     _ -> isJust <$> csLookupClient clientStore Nothing peer (lcTransport lc) (lcRole lc)
-                when (not ok) $ recordCounter tel "airdash.connections.unauthorized" 1 []
+                when (not ok) $ recordCounter tel "airdash.connections.unauthorised" 1 []
                 pure ok
             , sllOnConnOpen =
                 recordUpDownCounter tel "airdash.connections.active" 1 [("transport", transportLabel)]
@@ -1760,10 +1760,10 @@ handleRawPacketBody rcfg clientStore dedup coaDedup sessionTbl authzStore muxRt 
                     Just (secUsed, isSec) -> (secUsed, isSec, True)
                     Nothing -> (cdSecret (rcClient ctx0), False, False)
                 ctx = ctx0 {rcClient = (rcClient ctx0) {cdSecret = secret}}
-                finalizeOut needMa reqPkt respPkt =
+                finaliseOut needMa reqPkt respPkt =
                   if isR11
-                    then finalizeRadius11Response dict (pktAuthenticator reqPkt) respPkt
-                    else finalizeResponse dict secret (pktAuthenticator reqPkt) needMa respPkt
+                    then finaliseRadius11Response dict (pktAuthenticator reqPkt) respPkt
+                    else finaliseResponse dict secret (pktAuthenticator reqPkt) needMa respPkt
                 isRequestAuthenticated _ = isReqAuthOk
                 emitProtocolError spanCtx errorCause =
                   let pePkt =
@@ -1846,7 +1846,7 @@ handleRawPacketBody rcfg clientStore dedup coaDedup sessionTbl authzStore muxRt 
                                   either (const baseRej0) id $
                                     setAttrByName dict "Error-Cause" (ValWord32 errCause) baseRej0
                                 needRejMa = hasMessageAuthenticator dict pkt || secRequireMessageAuthenticator secCfg || secRequireMessageAuthenticatorAll secCfg
-                                signedRej = finalizeOut needRejMa pkt baseRej
+                                signedRej = finaliseOut needRejMa pkt baseRej
                             case encodeOut signedRej of
                               Left _ -> do
                                 recordCounter tel "airdash.packets.oversized_response" 1 []
@@ -1881,7 +1881,7 @@ handleRawPacketBody rcfg clientStore dedup coaDedup sessionTbl authzStore muxRt 
                                     recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
                                     pure Nothing
                                   Right _ -> do
-                                    let signedNak = finalizeOut needNakMa pkt baseNak
+                                    let signedNak = finaliseOut needNakMa pkt baseNak
                                     case encodeOut signedNak of
                                       Left _ -> do
                                         recordCounter tel "airdash.packets.oversized_response" 1 []
@@ -1907,7 +1907,7 @@ handleRawPacketBody rcfg clientStore dedup coaDedup sessionTbl authzStore muxRt 
                                             recordCounter tel "airdash.packets.dropped" 1 [("client", cidTxt), ("code", reqCodeTxt), ("reason", "oversized_response")]
                                             pure Nothing
                                           Right _ -> do
-                                            let rejPkt = finalizeOut needMa pkt baseRej
+                                            let rejPkt = finaliseOut needMa pkt baseRej
                                             case encodeOut rejPkt of
                                               Left _ -> do
                                                 recordCounter tel "airdash.packets.oversized_response" 1 []
@@ -2012,7 +2012,7 @@ handleRawPacketBody rcfg clientStore dedup coaDedup sessionTbl authzStore muxRt 
                                                           recordCounter tel "airdash.auth.throttled" 1 [("client", cidTxt)]
                                                           pure (DecisionReject [RawAvp 18 "Authentication failed"])
                                                         else runner rcfg muxRt reg ctx spanCtx attrsVar pkt
-                                                    mReplyPkt <- realizeDecision dict (rcfgUpstreams rcfg) muxRt ctx spanCtx pkt decision
+                                                    mReplyPkt <- realiseDecision dict (rcfgUpstreams rcfg) muxRt ctx spanCtx pkt decision
                                                     tEnd <- getMonotonicTimeNSec
                                                     let latMs = if tEnd >= tStart then fromIntegral (tEnd - tStart) / 1_000_000.0 else 0.0
                                                     recordHistogram tel "airdash.request.duration_ms" latMs [("client", cidTxt)]
@@ -2124,14 +2124,14 @@ emitAccessLog tel telCfg dict ctx spanCtx reqPkt respCode latMs mDedup =
           case getAttrByName dict "User-Name" reqPkt of
             Right (Just (ValText u)) -> Just u
             _ -> Nothing
-        sanitize = telemetryPiiSanitizer tel
+        sanitise = telemetryPiiSanitiser tel
         body =
           reqCodeTxt
             <> " -> "
             <> respCodeTxt
             <> " (client="
             <> clientTxt
-            <> maybe "" (\u -> " user=" <> sanitize u) mUser
+            <> maybe "" (\u -> " user=" <> sanitise u) mUser
             <> maybe "" (\d -> " dedup=" <> d) mDedup
             <> " duration_ms="
             <> durTxt
@@ -2278,7 +2278,7 @@ checkPacketRealmAllowlist dict allowlist pkt =
       case parseNai uname of
         Left err -> Left ("Malformed NAI in User-Name: " <> T.pack (show err))
         Right nai ->
-          case naiRoutingRealm (normalizeNai nai) of
+          case naiRoutingRealm (normaliseNai nai) of
             Nothing -> Left "User-Name has no realm while security.allowed_realms is enforced"
             Just realm
               | isRealmAllowed allowlist realm -> Right ()
@@ -2397,7 +2397,7 @@ handleAdminSessionCoaRoute srv method segs query body =
                                     let tok = maybe (pktAuthenticator pkt) id mTok
                                      in pkt {pktId = 0, pktAuthenticator = tok, pktAvps = filter (\a -> avpType a /= 80) (pktAvps pkt)}
                                   Radius10 ->
-                                    finalizeRequest upDict upSec False (pkt {pktId = pid})
+                                    finaliseRequest upDict upSec False (pkt {pktId = pid})
                         eOut <- sendToUpstreamWithRetransmitVersioned (srvPoolMgr srv) tid retx (\_ _ -> pure ()) buildOut
                         pure (fmap (\(_, p, _) -> p) eOut)
               flushLoop :: Int -> Int -> IO Int
@@ -2599,7 +2599,7 @@ handleAdminSessionCoaRoute srv method segs query body =
                             )
                         Just rec -> do
                           res <- originateCoaForSession srv kind rec extraAttrs (crbTimeoutMs req) (crbDryRun req)
-                          pure (summarizeResults kind (crbDryRun req) [res])
+                          pure (summariseResults kind (crbDryRun req) [res])
                     (Nothing, Just uname) -> do
                       results <- originateCoaForUser srv kind uname extraAttrs (crbTimeoutMs req) (crbDryRun req)
                       if null results
@@ -2617,9 +2617,9 @@ handleAdminSessionCoaRoute srv method segs query body =
                                 , "results" .= ([] :: [CoaOriginateResult])
                                 ]
                             )
-                        else pure (summarizeResults kind (crbDryRun req) results)
+                        else pure (summariseResults kind (crbDryRun req) results)
 
-    summarizeResults kind dryRun results =
+    summariseResults kind dryRun results =
       let acked = length (filter corAck results)
           errCnt = length (filter (isJust . corError) results)
           naked = length (filter (\r -> not (corAck r) && not (isJust (corError r)) && not (corDryRun r)) results)

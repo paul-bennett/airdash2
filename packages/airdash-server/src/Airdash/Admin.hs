@@ -12,7 +12,7 @@
 --   * @GET \/healthz@ — unauthenticated liveness probe
 --   * @GET \/readyz@ — unauthenticated readiness probe
 --   * @GET \/v1\/status@ — runtime status snapshot (generation, listeners, upstreams, caches)
---   * @POST \/v1\/reload@ — serialized config hot-reload
+--   * @POST \/v1\/reload@ — serialised config hot-reload
 --   * @POST \/v1\/reload-tls@ — zero-downtime TLS certificate reload
 --   * @POST \/v1\/upstreams\/\<id\>\/drain@ & @undrain@ — administrative upstream quarantine
 --   * Extensible via 'ahExtraRoute' for @\/v1\/sessions@ and @\/v1\/coa\/*@ endpoints.
@@ -58,7 +58,7 @@ import Airdash.Transport.RadSec (RadSecServerContext (..), buildServerRadSecCont
 import Airdash.Transport.Stream (ConnRegistry, applyIpv6OnlyOption, closeAllTrackedConns, newConnRegistry, spawnTrackedConnWithUnmask)
 import Airdash.Types (AdminConfig (..), TargetId (..), TlsConfig (..))
 
--- | Server callbacks supplied by @Airdash.Server@ to fulfill Admin API requests.
+-- | Server callbacks supplied by @Airdash.Server@ to fulfil Admin API requests.
 data AdminHandlers = AdminHandlers
   { ahIsReady :: !(IO (Bool, Text))
   -- ^ Readiness check: returns @(True, \"ready\")@ or @(False, reason)@.

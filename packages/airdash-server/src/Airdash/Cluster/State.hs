@@ -144,7 +144,7 @@ localOnlyClusterStore =
     }
 
 -- | Create a Redis\/Valkey-backed 't:ClusterStateStore' with strict timeouts
--- and automatic circuit-breaker fail-open behavior.
+-- and automatic circuit-breaker fail-open behaviour.
 newRedisClusterStateStore :: ClusterConfig -> IO ClusterStateStore
 newRedisClusterStateStore cfg = do
   pool <-

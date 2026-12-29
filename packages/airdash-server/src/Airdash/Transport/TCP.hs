@@ -139,7 +139,7 @@ startTcpListenerWithLimits host port getLimits onPacket = do
                     allowed <- restore (sllAllowPeer limits peer) `catchSync` (\_ -> pure False)
                     if not allowed
                       then do
-                        sllOnConnRejected limits "unauthorized" `catchSync` (\_ -> pure ())
+                        sllOnConnRejected limits "unauthorised" `catchSync` (\_ -> pure ())
                         closeQuietly connSock
                       else do
                         let maxConns = sllMaxConnections limits
@@ -194,7 +194,7 @@ openTcpByteStream :: String -> Int -> IO (Either Text ByteStream)
 openTcpByteStream = openTcpByteStreamWithTimeout defaultTcpConnectTimeoutMs
 
 -- | Open a connected TCP 't:ByteStream' with @TCP_NODELAY@ and an explicit connect
--- timeout in milliseconds (@0@ = disabled) using RFC 8305 Happy Eyeballs dialing.
+-- timeout in milliseconds (@0@ = disabled) using RFC 8305 Happy Eyeballs dialling.
 openTcpByteStreamWithTimeout :: Int -> String -> Int -> IO (Either Text ByteStream)
 openTcpByteStreamWithTimeout connectTimeoutMs host port = mask $ \restore -> do
   eSock <- restore (dialTcpHappyEyeballs connectTimeoutMs host port)

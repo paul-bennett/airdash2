@@ -111,7 +111,7 @@ import Network.Radius'.Auth
   )
 import Network.Radius'.Crypto (constTimeEq, md5, setEncryptedAttr, setRadius11PlainAttr)
 import Network.Radius'.MSCHAP (MsChapOutcome (..), ntPasswordHash, parseNtHash, verifyMsChapPacket)
-import Network.Radius'.NAI (formatNai, naiRoutingRealm, normalizeNai, parseNai, stripDecoration)
+import Network.Radius'.NAI (formatNai, naiRoutingRealm, normaliseNai, parseNai, stripDecoration)
 import Network.Radius'.Types
 import Text.Printf (printf)
 import Text.Read (readMaybe)
@@ -126,7 +126,7 @@ absurdExt :: NoExt a -> b
 absurdExt x = case x of {}
 
 -- | Pure operational instruction GADT for RADIUS policies (zero IO).
--- Parameterized by a user-defined effect GADT @ext@ for open extensibility
+-- Parameterised by a user-defined effect GADT @ext@ for open extensibility
 -- while providing built-in auth/directory backend lookups out of the box.
 data RadiusInstr (ext :: Type -> Type) a where
   GetDictionary :: RadiusInstr ext Dictionary
@@ -175,7 +175,7 @@ instance Monad (RadiusM ext) where
   Pure a >>= f = f a
   Bind instr k >>= f = Bind instr (\x -> k x >>= f)
 
--- | Extensible pure packet handling policy parameterized by custom domain effects @ext@.
+-- | Extensible pure packet handling policy parameterised by custom domain effects @ext@.
 type PolicyExt ext = Packet -> RadiusM ext PacketDecision
 
 -- | Standard pure packet handling policy (no custom effects; @Policy = PolicyExt NoExt@).
@@ -273,7 +273,7 @@ routeDynamicDiscovery services stripDec pkt = do
     Right (Just (ValText rawUser)) ->
       case parseNai rawUser of
         Right nai ->
-          let norm = normalizeNai nai
+          let norm = normaliseNai nai
            in case naiRoutingRealm norm of
                 Nothing -> do
                   logEvent LogWarn "RFC 7585 dynamic discovery requires an NAI with a realm" []
@@ -433,7 +433,7 @@ consistentHashTargets ::
   [Text] ->
   -- ^ Priority-ordered attribute names used to extract the sticky key.
   Bool ->
-  -- ^ Enable RFC 5997 health-aware filtering and zombie deprioritization.
+  -- ^ Enable RFC 5997 health-aware filtering and zombie deprioritisation.
   [TargetId] ->
   Packet ->
   RadiusM ext [TargetId]
@@ -452,7 +452,7 @@ weightedTargets ::
   [Text] ->
   -- ^ Priority-ordered attribute names used to extract the sticky key.
   Bool ->
-  -- ^ Enable RFC 5997 health-aware filtering and zombie deprioritization.
+  -- ^ Enable RFC 5997 health-aware filtering and zombie deprioritisation.
   [WeightedTarget] ->
   Packet ->
   RadiusM ext [TargetId]
@@ -473,7 +473,7 @@ forwardFailover ::
   Bool ->
   -- ^ Strip RFC 7542 NAI decoration before forwarding.
   Bool ->
-  -- ^ Honor and record @Access-Challenge@ @State@ pinning.
+  -- ^ Honour and record @Access-Challenge@ @State@ pinning.
   Bool ->
   -- ^ Append an instance-scoped @Proxy-State@ loop-detection attribute.
   Packet ->
@@ -510,7 +510,7 @@ resolvePinnedInPool dict pool pkt =
     _ -> pure Nothing
 
 -- | Pure sticky consistent-hash load-balancing 'PolicyExt'.
--- Honors existing @Access-Challenge@ @State@ pins within the candidate pool,
+-- Honours existing @Access-Challenge@ @State@ pins within the candidate pool,
 -- then selects the highest-ranked healthy target via 'consistentHashTargets'
 -- and emits a single-target 'DecisionMux'.
 routeConsistentHash ::
@@ -545,7 +545,7 @@ routeConsistentHash hashAttrs healthAware targets pkt = do
             }
 
 -- | Pure sticky weighted load-balancing 'PolicyExt'.
--- Honors existing @Access-Challenge@ @State@ pins within the candidate pool,
+-- Honours existing @Access-Challenge@ @State@ pins within the candidate pool,
 -- then selects the highest-ranked healthy weighted target via 'weightedTargets'
 -- and emits a single-target 'DecisionMux'.
 routeWeighted ::
@@ -992,7 +992,7 @@ dynAuthNakAvps dict cause =
           ]
 
 -- | Build a 'DecisionReject' carrying an RFC 8559 @Error-Cause@ attribute.
--- 'Airdash.Mux.realizeDecision' maps 'DecisionReject' to @CoA-NAK@ for
+-- 'Airdash.Mux.realiseDecision' maps 'DecisionReject' to @CoA-NAK@ for
 -- @CoA-Request@ and @Disconnect-NAK@ for @Disconnect-Request@ while echoing
 -- inbound @Proxy-State@.
 dynAuthNakDecision :: Dictionary -> Word32 -> PacketDecision

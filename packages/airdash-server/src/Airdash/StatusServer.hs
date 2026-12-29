@@ -63,7 +63,7 @@ handleStatusServer dict ctx req
               RoleAcct -> AccountingResponse
               _ -> AccessAccept
           baseReply = Packet respCode 0 (pktAuthenticator req) []
-       in Just (finalizeRadius11Response dict (pktAuthenticator req) baseReply)
+       in Just (finaliseRadius11Response dict (pktAuthenticator req) baseReply)
   | otherwise =
       let secret = cdSecret (rcClient ctx)
        in case validateEapSecurity dict secret (pktAuthenticator req) req of
@@ -82,12 +82,12 @@ handleStatusServer dict ctx req
                       , pktAuthenticator = pktAuthenticator req
                       , pktAvps = []
                       }
-               in Just (finalizeResponse dict secret (pktAuthenticator req) True baseReply)
+               in Just (finaliseResponse dict secret (pktAuthenticator req) True baseReply)
 
 -- | Build an RFC 5997 outbound @Status-Server@ probe with mandatory @Message-Authenticator@.
 buildStatusServerProbe :: Dictionary -> SharedSecret -> PacketId -> Authenticator -> Packet
 buildStatusServerProbe dict secret pid reqAuth =
-  finalizeRequest dict secret True (Packet StatusServer pid reqAuth [])
+  finaliseRequest dict secret True (Packet StatusServer pid reqAuth [])
 
 -- Outbound periodic Status-Server health & revival prober + passive circuit breaker
 

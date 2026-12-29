@@ -321,7 +321,7 @@ prop_rekeyRequestRoundTrip dict = property $ do
   pkt3 <- evalEither (setEncryptedAttr dict (StandardAttr 69) oldSec oldAuth salt1 (Just tpTag) tpPlain pkt2)
   let signedIn = signMessageAuthenticator dict oldSec oldAuth pkt3
   rekeyed0 <- evalEither (rekeyRequestPure dict oldSec oldAuth newSec newAuth saltSeed (signedIn {pktId = pidOut}))
-  let rekeyed = finalizeRequest dict newSec True rekeyed0
+  let rekeyed = finaliseRequest dict newSec True rekeyed0
   -- Must fit within strict RFC 2865 4096-byte wire limit
   _ <- evalEither (encodePacketStrict rekeyed)
   -- Message-Authenticator must verify and be placed first
@@ -354,9 +354,9 @@ prop_rekeyResponseRoundTrip dict = property $ do
   resp2 <- evalEither (setEncryptedAttr dict (VsaAttr 311 16) upSec upAuth saltA Nothing mppeKey resp1)
   resp3 <- evalEither (setEncryptedAttr dict (VsaAttr 311 17) upSec upAuth saltB Nothing mppeKey resp2)
   resp4 <- evalEither (setEncryptedAttr dict (StandardAttr 69) upSec upAuth saltB (Just tpTag) tpPlain resp3)
-  let upResp = finalizeResponse dict upSec upAuth True resp4
+  let upResp = finaliseResponse dict upSec upAuth True resp4
   rekeyed0 <- evalEither (rekeyResponsePure dict upSec upAuth cliSec cliAuth saltSeed upResp)
-  let rekeyed = finalizeResponse dict cliSec cliAuth True rekeyed0
+  let rekeyed = finaliseResponse dict cliSec cliAuth True rekeyed0
   _ <- evalEither (encodePacketStrict rekeyed)
   assert (verifyResponseAuth cliSec cliAuth rekeyed)
   assert (isMessageAuthenticatorFirst dict rekeyed)
@@ -394,7 +394,7 @@ prop_cryptoTamperDetection dict = property $ do
   let (signedPkt, checkFn) =
         case mode of
           0 ->
-            let p = finalizeRequest dict sec True (Packet AccessRequest pid reqAuth [RawAvp 1 payload])
+            let p = finaliseRequest dict sec True (Packet AccessRequest pid reqAuth [RawAvp 1 payload])
              in (p, \q -> verifyMessageAuthenticator dict sec (pktAuthenticator q) q)
           1 ->
             let p = signRequest sec (Packet AccountingRequest pid zeroAuthenticator [RawAvp 44 payload])
@@ -403,7 +403,7 @@ prop_cryptoTamperDetection dict = property $ do
             let p = signRequest sec (Packet DisconnectRequest pid zeroAuthenticator [RawAvp 44 payload])
              in (p, \q -> pktCode q == DisconnectRequest && verifyRequestAuth sec q)
           _ ->
-            let p = finalizeResponse dict sec reqAuth True (Packet AccessAccept pid zeroAuthenticator [RawAvp 18 payload])
+            let p = finaliseResponse dict sec reqAuth True (Packet AccessAccept pid zeroAuthenticator [RawAvp 18 payload])
              in (p, \q -> verifyResponseAuth sec reqAuth q && verifyMessageAuthenticator dict sec reqAuth q)
   wire <- evalEither (encodePacketStrict signedPkt)
   idx <- forAll (Gen.int (Range.linear 0 (BS.length wire - 1)))
@@ -441,7 +441,7 @@ naiFuzzTests :: TestTree
 naiFuzzTests =
   testGroup
     "NAI Parser Fuzzing"
-    [ testProperty "parseNai is total on arbitrary/adversarial Unicode inputs and satisfies normalization invariants" prop_naiArbitraryUnicodeTotal
+    [ testProperty "parseNai is total on arbitrary/adversarial Unicode inputs and satisfies normalisation invariants" prop_naiArbitraryUnicodeTotal
     , testProperty "parseNai / formatNai round-trips multi-hop decorated and bare NAIs" prop_naiStructuredRoundTrip
     ]
 
@@ -460,9 +460,9 @@ prop_naiArbitraryUnicodeTotal = property $ do
     Left _ -> pure ()
     Right nai -> do
       naiRaw nai === raw
-      -- Idempotency of normalizeNai and stripDecoration
-      let norm = normalizeNai nai
-      normalizeNai norm === norm
+      -- Idempotency of normaliseNai and stripDecoration
+      let norm = normaliseNai nai
+      normaliseNai norm === norm
       let stripped = stripDecoration nai
       stripDecoration stripped === stripped
       assert (isJust (naiHomeRealm nai) || not (naiDecorated nai))
@@ -498,7 +498,7 @@ prop_naiStructuredRoundTrip = property $ do
   naiHomeRealm parsed === naiHomeRealm nai0
   naiVisitedRealms parsed === naiVisitedRealms nai0
   naiDecorated parsed === naiDecorated nai0
-  -- Normalization lowercases realms consistently
-  let norm = normalizeNai parsed
+  -- Normalisation lowercases realms consistently
+  let norm = normaliseNai parsed
   naiHomeRealm norm === Just (T.toLower homeR)
   naiVisitedRealms norm === map T.toLower visited

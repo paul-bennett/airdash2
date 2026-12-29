@@ -9,7 +9,7 @@
 --
 -- Low-level RFC 2865 / RFC 2869 wire framing for RADIUS packets, Vendor-Specific
 -- Attributes (Attr 26), concatenated multi-AVP values, and big-endian integer
--- serialization helpers.
+-- serialisation helpers.
 module Network.Radius'.Wire
   ( -- * Wire Constants
     minPacketLength
@@ -92,7 +92,7 @@ peekPacketLength bs
 decodePacket :: ByteString -> Either CodecError Packet
 decodePacket = decodePacketWithMaxLen maxPacketLength
 
--- | Zero-copy strict 'ByteString' RADIUS packet decoder parameterized by a
+-- | Zero-copy strict 'ByteString' RADIUS packet decoder parameterised by a
 -- caller-supplied maximum packet length (clamped to 'maxStreamPacketLength' = @65535@
 -- per RFC 7930 §3).
 decodePacketWithMaxLen :: Int -> ByteString -> Either CodecError Packet
