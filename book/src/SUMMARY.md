@@ -16,7 +16,7 @@
 
 # Part III: Security, RadSec & Roaming Federations
 
-- [7. Hardening & Blast-RADIUS Defense](part3/07-hardening-blast-radius.md)
+- [7. Hardening & Blast-RADIUS Defence](part3/07-hardening-blast-radius.md)
 - [8. RadSec, TLS 1.3 & RADIUS/1.1 (RFC 9765)](part3/08-radsec-and-radius11.md)
 - [9. Roaming Federations (eduroam & OpenRoaming)](part3/09-roaming-federations.md)
 

@@ -30,7 +30,7 @@ Add the `cluster:` block to every node in the pool, pointing at the same Valkey 
 ```yaml
 cluster:
   enabled: true
-  host: valkey.corp.example
+  host: valkey.corp.example.com
   port: 6379
   username: airdash
   password: "${VALKEY_PASSWORD}"

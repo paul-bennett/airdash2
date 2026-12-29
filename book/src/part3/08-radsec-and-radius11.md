@@ -33,7 +33,7 @@ listeners:
 
 upstreams:
   - id: partner-radsec
-    host: radsec.partner.example
+    host: radsec.partner.example.com
     port: 2083
     transport: radsec
     # secret omitted -> defaults to "radsec" per RFC 6614 §3.4.3
@@ -44,7 +44,7 @@ upstreams:
       ca_file: /etc/airdash/certs/federation-ca.crt
       cert_file: /etc/airdash/certs/client.crt
       key_file: /etc/airdash/certs/client.key
-      server_name: radsec.partner.example
+      server_name: radsec.partner.example.com
       crl_file: /etc/airdash/certs/federation.crl
       min_version: "1.3"
       alpn_protocols: ["radius/1.1", "radius/1.0"]
@@ -80,7 +80,7 @@ clients:
     address: "*"
     cert_match:
       san_dns:
-        - "*.radsec.partner.example"
+        - "*.radsec.partner.example.com"
       san_uri:
         - "urn:radsec:partner-east"
 
@@ -93,7 +93,7 @@ clients:
 
 - **Nested vs. Flat Syntax:** Use either a nested `cert_match:` block (`subject_cn`/`cn`, `san_dns`, `san_uri`, `san_ip`, `sha256`) or flat `cert_*` fields (`cert_cn`, `cert_san_dns`, `cert_san_uri`, `cert_san_ip`, `cert_sha256`) — the two forms cannot be mixed on the same client.
 - **Boolean Logic:** Every non-empty field must match (**logical AND** across fields), and any value within a field's list satisfies that field (**logical OR** within a list).
-- **RFC 6125 Wildcards:** `san_dns` matches case-insensitively and supports single-label leading wildcards (`*.partner.example` matches `rad1.partner.example`, but **not** `a.b.partner.example`).
+- **RFC 6125 Wildcards:** `san_dns` matches case-insensitively and supports single-label leading wildcards (`*.partner.example.com` matches `rad1.partner.example.com`, but **not** `a.b.partner.example.com`).
 - **Certificate Defaults:** When a client defines certificate matching, `address` defaults to `"*"` and `secret` defaults to `"radsec"`.
 
 ### Revocation Checking (CRL & OCSP)

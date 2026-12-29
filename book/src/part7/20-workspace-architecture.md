@@ -1,6 +1,6 @@
 # Chapter 20: Inside the Six-Package Workspace
 
-Airdash is not a monolith — it is organized as a clean **six-package Cabal workspace** (`cabal.project`) in GHC2021 Haskell. That modularity lets you depend on just the dictionary compiler (`proto-dict`), the pure RADIUS wire & crypto library (`radius-prime`), or the embeddable client (`airdash-client`) in your own Haskell services without pulling in the full server daemon.
+Airdash is not a monolith — it is organised as a clean **six-package Cabal workspace** (`cabal.project`) in GHC2021 Haskell. That modularity lets you depend on just the dictionary compiler (`proto-dict`), the pure RADIUS wire & crypto library (`radius-prime`), or the embeddable client (`airdash-client`) in your own Haskell services without pulling in the full server daemon.
 
 *(If you are new to GHC or Cabal, see [Appendix D: Haskell, GHC & Cabal Essentials](../appendices/appendix-d-haskell-essentials.md) before diving in.)*
 
@@ -61,7 +61,7 @@ import Network.Radius'.TH
 $(generateDictionaryBindings "dictionaries/radius/dictionary.rfc2865")
 ```
 
-With `generateDictionaryBindingsWith`, you can customize `cgDictBindingName`, toggle `VALUE` enum generation (`cgIncludeValues`), or supply extra `cgSearchPaths` for proprietary vendor dictionaries.
+With `generateDictionaryBindingsWith`, you can customise `cgDictBindingName`, toggle `VALUE` enum generation (`cgIncludeValues`), or supply extra `cgSearchPaths` for proprietary vendor dictionaries.
 
 ## 4. Embedding `airdash-client` as a Library
 

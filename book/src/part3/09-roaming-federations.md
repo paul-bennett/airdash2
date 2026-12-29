@@ -1,6 +1,6 @@
 # Chapter 9: Roaming Federations (eduroam & OpenRoaming)
 
-In global Wi-Fi roaming federations such as **eduroam** (RFC 7593) and **WBA OpenRoaming / Passpoint (Hotspot 2.0)**, a visited campus or venue cannot maintain a static table of every home university or identity provider in the world. Instead, proxies discover home RadSec servers dynamically from DNS (**RFC 7585**), validate mutual federation PKI certificates, stamp standardized operator and billing attributes (RFC 5580 `Operator-Name` and RFC 4372 `Chargeable-User-Identity`), and enforce strict trust-boundary attribute allowlists.
+In global Wi-Fi roaming federations such as **eduroam** (RFC 7593) and **WBA OpenRoaming / Passpoint (Hotspot 2.0)**, a visited campus or venue cannot maintain a static table of every home university or identity provider in the world. Instead, proxies discover home RadSec servers dynamically from DNS (**RFC 7585**), validate mutual federation PKI certificates, stamp standardised operator and billing attributes (RFC 5580 `Operator-Name` and RFC 4372 `Chargeable-User-Identity`), and enforce strict trust-boundary attribute allowlists.
 
 This chapter shows how to deploy Airdash as an eduroam or WBA OpenRoaming edge proxy.
 
@@ -17,7 +17,7 @@ When a route with `action: { type: dynamic_discovery }` matches an `Access-Reque
 
 Four sequential stages flow from left to right, backed by a shared cache:
 
-1. **Parse NAI:** Extracts the realm from `user@uni.edu` and checks `allowed_realms`.
+1. **Parse NAI:** Extracts the realm from `user@uni.example.com` and checks `allowed_realms`.
 2. **DNS NAPTR:** Queries `NAPTR` records matching `x-eduroam:radius.tls` or `aaa+auth:radius.tls.tcp`.
 3. **DNS SRV:** Resolves `SRV` targets and sorts them by RFC 2782 priority and weight.
 4. **RadSec Peer Pool:** Dials discovered peers over mutual-TLS RadSec with X.509 SAN verification inside a bounded `max_dynamic_peers` pool.
@@ -106,7 +106,7 @@ routes:
     transforms:
       - op: set
         attr: Operator-Name
-        value: "1campus.example.edu"
+        value: "1campus.example.com"
     attr_filter: eduroam-boundary
     action:
       type: dynamic_discovery
@@ -116,8 +116,8 @@ routes:
 
 ### Key eduroam Requirements Enforced by Airdash
 
-- **RFC 5580 `Operator-Name` (Namespace `1`):** eduroam requires visited sites to tag outbound requests with namespace `1` followed by their REALM FQDN (e.g., `"1campus.example.edu"`). `Airdash.Roaming.validateOperatorName` validates namespace `1` and multi-label FQDN syntax.
-- **Anonymous Outer NAI Privacy:** Roaming users authenticate with an outer NAI such as `@home.example.edu` or `anonymous@home.example.edu` while their real identity stays inside the encrypted EAP-TTLS/PEAP/EAP-TLS tunnel. In programmable `RadiusM` policies (`Airdash.Roaming.eduroamPolicy`), setting `rpRequireAnonymousOuter = True` rejects cleartext inner usernames leaked in the outer `User-Name`.
+- **RFC 5580 `Operator-Name` (Namespace `1`):** eduroam requires visited sites to tag outbound requests with namespace `1` followed by their REALM FQDN (e.g., `"1campus.example.com"`). `Airdash.Roaming.validateOperatorName` validates namespace `1` and multi-label FQDN syntax.
+- **Anonymous Outer NAI Privacy:** Roaming users authenticate with an outer NAI such as `@home.example.com` or `anonymous@home.example.com` while their real identity stays inside the encrypted EAP-TTLS/PEAP/EAP-TLS tunnel. In programmable `RadiusM` policies (`Airdash.Roaming.eduroamPolicy`), setting `rpRequireAnonymousOuter = True` rejects cleartext inner usernames leaked in the outer `User-Name`.
 - **Strict Trust-Boundary Filtering:** `eduroam-boundary` (and the built-in `eduroamAttrFilterProfile`) ensures a visited or home peer can only exchange standard EAP/MPPE/session attributes and can never inject VLAN overrides (`Tunnel-Private-Group-Id`) or vendor admin VSAs.
 
 ## 3. WBA OpenRoaming / Passpoint & RFC 4372 CUI
@@ -125,9 +125,9 @@ routes:
 **WBA OpenRoaming (Passpoint / Hotspot 2.0)** builds on the same RadSec + RFC 7585 foundation (`examples/openroaming-proxy.yaml`), with three federation-specific differences:
 
 1. **Service Tag:** Uses `"aaa+auth:radius.tls.tcp"` against the WBA PKI trust store.
-2. **RFC 5580 `Operator-Name` Namespace `4` (WBAID) & Location Attributes:** OpenRoaming Access Network Providers (ANPs) identify themselves with namespace `4` (e.g., `"4venue.openroaming.example"`) and pass RFC 5580 location attributes (`Location-Information`, `Location-Data`, `Basic-Location-Policy-Rules`) through the `openroaming-boundary` allowlist.
+2. **RFC 5580 `Operator-Name` Namespace `4` (WBAID) & Location Attributes:** OpenRoaming Access Network Providers (ANPs) identify themselves with namespace `4` (e.g., `"4venue.openroaming.example.com"`) and pass RFC 5580 location attributes (`Location-Information`, `Location-Data`, `Basic-Location-Policy-Rules`) through the `openroaming-boundary` allowlist.
 3. **RFC 4372 `Chargeable-User-Identity` (CUI) Correlation & Pseudonyms:**
-   Because roaming users hide their real username behind an anonymous outer NAI (`anonymous@idp.example`), visited networks need an opaque, privacy-preserving identifier for abuse tracking and settlement:
+   Because roaming users hide their real username behind an anonymous outer NAI (`anonymous@idp.example.com`), visited networks need an opaque, privacy-preserving identifier for abuse tracking and settlement:
    - A visited proxy requests CUI by sending a single NUL-byte `Chargeable-User-Identity` (`"\0"`) on outbound `Access-Request` (`rpRequestCui = True`).
    - A home IdP using `Airdash.Roaming` (`rpCuiSalt`) responds on `Access-Accept` with a deterministic, **operator-scoped HMAC-SHA256 pseudonym** (`generateCuiPseudonym salt operatorName innerUser`, encoded as 64 lowercase hex ASCII bytes). The same user gets a stable CUI at a given venue, but a completely unlinkable CUI across different visited `Operator-Name` values.
 

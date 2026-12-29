@@ -1,0 +1,45 @@
+# Thistle University Capstone — Stage 1 (Part I: Quickstart)
+# Single-node local authentication & accounting on unprivileged ports.
+
+listeners:
+  - name: auth-udp
+    host: 127.0.0.1
+    port: 18120
+    transport: udp
+    role: auth
+  - name: acct-udp
+    host: 127.0.0.1
+    port: 18130
+    transport: udp
+    role: acct
+
+clients:
+  - id: thistle-local-test
+    name: Thistle Local Test Client
+    address: 127.0.0.1
+    secret: thistle-quickstart-secret-16b
+
+backends:
+  - id: thistle-users-file
+    type: file
+    path: book/examples/thistle-users.yaml
+
+routes:
+  - name: thistle-local-auth
+    match:
+      packet_codes: [access-request]
+      realm_suffix: thistle.example.com
+    action:
+      type: authenticate
+      backend: thistle-users-file
+      mode: lookup
+
+  - name: thistle-local-acct
+    match:
+      packet_codes: [accounting-request]
+    action:
+      type: accept
+
+security:
+  require_message_authenticator: true
+  limit_proxy_state: true

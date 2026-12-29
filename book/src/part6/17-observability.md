@@ -11,8 +11,8 @@ Configure telemetry under the top-level `telemetry:` block:
 ```yaml
 telemetry:
   service_name: airdash-edge
-  otlp_endpoint: https://otel-collector.corp.example:4318       # OTLP/HTTP
-  # otlp_grpc_endpoint: https://otel-collector.corp.example:4317 # or OTLP/gRPC
+  otlp_endpoint: https://otel-collector.corp.example.com:4318       # OTLP/HTTP
+  # otlp_grpc_endpoint: https://otel-collector.corp.example.com:4317 # or OTLP/gRPC
   otlp_headers:
     Authorization: "Bearer ${OTLP_TOKEN}"
   otlp_tls:
@@ -38,7 +38,7 @@ In a lab or staging environment, leave `sampling_ratio: 1.0` so every request is
 
 Expose Prometheus metrics either on a dedicated listener (`prometheus_listen: 0.0.0.0:9090`) or through the Admin API (`airdash-ctl metrics`). Airdash exports:
 
-- **Core packet counters:** `airdash.packets.received`, `airdash.packets.sent`, `airdash.packets.dropped` (labeled by bounded `reason`: `unknown_client`, `bad_authenticator`, `rate_limited`, etc.), and `airdash.packets.rate_limited`.
+- **Core packet counters:** `airdash.packets.received`, `airdash.packets.sent`, `airdash.packets.dropped` (labelled by bounded `reason`: `unknown_client`, `bad_authenticator`, `rate_limited`, etc.), and `airdash.packets.rate_limited`.
 - **RFC 4668–4673 MIB parity:** Standard RADIUS Auth/Acct Client and Server counters (`Access-Requests`, `Access-Accepts`, `Access-Rejects`, `Access-Challenges`, `Accounting-Requests`, `Accounting-Responses`, malformed packets, bad authenticators, timeouts, and unknown types) so existing NOC dashboards translate cleanly.
 - **Upstream health & pooling:** Per-target health state (`Healthy` / `Zombie` / `Dead`), active pool size, circuit-breaker trips, and per-leg latency histograms.
 - **Sessions & accounting WAL:** Active session count, WAL pending records, disk bytes used, and replay throughput.

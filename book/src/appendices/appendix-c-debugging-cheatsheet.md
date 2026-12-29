@@ -43,7 +43,7 @@ airdash-client --host 127.0.0.1 --port 1812 --transport udp \
   -a 'User-Name = "alice@example.com", User-Password = "secret"'
 
 # RadSec TLS 1.3 Status-Server probe
-airdash-client --host radsec.example --port 2083 --transport radsec \
+airdash-client --host radsec.example.com --port 2083 --transport radsec \
   --ca-file /etc/airdash/ca.crt --cert-file /etc/airdash/client.crt --key-file /etc/airdash/client.key \
   --code status-server -m -a ""
 

@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 286" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 884 286" role="img" aria-labelledby="title desc">
   <title id="title">RFC 7585 Dynamic RadSec Peer Discovery Flow</title>
   <desc id="desc">Flow from User-Name NAI extraction through realm safety validation, DNS NAPTR and SRV resolution with TTL and negative caching, to a bounded mutual-TLS RadSec peer pool.</desc>
   <defs>
@@ -24,43 +24,43 @@
     </marker>
   </defs>
 
-  <rect class="bg" x="1" y="1" width="858" height="284" rx="12"/>
+  <rect class="bg" x="1" y="1" width="882" height="284" rx="12"/>
   <text class="heading" x="24" y="32">RFC 7585 Dynamic RadSec Peer Discovery Pipeline</text>
 
   <!-- Step 1 -->
-  <rect class="b1" x="20" y="60" width="156" height="84" rx="9"/>
-  <text class="t" x="98" y="86" text-anchor="middle">1. Parse NAI</text>
-  <text class="c" x="98" y="106" text-anchor="middle">user@uni.edu</text>
-  <text class="s" x="98" y="126" text-anchor="middle">Check allowed_realms</text>
+  <rect class="b1" x="20" y="60" width="180" height="84" rx="9"/>
+  <text class="t" x="110" y="86" text-anchor="middle">1. Parse NAI</text>
+  <text class="c" x="110" y="106" text-anchor="middle">user@uni.example.com</text>
+  <text class="s" x="110" y="126" text-anchor="middle">Check allowed_realms</text>
 
   <!-- Step 2 -->
-  <rect class="b2" x="208" y="60" width="184" height="84" rx="9"/>
-  <text class="t" x="300" y="86" text-anchor="middle">2. DNS NAPTR</text>
-  <text class="c" x="300" y="106" text-anchor="middle">x-eduroam:radius.tls</text>
-  <text class="s" x="300" y="126" text-anchor="middle">aaa+auth:radius.tls.tcp</text>
+  <rect class="b2" x="232" y="60" width="184" height="84" rx="9"/>
+  <text class="t" x="324" y="86" text-anchor="middle">2. DNS NAPTR</text>
+  <text class="c" x="324" y="106" text-anchor="middle">x-eduroam:radius.tls</text>
+  <text class="s" x="324" y="126" text-anchor="middle">aaa+auth:radius.tls.tcp</text>
 
   <!-- Step 3 -->
-  <rect class="b3" x="424" y="60" width="176" height="84" rx="9"/>
-  <text class="t" x="512" y="86" text-anchor="middle">3. DNS SRV</text>
-  <text class="c" x="512" y="106" text-anchor="middle">RFC 2782 order</text>
-  <text class="s" x="512" y="126" text-anchor="middle">Priority &amp; weight sort</text>
+  <rect class="b3" x="448" y="60" width="176" height="84" rx="9"/>
+  <text class="t" x="536" y="86" text-anchor="middle">3. DNS SRV</text>
+  <text class="c" x="536" y="106" text-anchor="middle">RFC 2782 order</text>
+  <text class="s" x="536" y="126" text-anchor="middle">Priority &amp; weight sort</text>
 
   <!-- Step 4 -->
-  <rect class="b4" x="632" y="60" width="208" height="84" rx="9"/>
-  <text class="t" x="736" y="86" text-anchor="middle" fill="#6ee7b7">4. RadSec Peer Pool</text>
-  <text class="c" x="736" y="106" text-anchor="middle">mTLS + SAN verify</text>
-  <text class="s" x="736" y="126" text-anchor="middle">Bounded max_dynamic_peers</text>
+  <rect class="b4" x="656" y="60" width="208" height="84" rx="9"/>
+  <text class="t" x="760" y="86" text-anchor="middle" fill="#6ee7b7">4. RadSec Peer Pool</text>
+  <text class="c" x="760" y="106" text-anchor="middle">mTLS + SAN verify</text>
+  <text class="s" x="760" y="126" text-anchor="middle">Bounded max_dynamic_peers</text>
 
   <!-- Cache box (generous width) -->
-  <rect class="bc" x="150" y="186" width="510" height="72" rx="9"/>
-  <text class="t" x="405" y="212" text-anchor="middle" fill="#fcd34d">Bounded TTL &amp; Negative DNS Cache</text>
-  <text class="s" x="405" y="232" text-anchor="middle">Positive TTL clamped to min_ttl_seconds..max_ttl_seconds</text>
-  <text class="s" x="405" y="248" text-anchor="middle">NXDOMAIN / timeouts cached for negative_ttl_seconds</text>
+  <rect class="bc" x="174" y="186" width="510" height="72" rx="9"/>
+  <text class="t" x="429" y="212" text-anchor="middle" fill="#fcd34d">Bounded TTL &amp; Negative DNS Cache</text>
+  <text class="s" x="429" y="232" text-anchor="middle">Positive TTL clamped to min_ttl_seconds..max_ttl_seconds</text>
+  <text class="s" x="429" y="248" text-anchor="middle">NXDOMAIN / timeouts cached for negative_ttl_seconds</text>
 
   <!-- Arrows -->
-  <line class="arr" x1="176" y1="102" x2="200" y2="102" marker-end="url(#m-b)"/>
-  <line class="arr" x1="392" y1="102" x2="416" y2="102" marker-end="url(#m-b)"/>
-  <line class="arr" x1="600" y1="102" x2="624" y2="102" marker-end="url(#m-b)"/>
-  <line class="arr-y" x1="300" y1="144" x2="300" y2="178" marker-end="url(#m-y)"/>
-  <line class="arr-y" x1="512" y1="144" x2="512" y2="178" marker-end="url(#m-y)"/>
+  <line class="arr" x1="200" y1="102" x2="224" y2="102" marker-end="url(#m-b)"/>
+  <line class="arr" x1="416" y1="102" x2="440" y2="102" marker-end="url(#m-b)"/>
+  <line class="arr" x1="624" y1="102" x2="648" y2="102" marker-end="url(#m-b)"/>
+  <line class="arr-y" x1="324" y1="144" x2="324" y2="178" marker-end="url(#m-y)"/>
+  <line class="arr-y" x1="536" y1="144" x2="536" y2="178" marker-end="url(#m-y)"/>
 </svg>

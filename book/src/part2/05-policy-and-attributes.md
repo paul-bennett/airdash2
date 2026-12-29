@@ -11,7 +11,7 @@ Because the entire YAML pipeline compiles down to pure Haskell `Policy` combinat
 
 ## 1. Route Matching: Order, Criteria & Predicates
 
-Routes are evaluated **top to bottom** in the order they appear under `routes:`. The **first** route whose `match:` block succeeds handles the packet; if no route matches, Airdash falls back to its default behavior (rejecting or dropping the unmatched request).
+Routes are evaluated **top to bottom** in the order they appear under `routes:`. The **first** route whose `match:` block succeeds handles the packet; if no route matches, Airdash falls back to its default behaviour (rejecting or dropping the unmatched request).
 
 Every field inside `match:` is optional, and all specified fields are combined with logical **AND**. An omitted `match:` block matches every packet (useful as a catch-all final route).
 
@@ -21,7 +21,7 @@ routes:
     match:
       packet_codes: [access-request]
       client_ids: [campus-edge, branch-wlc]
-      realm_suffix: corp.example
+      realm_suffix: corp.example.com
       attr_present:
         - EAP-Message
         - Calling-Station-Id
@@ -30,7 +30,7 @@ routes:
     transforms:
       - op: add
         attr: Operator-Name
-        value: "1corp.example"
+        value: "1corp.example.com"
     action:
       type: forward
       targets: [idp-primary]
@@ -43,11 +43,11 @@ routes:
 | `packet_codes` | list of strings | Matches if the inbound packet code is in the list: `access-request`, `accounting-request`, `coa-request`, `disconnect-request`, `status-server` (case-insensitive). |
 | `client_ids` | list of client IDs | Matches if the authenticated source client's `id` is in the list. |
 | `realm_exact` | string | Case-insensitive exact match against the packet's RFC 7542 routing realm extracted from `User-Name`. |
-| `realm_suffix` | string | Case-insensitive DNS-label suffix match against the routing realm (e.g., `corp.example` matches `corp.example` and `eng.corp.example`, but **not** `evilcorp.example`). |
+| `realm_suffix` | string | Case-insensitive DNS-label suffix match against the routing realm (e.g., `corp.example.com` matches `corp.example.com` and `eng.corp.example.com`, but **not** `evilcorp.example.com`). |
 | `attr_present` | list of attribute names | Matches only if **every** listed attribute exists in the packet (resolved via the loaded RADIUS dictionaries). |
 | `attr_equals` | map of `Attr: Value` | Matches only if **every** listed attribute exists and equals the given string representation. |
 
-> **Tip:** Put specific routes (such as `realm_exact: "guest.corp.example"` or `client_ids: [vpn-gateway]`) **above** broader suffix or catch-all routes. Because first-match wins, ordering is explicit and easy to audit in code review.
+> **Tip:** Put specific routes (such as `realm_exact: "guest.corp.example.com"` or `client_ids: [vpn-gateway]`) **above** broader suffix or catch-all routes. Because first-match wins, ordering is explicit and easy to audit in code review.
 
 ## 2. AVP Transforms (`set`, `add`, `delete`, `strip_decoration`)
 
@@ -58,14 +58,14 @@ routes:
   - name: normalize-and-tag
     match:
       packet_codes: [access-request]
-      realm_suffix: partner.example
+      realm_suffix: partner.example.com
     transforms:
       - op: strip_decoration
       - op: delete
         attr: Filter-Id
       - op: set
         attr: Operator-Name
-        value: "1airdash.example"
+        value: "1airdash.example.com"
       - op: add
         attr: Reply-Message
         value: "Routed via Airdash edge"
@@ -85,23 +85,23 @@ routes:
 
 Attribute names are validated against the compiled RADIUS dictionaries (including standard RFC attributes, VSAs, and RFC 6929 Extended attributes) during `--check-config`, catching typos before reload.
 
-## 3. RFC 7542 NAI Normalization & Realm Decoration Stripping
+## 3. RFC 7542 NAI Normalisation & Realm Decoration Stripping
 
 In roaming federations and multi-tenant networks, the `User-Name` attribute (Attr 1) carries a **Network Access Identifier (NAI)** defined by **RFC 7542**. Real-world devices send four distinct shapes:
 
-1. **Standard NAI:** `alice@eng.corp.example`
-2. **Privacy / anonymous outer NAI (EAP):** `@eng.corp.example` (or `anonymous@eng.corp.example`)
+1. **Standard NAI:** `alice@eng.corp.example.com`
+2. **Privacy / anonymous outer NAI (EAP):** `@eng.corp.example.com` (or `anonymous@eng.corp.example.com`)
 3. **Bare username (no realm):** `alice`
-4. **Decorated multi-hop roaming NAI (RFC 7542 §2.7):** `home.example!alice@visited.example` or `home.example!mid.example!alice@visited.example`
+4. **Decorated multi-hop roaming NAI (RFC 7542 §2.7):** `home.example.com!alice@visited.example.com` or `home.example.com!mid.example.com!alice@visited.example.com`
 
 Airdash parses every `User-Name` strictly in `Network.Radius'.NAI` (`parseNai`):
 
 - **Strict RFC 7542 validation:** Rejects empty strings, UTF-8 lengths > 253 octets, ASCII/Unicode control or BIDI/format characters, multiple `@` signs, invalid DNS realm labels, and legacy RFC 4282 backslash escaping (`\`).
-- **Canonical routing realm (`naiRoutingRealm`):** Route matchers (`realm_exact`, `realm_suffix`) match against the **outermost routing realm** (lowercased). For `home.example!alice@visited.example`, the routing realm is `visited.example`.
-- **Peeling one hop (`strip_decoration`):** When your proxy owns `visited.example` and forwards toward `home.example`, enabling `op: strip_decoration` (or `strip_decoration: true` on a `forward`, `mux`, `load_balance`, or `dynamic_discovery` action) peels the outermost realm:
-  - `home.example!alice@visited.example` → `alice@home.example`
-  - `home.example!mid.example!alice@visited.example` → `home.example!alice@mid.example`
-  - Undecorated NAIs (`alice@home.example`) are left untouched.
+- **Canonical routing realm (`naiRoutingRealm`):** Route matchers (`realm_exact`, `realm_suffix`) match against the **outermost routing realm** (lowercased). For `home.example.com!alice@visited.example.com`, the routing realm is `visited.example.com`.
+- **Peeling one hop (`strip_decoration`):** When your proxy owns `visited.example.com` and forwards toward `home.example.com`, enabling `op: strip_decoration` (or `strip_decoration: true` on a `forward`, `mux`, `load_balance`, or `dynamic_discovery` action) peels the outermost realm:
+  - `home.example.com!alice@visited.example.com` → `alice@home.example.com`
+  - `home.example.com!mid.example.com!alice@visited.example.com` → `home.example.com!alice@mid.example.com`
+  - Undecorated NAIs (`alice@home.example.com`) are left untouched.
 
 This guarantees that intermediate proxies never accidentally leak visited-network routing decorations into the home IdP's authentication backend.
 

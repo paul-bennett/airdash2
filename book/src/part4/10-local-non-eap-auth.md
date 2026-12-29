@@ -2,6 +2,8 @@
 
 While Airdash excels as a RadSec proxy and multiplexer, it is also a complete local authentication server. Without forwarding to an external RADIUS server — and without a single line of C-FFI cryptography — Airdash authenticates **PAP** (RFC 2865 §5.2 & RFC 9765 §5.1.1), **CHAP** (RFC 2865 §5.3 / RFC 1994), **MS-CHAPv1** (RFC 2433), and **MS-CHAPv2** (RFC 2759) directly against any configured backend, and derives **RFC 3079** encrypted MPPE session keys (`MS-MPPE-Send-Key` / `MS-MPPE-Recv-Key`) automatically.
 
+> **Thistle University Capstone — Stage 4:** Across Part IV (Chapters 10–12), Thistle University retires its legacy FreeRADIUS IdPs (`book/examples/04-local-eap-backends.yaml`), terminating 802.1X EAP locally for `thistle-wlc-01` against PostgreSQL (`pg.thistle.example.com`) and authenticating VPN staff via pure-Haskell LDAPS (`ldaps.thistle.example.com`).
+
 ## 1. Configuring Local Authentication (`type: authenticate`)
 
 A local authentication route pairs a `backend:` (Chapter 12) with an authentication `mode:` (`lookup` or `external`) and optional `reply_attrs:` mutations:
