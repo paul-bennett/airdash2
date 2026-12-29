@@ -40,7 +40,7 @@ routes:
 
 ### Choosing Between `fallback` and `spool`
 
-| `mode` | Behavior on Inbound `Accounting-Request` | Best For |
+| `mode` | Behaviour on Inbound `Accounting-Request` | Best For |
 |---|---|---|
 | **`fallback`** *(default)* | Attempts live delivery to `target` first. If the upstream replies with `Accounting-Response`, Airdash relays it immediately without touching disk. If the upstream is dead, drained, or times out, Airdash appends the packet to the disk WAL and returns `Accounting-Response` to the NAS. | Low-latency real-time billing with automatic outage protection. |
 | **`spool`** | Always persists the packet to the disk WAL first and immediately returns `Accounting-Response` to the NAS, decoupling NAS acknowledgement latency completely from slow or distant billing upstreams. The background worker delivers all records asynchronously. | High-latency WAN billing links, batch analytics collectors, or smoothing massive NAS reboot storms (`Accounting-On`/`Off`). |
@@ -105,6 +105,6 @@ Accounting records do more than feed billing databases: they also tell Airdash w
 ## Key Source References
 
 - `packages/airdash-server/src/Airdash/Accounting/Detail.hs` — `DetailWalConfig`, `ADW1` CRC-32 framing, atomic checkpointing, and `startDetailWalReplayer`
-- `packages/airdash-server/src/Airdash/Retransmit.hs` — `applyAcctDelayTime` RFC 2866 §4.1 delay computation
+- `packages/airdash-client/src/Airdash/Retransmit.hs` — `applyAcctDelayTime` RFC 2866 §4.1 delay computation
 - `packages/airdash-server/src/Airdash/Config.hs` — `detail_wal:` and `type: acct_spool` YAML parsers
 - `packages/airdash-ctl/src/Airdash/Ctl.hs` — `acct-wal status` (`GET /v1/acct-wal`) and `acct-wal flush` (`POST /v1/acct-wal/flush`)

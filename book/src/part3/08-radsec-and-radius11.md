@@ -65,7 +65,7 @@ upstreams:
 | `crl_file` | — | Path to a PEM or DER X.509 CRL bundle (requires `ca_file`). |
 | `ocsp_enabled` | `false` | Enable active HTTP RFC 6960 OCSP revocation checks against the cert's AIA URL or `ocsp_responder_url`. |
 | `ocsp_responder_url` | — | Optional explicit HTTP(S) OCSP responder URL overriding the certificate's AIA extension. |
-| `ocsp_fail_mode` | `soft_fail` | Behavior on OCSP network/timeout errors (`soft_fail` or `hard_fail`). An explicit `revoked` response **always** rejects. |
+| `ocsp_fail_mode` | `soft_fail` | Behaviour on OCSP network/timeout errors (`soft_fail` or `hard_fail`). An explicit `revoked` response **always** rejects. |
 | `ocsp_timeout_ms` | `3000` | HTTP OCSP responder timeout in milliseconds. |
 | `insecure_skip_verify` | `false` | Disable server certificate verification (testing only — never use in production). |
 
@@ -137,7 +137,7 @@ When `security.enable_protocol_error: true` *(default)* is active on TCP or RadS
 
 ### RFC 9765 RADIUS/1.1 & Transparent Protocol Bridging
 
-**RFC 9765 (RADIUS/1.1)** modernizes RADIUS over TLS 1.3 by negotiating the ALPN token **`"radius/1.1"`**:
+**RFC 9765 (RADIUS/1.1)** modernises RADIUS over TLS 1.3 by negotiating the ALPN token **`"radius/1.1"`**:
 
 - **Zero MD5 on the wire:** Eliminates the MD5 Response Authenticator, `Message-Authenticator` HMAC-MD5, and MD5 password obfuscation — relying entirely on TLS 1.3 AEAD encryption and integrity.
 - **No 8-bit packet-ID ceiling:** Removes the 256-in-flight-ID limit per connection.

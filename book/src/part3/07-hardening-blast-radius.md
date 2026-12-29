@@ -63,7 +63,7 @@ security:
 ### How Airdash Enforces Blast-RADIUS Controls
 
 1. **First-AVP `Message-Authenticator` Placement:** When Airdash signs outbound `Access-*` requests and replies on RADIUS/1.0, it places `Message-Authenticator` (Attr 80, HMAC-MD5) as the **first AVP** in the packet, following the post-Blast-RADIUS remediation guidance so the MAC covers the header before any attacker-controlled `Proxy-State` or trailing attributes.
-2. **Inbound Verification (`require_message_authenticator`):** Every inbound `Access-Request` (and every `Access-Accept` / `Access-Reject` / `Access-Challenge` from an upstream) must carry a valid `Message-Authenticator`. Unsigned or tampered packets are silently discarded and counted in Prometheus (`airdash_packets_dropped_total`).
+2. **Inbound Verification (`require_message_authenticator`):** Every inbound `Access-Request` (and every `Access-Accept` / `Access-Reject` / `Access-Challenge` from an upstream) must carry a valid `Message-Authenticator`. Unsigned or tampered packets are silently discarded and counted in Prometheus (`airdash_packets_dropped{reason="auth_failed"}`).
 3. **Proxy-State Attack Block (`limit_proxy_state`):** Even when `require_message_authenticator` is left `false` for legacy single-hop NAS compatibility, `limit_proxy_state: true` *(default)* rejects any `Access-Request` that contains `Proxy-State` (Attr 33) without `Message-Authenticator` — blocking the classic Blast-RADIUS proxy-injection vector.
 4. **All-Packet Signing (`require_message_authenticator_all`):** Extends mandatory `Message-Authenticator` checks to `Accounting-*`, `CoA-*`, and `Disconnect-*` packets as recommended by `draft-ietf-radext-deprecating-radius`.
 
