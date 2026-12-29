@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 310" role="img" aria-labelledby="title desc">
+  <title id="title">Classic RFC 5176 CoA vs. Reverse CoA over RadSec</title>
+  <desc id="desc">Comparison showing classic UDP/3799 CoA blocked by NAT and firewalls versus Reverse CoA traveling backwards over an existing peer-initiated RadSec TLS tunnel.</desc>
+  <defs>
+    <style>
+      .bg { fill: #0f172a; stroke: #334155; stroke-width: 1.5; }
+      .heading { font: 600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #94a3b8; letter-spacing: 0.04em; text-transform: uppercase; }
+      .ep { fill: #1e293b; stroke: #64748b; stroke-width: 1.8; }
+      .fw { fill: #450a0a; stroke: #f87171; stroke-width: 1.8; stroke-dasharray: 5 3; }
+      .tun { fill: #064e3b; stroke: #34d399; stroke-width: 1.8; }
+      .t { font: 700 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #f8fafc; }
+      .s { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #cbd5e1; }
+      .c { font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #7dd3fc; }
+      .a-b { fill: none; stroke: #38bdf8; stroke-width: 2; }
+      .a-r { fill: none; stroke: #f87171; stroke-width: 2; stroke-dasharray: 5 3; }
+      .a-g { fill: none; stroke: #34d399; stroke-width: 2.2; }
+    </style>
+    <marker id="m-b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="m-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" x="1" y="1" width="818" height="308" rx="12"/>
+
+  <!-- Top Panel: Classic UDP CoA -->
+  <text class="heading" x="24" y="32">Classic RFC 5176 CoA (Requires Inbound UDP/3799 Through Firewall / NAT)</text>
+
+  <rect class="ep" x="24" y="50" width="160" height="68" rx="10"/>
+  <text class="t" x="104" y="79" text-anchor="middle">Branch NAS</text>
+  <text class="s" x="104" y="99" text-anchor="middle">Behind NAT</text>
+
+  <rect class="fw" x="330" y="50" width="144" height="68" rx="10"/>
+  <text class="t" x="402" y="79" text-anchor="middle" fill="#fca5a5">NAT / Firewall</text>
+  <text class="s" x="402" y="99" text-anchor="middle">Blocks UDP/3799</text>
+
+  <rect class="ep" x="630" y="50" width="166" height="68" rx="10"/>
+  <text class="t" x="713" y="79" text-anchor="middle">Airdash Server</text>
+  <text class="s" x="713" y="99" text-anchor="middle">Originates CoA</text>
+
+  <line class="a-b" x1="184" y1="68" x2="622" y2="68" marker-end="url(#m-b)"/>
+  <text class="s" x="256" y="61" text-anchor="middle">Auth / Acct (1812/1813)</text>
+
+  <line class="a-r" x1="630" y1="100" x2="482" y2="100"/>
+  <text class="t" x="478" y="105" text-anchor="middle" fill="#f87171">✕</text>
+  <text class="s" x="554" y="114" text-anchor="middle" fill="#fca5a5">CoA UDP/3799 blocked</text>
+
+  <!-- Divider -->
+  <line x1="24" y1="148" x2="796" y2="148" stroke="#1e293b" stroke-width="1.5" stroke-dasharray="6 4"/>
+
+  <!-- Bottom Panel: Reverse CoA -->
+  <text class="heading" x="24" y="178">Reverse CoA over RadSec (draft-ietf-radext-reverse-coa-08)</text>
+
+  <rect class="ep" x="24" y="198" width="160" height="82" rx="10"/>
+  <text class="t" x="104" y="232" text-anchor="middle">Branch NAS</text>
+  <text class="s" x="104" y="252" text-anchor="middle">Initiates outbound TLS</text>
+
+  <rect class="tun" x="228" y="198" width="358" height="82" rx="10"/>
+  <text class="c" x="407" y="220" text-anchor="middle" fill="#6ee7b7">Existing Bidirectional RadSec TLS Tunnel (TCP/2083)</text>
+  <line class="a-b" x1="252" y1="238" x2="556" y2="238" marker-end="url(#m-b)"/>
+  <text class="s" x="407" y="233" text-anchor="middle">Auth / Acct (NAS → Server)</text>
+  <line class="a-g" x1="562" y1="264" x2="258" y2="264" marker-end="url(#m-g)"/>
+  <text class="s" x="407" y="259" text-anchor="middle" fill="#6ee7b7">Reverse CoA / Disconnect (Server → NAS)</text>
+
+  <rect class="ep" x="630" y="198" width="166" height="82" rx="10"/>
+  <text class="t" x="713" y="228" text-anchor="middle">Airdash Server</text>
+  <text class="c" x="713" y="248" text-anchor="middle">ReverseCoaRegistry</text>
+  <text class="s" x="713" y="266" text-anchor="middle">Acct-Session-Id affinity</text>
+
+  <line class="a-b" x1="184" y1="238" x2="220" y2="238" marker-end="url(#m-b)"/>
+  <line class="a-g" x1="228" y1="264" x2="192" y2="264" marker-end="url(#m-g)"/>
+  <line class="a-b" x1="586" y1="238" x2="622" y2="238" marker-end="url(#m-b)"/>
+  <line class="a-g" x1="630" y1="264" x2="594" y2="264" marker-end="url(#m-g)"/>
+</svg>

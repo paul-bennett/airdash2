@@ -143,7 +143,7 @@ At the root of the repository, `cabal.project` declares six local packages that 
 
 ### Initial Setup and Full Build
 
-From the root of the `airdash2` checkout:
+From the root of the `airdash` checkout:
 
 ```bash
 # 1. Fetch the latest Hackage package index (run periodically or on a fresh machine)

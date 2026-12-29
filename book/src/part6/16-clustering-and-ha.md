@@ -1,14 +1,21 @@
 # Chapter 16: Multi-Node Clustering & High Availability
 
-A single Airdash node handles 50k+ packets/second, but carrier and enterprise AAA deployments require **active-active multi-node high availability** across availability zones so a host failure or rolling upgrade never interrupts authentication.
+A single Airdash server can push over 50,000 packets per second, which is more than enough throughput for most campuses or regional ISPs. Even so, nobody wants a single host reboot or kernel patch to knock out Wi-Fi and VPN logins. Production AAA almost always runs as two or more active-active nodes behind an L4 load balancer (ECMP, Anycast, MetalLB, or a hardware ADC).
 
-Running multiple stateless proxies behind an L4 load balancer (ECMP, Anycast, MetalLB, or F5/HAProxy) immediately introduces four shared-state problems: multi-round EAP `State` pinning, active accounting sessions, packet deduplication, and per-client rate limiting. Airdash solves all four with a **100% pure-Haskell Redis / Valkey RESP2+TLS clustering layer** (`Airdash.Cluster.Redis` and `Airdash.Cluster.State`) that degrades gracefully to local STM if the Redis/Valkey tier ever becomes unreachable.
+The moment you put two RADIUS servers behind a stateless load balancer, four subtle failure modes show up:
 
----
+1. **Broken EAP handshakes:** Round 1 of an EAP-TLS or PEAP exchange hits Node A; round 2 lands on Node B, which has never seen that `State` token and forwards it to the wrong upstream.
+2. **Split-brain session tables:** `Accounting-Start` lands on Node A, so when an operator runs `airdash-ctl coa disconnect` against Node B, Node B doesn't know the session exists.
+3. **Duplicate retries:** A NAS retransmits a UDP packet that lands on a second node, bypassing Node A's local RFC 5080 deduplication cache.
+4. **Uneven rate limiting:** A misbehaving NAS spreads traffic across three nodes and gets three times its intended `max_client_pps` allowance.
 
-## 1. Configuring `cluster:` with Redis / Valkey
+Airdash handles all four through a pure-Haskell Redis/Valkey clustering layer (`Airdash.Cluster.Redis` and `Airdash.Cluster.State`) that shares ephemeral state across nodes while refusing to make Redis a single point of failure.
 
-Enable horizontal state sharing at the top level of `airdash.yaml`:
+![Active-Active Airdash HA Cluster with Fail-Open Valkey/Redis State](../images/ha-cluster-failopen.svg)
+
+## Configuring `cluster:` with Redis or Valkey
+
+Add the `cluster:` block to every node in the pool, pointing at the same Valkey or Redis endpoint and using the same `key_prefix`:
 
 ```yaml
 cluster:
@@ -25,48 +32,49 @@ cluster:
     ca_file: /etc/airdash/corp-ca.crt
 ```
 
-Because `Airdash.Cluster.Redis` speaks the Redis/Valkey RESP2 wire protocol over pure-Haskell TCP/TLS (with zero `libhiredis` C-FFI), it works identically with **Valkey**, **Redis**, AWS ElastiCache, and GCP Memorystore.
+Because `Airdash.Cluster.Redis` speaks RESP2 directly over pure-Haskell TCP/TLS without `libhiredis`, it works the same way against self-hosted **Valkey**, **Redis**, AWS ElastiCache, or GCP Memorystore. Always enable `tls:` and authentication when traffic crosses a shared VPC or availability-zone boundary.
 
----
+## What Gets Replicated
 
-## 2. What State Is Shared Across Nodes
+With `cluster.enabled: true`, `ClusterStateStore` plugs fail-open hooks into four subsystems:
 
-When `cluster.enabled: true`, `ClusterStateStore` wires fail-open hooks into four subsystems:
-
-| Subsystem | Cluster Operation | Why It Matters in Active-Active HA |
+| Subsystem | Operations | Practical Effect |
 |---|---|---|
-| **EAP / MFA `State` Pinning** | `cssPutChallengePin` / `cssLookupChallengePin` | If round 1 of an EAP-TLS or PEAP handshake hits Node A and round 2 lands on Node B behind ECMP, Node B resolves `(ClientId, State)` from Valkey and pins it to the exact same upstream target. |
-| **Live `SessionTable`** | `cssPutSession` / `cssLookupSession` / `cssDeleteSession` | An `Accounting-Start` ingested on Node A is immediately visible on Node B for `airdash-ctl session list` and RFC 5176 CoA/Disconnect origination. |
-| **RFC 5080 Deduplication** | `cssClaimDedup` | Retransmitted UDP requests landing on a different node are recognized as duplicates instead of double-authenticating or double-billing. |
-| **Distributed Rate Limits** | `cssIncrementRateLimit` | Coordinates per-peer burst and failure throttling across the fleet. |
+| **EAP / MFA `State` Pinning** | `cssPutChallengePin`, `cssLookupChallengePin` | Multi-round EAP handshakes stay pinned to the same upstream even when consecutive UDP packets hit different Airdash nodes. |
+| **Live `SessionTable`** | `cssPutSession`, `cssLookupSession`, `cssDeleteSession` | Active sessions ingested on one node are immediately queryable and disconnectable via CoA from any other node. |
+| **RFC 5080 Deduplication** | `cssClaimDedup` | Retransmitted requests landing on a sibling node are deduplicated instead of double-authenticating or double-billing. |
+| **Distributed Rate Limits** | `cssIncrementRateLimit` | Per-peer burst limits track traffic across the whole fleet rather than per host. |
 
----
+## Why Fail-Open Matters (and How the Circuit Breaker Works)
 
-## 3. Fail-Open Local STM Degradation & Circuit Breaker
+There is one golden rule in AAA architecture: **a cache outage must never cause an authentication outage.** If your Valkey cluster fails over for 15 seconds, Airdash should keep authenticating users rather than timing out every login on the network.
 
-An AAA cluster must **never** turn a Redis/Valkey hiccup into a network-wide Wi-Fi outage. Airdash enforces a strict **fail-open** design:
+Airdash enforces this with a tight timeout and a local circuit breaker:
 
-1. Every cluster lookup/write is bounded by `cluster.timeout_ms` (default `500` ms).
-2. If Valkey times out or drops a connection, `Airdash.Cluster.State` trips an internal circuit breaker for `cluster.circuit_cooldown_ms` (default `5000` ms), logs a warning, and increments cluster error telemetry.
-3. While the circuit is open, every node seamlessly serves traffic from its **local sharded STM caches** (`ChallengePinCache`, `SessionTable`, `DedupCache`) with zero added latency.
-4. Once `circuit_cooldown_ms` elapses, Airdash probes Valkey again and resumes cross-node replication automatically.
+1. Every Redis/Valkey call is bounded by `cluster.timeout_ms` (default `500` ms; in a low-latency LAN, `150`–`250` ms is often even better).
+2. If a call times out or errors, `Airdash.Cluster.State` trips its circuit breaker for `cluster.circuit_cooldown_ms` (default `5000` ms), logs a warning, and increments the cluster fallback counter in Prometheus.
+3. While the circuit is open, each node skips Redis entirely and serves from its **local sharded STM caches** (`ChallengePinCache`, `SessionTable`, `DedupCache`) at full local speed.
+4. Once the cooldown expires, the next operation probes Valkey automatically and resumes replication as soon as it recovers.
 
----
+> **Load-balancer tip:** Even with Valkey clustering enabled, configure your L4 load balancer for **source-IP (or 5-tuple) session affinity** whenever possible. Affinity keeps most multi-round EAP packets on the same Airdash node so local STM handles them in nanoseconds, while Valkey acts as your safety net during node drains, failovers, or ECMP route shifts.
 
-## 4. Production Deployment Patterns (systemd & Kubernetes)
+## Running in Production: systemd and Kubernetes
 
-### systemd (`packaging/airdash-server.service`)
+### Bare-Metal Linux & VMs (`systemd`)
 
-For bare-metal Linux or VM deployments, the repository ships a hardened systemd unit (`packaging/airdash-server.service`) running as a dedicated unprivileged `airdash` user with `CAP_NET_BIND_SERVICE`, `NoNewPrivileges=true`, `ProtectSystem=strict`, `ExecReload=/bin/kill -HUP $MAINPID`, and graceful shutdown aligned with `security.shutdown_drain_timeout_ms`.
+The repository includes a hardened unit file at `packaging/airdash-server.service`. It runs as an unprivileged `airdash` user, grants only `CAP_NET_BIND_SERVICE` so Airdash can bind ports 1812/1813/2083 without `root`, locks down the filesystem with `ProtectSystem=strict` and `NoNewPrivileges=true`, and wires `systemctl reload airdash-server` to `SIGHUP`.
 
-### Kubernetes & Container Deployments
+### Kubernetes & Containers
 
-- Use the multi-stage `Dockerfile` (non-root UID `10001`, `/usr/share/airdash/dictionaries`, `proto_dict_datadir` preconfigured).
-- Point `livenessProbe` at `GET /healthz` and `readinessProbe` at `GET /readyz` on `admin.listen`.
-- Set `terminationGracePeriodSeconds` slightly higher than `security.shutdown_drain_timeout_ms` (e.g., `15s` vs. `5000 ms`) so in-flight RADIUS requests complete before pod teardown.
-- Mount secrets (`secret_file`, `bearer_token_file`, TLS keys) via Kubernetes Secrets / CSI volumes and trigger `airdash-ctl reload-tls` on rotation.
+When running the multi-stage `Dockerfile` image in Kubernetes:
 
----
+- Set `livenessProbe` to `GET /healthz` and `readinessProbe` to `GET /readyz` on `admin.listen`.
+- Give `terminationGracePeriodSeconds` a comfortable margin above `security.shutdown_drain_timeout_ms` (for example, `15s` vs. `5000 ms`) so in-flight requests finish before the pod is killed.
+- Mount `secret_file`, `bearer_token_file`, and TLS certificates from Kubernetes Secrets or a CSI provider, and trigger `airdash-ctl reload-tls` on rotation.
+
+> **Gotcha:** On a Kubernetes `LoadBalancer` Service (or MetalLB), always set `externalTrafficPolicy: Local` for UDP RADIUS listeners. Without it, kube-proxy SNATs inbound packets to the cluster node IP, breaking `clients[].address` CIDR matching and causing Airdash to drop NAS traffic as `unknown_client`.
+
+Running multiple nodes is only half the operational story: you also need to know what those nodes are doing at 3 a.m. In the next chapter, we wire up OpenTelemetry traces, structured logs, and Prometheus metrics so every packet leaves a clear trail.
 
 ## Key Source References
 

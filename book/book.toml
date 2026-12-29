@@ -12,10 +12,10 @@ create-missing = false
 [output.html]
 default-theme = "navy"
 preferred-dark-theme = "navy"
-git-repository-url = "https://github.com/paul-bennett/airdash2"
+git-repository-url = "https://github.com/paul-bennett/airdash"
 git-repository-icon = "fa-github"
-edit-url-template = "https://github.com/paul-bennett/airdash2/edit/main/book/{path}"
-site-url = "/airdash2/"
+edit-url-template = "https://github.com/paul-bennett/airdash/edit/main/book/{path}"
+site-url = "/airdash/"
 no-section-label = false
 
 [output.html.fold]

@@ -2,8 +2,6 @@
 
 While Airdash excels as a RadSec proxy and multiplexer, it is also a complete local authentication server. Without forwarding to an external RADIUS server — and without a single line of C-FFI cryptography — Airdash authenticates **PAP** (RFC 2865 §5.2 & RFC 9765 §5.1.1), **CHAP** (RFC 2865 §5.3 / RFC 1994), **MS-CHAPv1** (RFC 2433), and **MS-CHAPv2** (RFC 2759) directly against any configured backend, and derives **RFC 3079** encrypted MPPE session keys (`MS-MPPE-Send-Key` / `MS-MPPE-Recv-Key`) automatically.
 
----
-
 ## 1. Configuring Local Authentication (`type: authenticate`)
 
 A local authentication route pairs a `backend:` (Chapter 12) with an authentication `mode:` (`lookup` or `external`) and optional `reply_attrs:` mutations:
@@ -24,8 +22,6 @@ routes:
 ```
 
 When `mode: lookup` *(default)* is used, Airdash fetches the user's stored password record and reply attributes from the backend, inspects the inbound `Access-Request` to determine whether the NAS sent PAP, CHAP, MS-CHAPv1, or MS-CHAPv2 attributes, and verifies the credentials in memory using `Network.Radius'.Auth` and `Network.Radius'.MSCHAP`.
-
----
 
 ## 2. Password Storage Formats & Protocol Compatibility
 
@@ -51,8 +47,6 @@ Because PHC strings embed cost parameters (`m`, `t`, `p` for Argon2; `ln`, `r`, 
 - **MS-CHAPv1 / MS-CHAPv2 (and PEAPv0):** The protocol mathematically requires the user's **NT-hash** (`MD4(UTF-16LE(password))`) — storing `{nt}<32-hex>` avoids keeping cleartext passwords on disk while still supporting Windows/macOS VPN and PEAP clients.
 - **CHAP & EAP-PWD:** Both protocols require the cleartext password to compute the per-session challenge response.
 
----
-
 ## 3. Constant-Time, Length-Hiding PAP & RFC 1994 CHAP
 
 ### PAP (`Network.Radius'.Auth.verifyPap`)
@@ -67,16 +61,12 @@ For RFC 2865 §5.3 / RFC 1994 CHAP, Airdash reads `CHAP-Password` (Attr 3: 1-byt
 
 > **FIPS Mode Note:** When `security.fips_mode: true` is active (Chapter 7), local CHAP-MD5 is automatically rejected (`rcFipsMode = True`) because CHAP depends on MD5.
 
----
-
 ## 4. MS-CHAPv1 (RFC 2433) & MS-CHAPv2 (RFC 2759)
 
 Airdash implements pure-Haskell MD4, DES, SHA-1, and NT-hash primitives in `Network.Radius'.MSCHAP` — zero OpenSSL or `ntlm_auth` dependencies required:
 
 - **MS-CHAPv1 (RFC 2433):** Reads Microsoft VSA `MS-CHAP-Challenge` (Vendor 311, Type 11) and `MS-CHAP-Response` (Vendor 311, Type 1), verifies the 24-byte NT-Response against the stored cleartext password or `{nt}` NT-hash, and rejects weak LM-only responses.
 - **MS-CHAPv2 (RFC 2759):** Reads `MS-CHAP-Challenge` (16 bytes) and `MS-CHAP2-Response` (50 bytes: Ident, Flags, Peer-Challenge, Reserved, NT-Response), computes the SHA-1 ChallengeHash and 24-byte NT-Response, verifies in constant time, and emits the mutual-authentication **`MS-CHAP2-Success`** (Vendor 311, Type 26: `S=<40-hex-authenticator-response>`) attribute on `Access-Accept` (or `MS-CHAP-Error` on failure).
-
----
 
 ## 5. RFC 3079 Encrypted MPPE Key Derivation
 
@@ -87,7 +77,7 @@ VPN concentrators (PPTP/L2TP/IPsec) and 802.1X wireless controllers need per-ses
 
 On successful MS-CHAPv2 (and EAP in Chapter 11), Airdash derives the master and asymmetric send/receive session keys per **RFC 3079 §3.3**, encrypts them with the **RFC 2548 §2.4.2 / §2.4.3** salt-encrypted tunnel key format using the client's shared secret and `Request Authenticator` (or delivers them directly over TLS 1.3 in RADIUS/1.1), and attaches them automatically to the `Access-Accept` reply.
 
----
+Direct PAP, CHAP, and MS-CHAPv2 cover VPNs, switches, and broadband gateways. For enterprise Wi-Fi and wired 802.1X, devices speak EAP — which is where Chapter 11 picks up.
 
 ## Key Source References
 

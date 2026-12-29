@@ -4,8 +4,6 @@ Airdash is engineered to handle carrier-scale traffic on commodity hardware with
 
 This chapter explains the hot-path engineering behind those numbers, how to tune Linux and the GHC Runtime System (RTS), and how to reproduce benchmarks on your own hardware with a single command.
 
----
-
 ## 1. Hot-Path Architecture
 
 Five focused optimizations drive Airdash's throughput and p99 tail latency:
@@ -20,8 +18,6 @@ Five focused optimizations drive Airdash's throughput and p99 tail latency:
    Peer context is resolved once per datagram via an exact-IP map before falling back to CIDR scanning, and wall-clock `getCurrentTime` syscalls are skipped on normal `Access-Request` packets when no dual-secret rotation grace window is active.
 5. **O(1) `IdMask256` Upstream Pooling:**
    Upstream packet-ID allocation uses four unboxed `Word64` words (`countTrailingZeros`) with dynamic pool auto-scaling beyond the 256-ID UDP ceiling (Chapter 4).
-
----
 
 ## 2. GHC RTS & Linux Kernel Tuning
 
@@ -52,8 +48,6 @@ sudo sysctl -w net.core.rmem_max=16777216 net.core.rmem_default=4194304
 sudo sysctl -w net.core.wmem_max=16777216
 ```
 
----
-
 ## 3. Reproducible Hardware Benchmarks (`./scripts/benchmark.sh`)
 
 You can benchmark Airdash on any Linux or macOS machine with `./scripts/benchmark.sh` — either in Docker (zero Haskell setup required) or natively with GHC/Cabal:
@@ -74,8 +68,6 @@ You can benchmark Airdash on any Linux or macOS machine with `./scripts/benchmar
 
 > **macOS vs. Linux note:** On Linux, Docker shares the host kernel so container results closely track bare metal. On macOS, Docker Desktop / OrbStack / Colima run inside a Linux VM with capped vCPUs; `./scripts/benchmark.sh` prints both host and container-visible CPUs/RAM so caps are obvious. For bare-metal Apple Silicon numbers, run `./scripts/benchmark.sh --native`.
 
----
-
 ## 4. Reference Results & Interpreting Latency
 
 On a 4-vCPU `x86_64` Linux host (server + 128 client workers + mock upstreams all sharing the same 4 vCPUs, `+RTS -N -A32m -qb0`, `udp_workers=4`):
@@ -87,9 +79,9 @@ On a 4-vCPU `x86_64` Linux host (server + 128 client workers + mock upstreams al
 | `udp-proxy` | Single-upstream UDP proxy with rekeying & MA | **8,934 pps** | 13.32 ms | 23.94 ms | 29.29 ms | 62 MiB |
 | `mux-fanout` (`f=2`) | 2-way concurrent fan-out (`all_accept`) | **5,212 pps** *(10,424 upstream pps)* | 23.85 ms | 33.09 ms | 34.92 ms | 69 MiB |
 
-Watch **p99 / p99.9 latency**, **Max Residency**, and **GC Productivity** (healthy production runs stay ≥88–95% productive): if p99 climbs while throughput plateaus, increase `-A` or `max_pool_size` on your upstreams.
+Watch **p99 / p99.9 latency**, **Max Residency**, and **GC Productivity** (healthy production runs stay at 88–95% productivity). If p99 climbs while throughput plateaus, try raising `-A` (e.g., `-A32m` or `-A64m`) or increasing `max_pool_size` on your upstreams so threads are not queuing for free packet IDs.
 
----
+Once you have verified that Airdash comfortably meets your throughput and latency targets, the final operational step is moving live traffic off your legacy servers. Chapter 19 shows how to migrate from FreeRADIUS or `radsecproxy` without a midnight cutover.
 
 ## Key Source References
 

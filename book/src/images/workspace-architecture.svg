@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 400" role="img" aria-labelledby="title desc">
+  <title id="title">Airdash Six-Package Cabal Workspace Dependency Graph</title>
+  <desc id="desc">Dependency hierarchy from proto-dict to radius-prime to airdash-common, fanning out to airdash-client, airdash-ctl, and airdash-server.</desc>
+  <defs>
+    <style>
+      .bg { fill: #0f172a; stroke: #334155; stroke-width: 1.5; }
+      .heading { font: 600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #94a3b8; letter-spacing: 0.04em; text-transform: uppercase; }
+      .pkg-core { fill: #172554; stroke: #60a5fa; stroke-width: 2; }
+      .pkg-app { fill: #064e3b; stroke: #34d399; stroke-width: 2; }
+      .pkg-name { font: 700 14.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #f8fafc; }
+      .pkg-desc { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #cbd5e1; }
+      .edge { fill: none; stroke: #94a3b8; stroke-width: 2; }
+    </style>
+    <marker id="m-dep" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" x="1" y="1" width="758" height="398" rx="12"/>
+  <text class="heading" x="28" y="34">Six-Package Cabal Workspace Dependency Graph</text>
+
+  <!-- proto-dict -->
+  <rect class="pkg-core" x="210" y="54" width="340" height="58" rx="10"/>
+  <text class="pkg-name" x="380" y="79" text-anchor="middle">proto-dict</text>
+  <text class="pkg-desc" x="380" y="99" text-anchor="middle">RADIUS dictionaries, RFC 6929 Extended &amp; VSA codecs</text>
+
+  <!-- radius-prime -->
+  <rect class="pkg-core" x="210" y="140" width="340" height="58" rx="10"/>
+  <text class="pkg-name" x="380" y="165" text-anchor="middle">radius-prime</text>
+  <text class="pkg-desc" x="380" y="185" text-anchor="middle">Wire codec, crypto, PAP/CHAP/MS-CHAP, NAI, TH codegen</text>
+
+  <!-- airdash-common -->
+  <rect class="pkg-core" x="210" y="226" width="340" height="58" rx="10"/>
+  <text class="pkg-name" x="380" y="251" text-anchor="middle">airdash-common</text>
+  <text class="pkg-desc" x="380" y="271" text-anchor="middle">Shared TLS 1.2/1.3, Happy Eyeballs, TransportKind</text>
+
+  <!-- airdash-client -->
+  <rect class="pkg-app" x="36" y="318" width="210" height="60" rx="10"/>
+  <text class="pkg-name" x="141" y="344" text-anchor="middle">airdash-client</text>
+  <text class="pkg-desc" x="141" y="364" text-anchor="middle">Library + CLI test client</text>
+
+  <!-- airdash-ctl -->
+  <rect class="pkg-app" x="275" y="318" width="210" height="60" rx="10"/>
+  <text class="pkg-name" x="380" y="344" text-anchor="middle">airdash-ctl</text>
+  <text class="pkg-desc" x="380" y="364" text-anchor="middle">Library + Admin API CLI</text>
+
+  <!-- airdash-server -->
+  <rect class="pkg-app" x="514" y="318" width="210" height="60" rx="10"/>
+  <text class="pkg-name" x="619" y="344" text-anchor="middle">airdash-server</text>
+  <text class="pkg-desc" x="619" y="364" text-anchor="middle">Library + server &amp; bench exes</text>
+
+  <!-- Arrows -->
+  <line class="edge" x1="380" y1="112" x2="380" y2="134" marker-end="url(#m-dep)"/>
+  <line class="edge" x1="380" y1="198" x2="380" y2="220" marker-end="url(#m-dep)"/>
+  <path class="edge" d="M 380 284 L 380 312" marker-end="url(#m-dep)"/>
+  <path class="edge" d="M 310 284 L 310 299 L 141 299 L 141 312" marker-end="url(#m-dep)"/>
+  <path class="edge" d="M 450 284 L 450 299 L 619 299 L 619 312" marker-end="url(#m-dep)"/>
+</svg>

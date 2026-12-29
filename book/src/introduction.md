@@ -24,4 +24,4 @@ Airdash sits at the intersection of modern network engineering, security protoco
 
 - **Configuration snippets** are valid YAML accepted by `airdash-server --check-config`.
 - **Commands** assume `airdash-server`, `airdash-client`, and `airdash-ctl` are on your `PATH` (or invoked via `cabal run`).
-- **Source references** point directly to modules in the [paul-bennett/airdash2](https://github.com/paul-bennett/airdash2) repository.
+- **Source references** point directly to modules in the [paul-bennett/airdash](https://github.com/paul-bennett/airdash) repository.

@@ -4,13 +4,13 @@ In global Wi-Fi roaming federations such as **eduroam** (RFC 7593) and **WBA Ope
 
 This chapter shows how to deploy Airdash as an eduroam or WBA OpenRoaming edge proxy.
 
----
-
 ## 1. RFC 7585 Dynamic Peer Discovery (DNS NAPTR & SRV)
 
 Airdash implements pure-Haskell RFC 1035 / RFC 2782 (SRV) / RFC 3403 (NAPTR) DNS wire codecs and a bounded dynamic RadSec peer manager in `Airdash.Transport.Discovery`.
 
 When a route with `action: { type: dynamic_discovery }` matches an `Access-Request`:
+
+![RFC 7585 Dynamic RadSec Peer Discovery Flow](../images/rfc7585-discovery-flow.svg)
 
 1. **Realm Extraction & Safety Check:** Airdash parses `User-Name` per RFC 7542, extracts the routing realm, and rejects single-label, IP-literal, or disallowed realms (`isSafeRealmForDiscovery`, checked against `allowed_realms` if configured) before issuing any DNS query.
 2. **NAPTR → SRV Resolution:** Airdash queries `NAPTR` records for the realm, filtering for the configured service tags (in preference order, defaulting to `["aaa+auth:radius.tls.tcp", "x-eduroam:radius.tls"]`). For `"s"`-flag NAPTR records, it resolves the target `SRV` record and orders peers by RFC 2782 priority and weight; for `"a"`-flag records, it dials the target hostname on port 2083 directly.
@@ -41,8 +41,6 @@ dynamic_discovery:
     ca_file: /etc/airdash/certs/federation-ca.crt
     insecure_skip_verify: false
 ```
-
----
 
 ## 2. eduroam Federation Profile (RFC 7593)
 
@@ -108,8 +106,6 @@ routes:
 - **Anonymous Outer NAI Privacy:** Roaming users authenticate with an outer NAI such as `@home.example.edu` or `anonymous@home.example.edu` while their real identity stays inside the encrypted EAP-TTLS/PEAP/EAP-TLS tunnel. In programmable `RadiusM` policies (`Airdash.Roaming.eduroamPolicy`), setting `rpRequireAnonymousOuter = True` rejects cleartext inner usernames leaked in the outer `User-Name`.
 - **Strict Trust-Boundary Filtering:** `eduroam-boundary` (and the built-in `eduroamAttrFilterProfile`) ensures a visited or home peer can only exchange standard EAP/MPPE/session attributes and can never inject VLAN overrides (`Tunnel-Private-Group-Id`) or vendor admin VSAs.
 
----
-
 ## 3. WBA OpenRoaming / Passpoint & RFC 4372 CUI
 
 **WBA OpenRoaming (Passpoint / Hotspot 2.0)** builds on the same RadSec + RFC 7585 foundation (`examples/openroaming-proxy.yaml`), with three federation-specific differences:
@@ -121,8 +117,6 @@ routes:
    - A visited proxy requests CUI by sending a single NUL-byte `Chargeable-User-Identity` (`"\0"`) on outbound `Access-Request` (`rpRequestCui = True`).
    - A home IdP using `Airdash.Roaming` (`rpCuiSalt`) responds on `Access-Accept` with a deterministic, **operator-scoped HMAC-SHA256 pseudonym** (`generateCuiPseudonym salt operatorName innerUser`, encoded as 64 lowercase hex ASCII bytes). The same user gets a stable CUI at a given venue, but a completely unlinkable CUI across different visited `Operator-Name` values.
 
----
-
 ## 4. Validating Federation Configs & Interop Testing
 
 Before deploying a federation edge proxy, validate both the YAML schema and live wire interoperability:
@@ -133,9 +127,9 @@ airdash-server --check-config examples/eduroam-proxy.yaml
 airdash-server --check-config examples/openroaming-proxy.yaml
 ```
 
-Airdash also ships an automated cross-implementation interoperability suite (`tests/interop/run-interop.sh`, run in GitHub Actions on every PR) that tests Airdash directly against **FreeRADIUS** (`freeradius` / `radclient`) and **`radsecproxy`** over UDP, TCP, and mutual-TLS RadSec — verifying shared secrets, `Message-Authenticator` placement, `Proxy-State` echo, and X.509 certificate authentication end to end.
+Airdash also ships an automated cross-implementation interoperability suite (`tests/interop/run-interop.sh`, run in GitHub Actions on every PR) that tests Airdash directly against **FreeRADIUS** (`freeradius` / `radclient`) and **`radsecproxy`** over UDP, TCP, and mutual-TLS RadSec, verifying shared secrets, `Message-Authenticator` placement, `Proxy-State` echo, and X.509 certificate authentication end to end.
 
----
+So far, Airdash has acted as a hardened proxy and federation edge. In **Part IV**, we turn Airdash into a standalone identity server: authenticating PAP, CHAP, MS-CHAPv2, and 802.1X EAP locally against files, REST APIs, LDAPS, and PostgreSQL.
 
 ## Key Source References
 

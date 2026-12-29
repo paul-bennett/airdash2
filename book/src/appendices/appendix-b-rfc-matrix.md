@@ -63,6 +63,26 @@ This matrix indexes the IETF RFCs, active RADEXT drafts, security advisories, an
 | **RFC 8559** | Dynamic Authorization Proxying | `Airdash.Policy`, `Airdash.Config` | `type: dyn_auth_proxy`, `Operator-NAS-Identifier` routing, `Error-Cause = 506`. |
 | **radext-reverse-coa-08** | Reverse CoA / Disconnect over RadSec | `Airdash.Transport.ReverseCoa` | Server-to-NAS CoA/DM over existing RadSec tunnels, `Error-Cause = 502`. |
 
+## 5. AAA & RADIUS Acronyms Glossary
+
+| Acronym | Meaning |
+|---|---|
+| **AAA** | Authentication, Authorization, and Accounting |
+| **ALPN** | Application-Layer Protocol Negotiation (TLS extension used to negotiate `"radius/1.1"` vs. `"radius/1.0"`) |
+| **AVP** | Attribute-Value Pair (the Type-Length-Value building blocks inside every RADIUS packet) |
+| **CoA / DM** | Change of Authorization (`CoA-Request`) / Disconnect Message (`Disconnect-Request`, RFC 5176) |
+| **CRL / OCSP** | Certificate Revocation List / Online Certificate Status Protocol (X.509 revocation checks) |
+| **CUI** | `Chargeable-User-Identity` (RFC 4372 privacy-preserving roaming billing pseudonym) |
+| **EAP** | Extensible Authentication Protocol (RFC 3748; carried inside RADIUS `EAP-Message` for 802.1X) |
+| **MPPE** | Microsoft Point-to-Point Encryption (`MS-MPPE-Send-Key` / `MS-MPPE-Recv-Key`, RFC 3079) |
+| **MSK** | Master Session Key (64-byte key exported by EAP methods to derive MPPE/802.11 keys) |
+| **NAI** | Network Access Identifier (`user@realm`, RFC 7542) |
+| **NAS** | Network Access Server (the switch, Wi-Fi controller, or VPN gateway acting as a RADIUS client) |
+| **PAKE** | Password-Authenticated Key Exchange (used by RFC 5931 EAP-PWD without X.509 certificates) |
+| **RadSec** | RADIUS over TLS (RFC 6614 / RFC 9765, standard port TCP/2083) |
+| **SAN** | Subject Alternative Name (X.509 DNS/IP/URI identity extension matched by `cert_match`) |
+| **VSA** | Vendor-Specific Attribute (RADIUS Attribute 26 carrying vendor-defined sub-attributes) |
+
 ---
 
 ## Key Source References
