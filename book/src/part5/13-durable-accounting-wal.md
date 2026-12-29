@@ -42,11 +42,12 @@ routes:
 
 Each record on disk is framed with a fixed header and an IEEE CRC-32 checksum:
 
-```text
-┌──────────────┬────────────────┬────────────────┬───────────────────────────────────────┐
-│ Magic "ADW1" │ Length (4B BE) │ CRC-32 (4B BE) │ Payload (targetId, UTC ts, wire bytes)│
-└──────────────┴────────────────┴────────────────┴───────────────────────────────────────┘
-```
+| Byte Offset | Field | Size | Encoding / Contents |
+|---:|---|---:|---|
+| `0–3` | **Magic** | 4 bytes | ASCII `"ADW1"` frame header magic |
+| `4–7` | **Length** | 4 bytes | Unsigned 32-bit big-endian payload length |
+| `8–11` | **CRC-32** | 4 bytes | IEEE CRC-32 checksum (big-endian) over the payload |
+| `12+` | **Payload** | Variable | Target upstream `TargetId`, original UTC receipt timestamp, and raw RADIUS wire bytes |
 
 - **Lossless wire preservation:** The payload stores the target `TargetId`, the original UTC receipt timestamp, and the raw RADIUS packet bytes, so every standard attribute, VSA, and RFC 6929 Extended attribute survives replay intact.
 - **Corruption detection:** On replay or crash recovery, every frame's `ADW1` magic and IEEE CRC-32 checksum are verified. A truncated trailing frame from a hard power loss is detected cleanly without corrupting prior committed records.

@@ -14,20 +14,13 @@ RADIUS splits network access into three roles:
 
 Every classic RADIUS/1.0 packet (RFC 2865) has a fixed 20-byte header followed by zero or more **Attributes** (often called **AVPs**, for Attribute-Value Pairs):
 
-```text
- 0                   1                   2                   3
- 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|     Code      |  Identifier   |            Length             |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                                                               |
-|                     Authenticator (16 bytes)                  |
-|                                                               |
-|                                                               |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|  Attributes (AVPs) ...
-+-+-+-+-+-+-+-+-+-+-+-+-+-
-```
+| Byte Offset | Field | Size | Purpose |
+|---:|---|---:|---|
+| `0` | **Code** | 1 byte | Identifies the packet type (`Access-Request`, `Access-Accept`, `Accounting-Request`, etc.). |
+| `1` | **Identifier** | 1 byte | Request/reply correlation ID (`0`–`255`) per source socket. |
+| `2–3` | **Length** | 2 bytes | Total packet length in octets (`20`–`4096` on UDP; up to `65535` on TCP/RadSec via RFC 7930). |
+| `4–19` | **Authenticator** | 16 bytes | Random 16-byte nonce on `Access-Request`, or MD5 integrity authenticator on responses/accounting/CoA. |
+| `20+` | **Attributes (AVPs)** | Variable | Zero or more `Type` (1 B) + `Length` (1 B) + `Value` attribute-value pairs. |
 
 Four header fields do all the work:
 
