@@ -37,6 +37,15 @@ Tagged releases publish Linux and macOS tarballs with SHA-256 checksums on the G
 
 ## 2. Write a Minimal Configuration
 
+![Thistle University Stage 1 quickstart lab topology](../images/thistle-stage1-quickstart.svg)
+
+<details>
+<summary>Diagram description (screen-reader text)</summary>
+
+A topology diagram of Thistle University's Stage 1 quickstart lab. On the left, airdash-client sends a PAP Access-Request with Message-Authenticator for alice@thistle.example.com to airdash-server in the centre listening on UDP port 1812 with 01-quickstart.yaml. airdash-server looks up the user in thistle-users.yaml on the right (local file backend with VLAN 100 reply attributes, reloadable on SIGHUP), verifies the Argon2id hash in constant time, and returns Access-Accept to airdash-client. Below airdash-server, airdash-ctl connects to the Admin API on port 9090 for health, status, and live reload commands.
+
+</details>
+
 Create a working directory with two files: a user database (`users.yaml`) and a server configuration (`quickstart.yaml`).
 
 First, `users.yaml`:

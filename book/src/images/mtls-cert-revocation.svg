@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 316" role="img" aria-labelledby="title desc">
+  <title id="title">X.509 mTLS Identity Matching and CRL/OCSP Revocation</title>
+  <desc id="desc">A RadSec peer presents its X.509 client certificate during TLS 1.3 handshake. Airdash verifies the CA chain, checks CRL and OCSP revocation status with configurable fail-open or fail-closed policy, and matches CN, SAN DNS, SAN URI, SAN IP, or SHA-256 fingerprint to authorise the ClientDef.</desc>
+  <defs>
+    <style>
+      .bg { fill: #0f172a; stroke: #334155; stroke-width: 1.5; }
+      .heading { font: 600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #94a3b8; letter-spacing: 0.04em; text-transform: uppercase; }
+      .slate { fill: #1e293b; stroke: #64748b; stroke-width: 1.8; }
+      .blue { fill: #172554; stroke: #60a5fa; stroke-width: 2; }
+      .green { fill: #064e3b; stroke: #34d399; stroke-width: 2; }
+      .amber { fill: #451a03; stroke: #fbbf24; stroke-width: 1.8; }
+      .purple { fill: #3b0764; stroke: #c084fc; stroke-width: 1.8; }
+      .red { fill: #450a0a; stroke: #f87171; stroke-width: 1.8; }
+      .dashed { stroke-dasharray: 5 3; }
+      .inner { fill: #0f172a; stroke: #475569; stroke-width: 1.3; }
+      .t { font: 700 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #f8fafc; }
+      .t-sm { font: 700 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #f8fafc; }
+      .s { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #cbd5e1; }
+      .c { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #7dd3fc; }
+      .c-g { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #6ee7b7; }
+      .c-a { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #fcd34d; }
+      .c-r { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #fca5a5; }
+      .c-p { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #e9d5ff; }
+      .lbl { font: 600 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #94a3b8; }
+      .arr-b { fill: none; stroke: #38bdf8; stroke-width: 2; }
+      .arr-g { fill: none; stroke: #34d399; stroke-width: 2; }
+      .arr-a { fill: none; stroke: #fbbf24; stroke-width: 2; }
+      .arr-r { fill: none; stroke: #f87171; stroke-width: 2; }
+      .arr-p { fill: none; stroke: #c084fc; stroke-width: 2; }
+      .arr-s { fill: none; stroke: #94a3b8; stroke-width: 1.8; }
+    </style>
+    <marker id="m-b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/></marker>
+    <marker id="m-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/></marker>
+    <marker id="m-a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24"/></marker>
+    <marker id="m-r" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#f87171"/></marker>
+    <marker id="m-p" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#c084fc"/></marker>
+    <marker id="m-s" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/></marker>
+  </defs>
+
+  <rect class="bg" x="1" y="1" width="878" height="314" rx="12"/>
+  <text class="heading" x="24" y="32">RadSec mTLS Identity Matching &amp; CRL / OCSP Revocation Pipeline</text>
+  <rect class="slate" x="22" y="94" width="172" height="122" rx="10"/>
+  <text class="t-sm" x="108" y="132" text-anchor="middle">RadSec Peer Cert</text>
+  <text class="s" x="108" y="150" text-anchor="middle">TLS 1.3 mTLS</text>
+  <text class="c" x="108" y="168" text-anchor="middle">RFC 9325 ciphers</text>
+  <text class="s" x="108" y="186" text-anchor="middle">Leaf + chain</text>
+  <rect class="blue" x="236" y="94" width="186" height="122" rx="10"/>
+  <text class="t-sm" x="329" y="132" text-anchor="middle">CA Chain Verify</text>
+  <text class="s" x="329" y="150" text-anchor="middle">Validates against</text>
+  <text class="c" x="329" y="168" text-anchor="middle">ca_file</text>
+  <text class="s" x="329" y="186" text-anchor="middle">Checks validity dates</text>
+  <rect class="amber" x="464" y="52" width="186" height="94" rx="10"/>
+  <text class="t-sm" x="557" y="85" text-anchor="middle" fill="#fcd34d">CRL / OCSP Check</text>
+  <text class="c-a" x="557" y="103" text-anchor="middle">crl_file + OCSP</text>
+  <text class="s" x="557" y="121" text-anchor="middle">fail_closed / fail_open</text>
+  <rect class="purple" x="464" y="170" width="186" height="114" rx="10"/>
+  <text class="t-sm" x="557" y="204" text-anchor="middle" fill="#e9d5ff">CertMatch Rules</text>
+  <text class="s" x="557" y="222" text-anchor="middle">CN • SAN DNS (6125)</text>
+  <text class="s" x="557" y="240" text-anchor="middle">SAN URI • SAN IP</text>
+  <text class="c-p" x="557" y="258" text-anchor="middle">SHA-256 fingerprint</text>
+  <rect class="green" x="694" y="94" width="164" height="122" rx="10"/>
+  <text class="t-sm" x="776" y="132" text-anchor="middle" fill="#6ee7b7">Client Authorised</text>
+  <text class="s" x="776" y="150" text-anchor="middle">Binds ClientDef</text>
+  <text class="s" x="776" y="168" text-anchor="middle">or closes with</text>
+  <text class="c-r" x="776" y="186" text-anchor="middle">unauthorised_cert</text>
+  <line class="arr-b" x1="194" y1="155" x2="228" y2="155" marker-end="url(#m-b)"/>
+  <line class="arr-a" x1="422" y1="134" x2="456" y2="106" marker-end="url(#m-a)"/>
+  <line class="arr-p" x1="422" y1="176" x2="456" y2="214" marker-end="url(#m-p)"/>
+  <line class="arr-g" x1="650" y1="106" x2="686" y2="136" marker-end="url(#m-g)"/>
+  <line class="arr-g" x1="650" y1="214" x2="686" y2="174" marker-end="url(#m-g)"/>
+</svg>

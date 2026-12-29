@@ -47,6 +47,15 @@ SESSION_ID      USER                CLIENT       FRAMED_IP    NAS_ID     LAST_SE
 
 ## 2. RFC 5176 CoA, Disconnect & `Authorize-Only`
 
+![RFC 5176 Authorize-Only re-authorisation and replay protection](../images/coa-authorize-only-flow.svg)
+
+<details>
+<summary>Diagram description (screen-reader text)</summary>
+
+A five-step loop diagram for RFC 5176 Authorize-Only. Step 1: airdash-ctl coa authorize-only mints a single-use State token. Step 2: Airdash sends a CoA-Request carrying Service-Type=Authorize-Only, State, and Event-Timestamp (protected by the replay window and CoA deduplication) to the NAS. Step 3: The NAS validates the HMAC and timestamp, replies CoA-ACK, and triggers a policy re-query without dropping Wi-Fi. Step 4: The NAS sends a fresh Access-Request with Service-Type=Authorize-Only, the echoed State, and Message-Authenticator. Step 5: Airdash atomically consumes the State token from AuthorizeOnlyStore (blocking replays) and replies Access-Accept with the updated VLAN, Filter-Id, or Session-Timeout.
+
+</details>
+
 ### Originating CoA / Disconnect via Admin API & `airdash-ctl`
 
 With `sessions.enabled: true`, Airdash already knows which NAS (`ClientId`, peer IP, `coa_port` defaulting to `3799`, and `coa_secret` falling back to `secret`) owns each active session. You can originate RFC 5176 packets directly from `airdash-ctl` (or `POST /v1/coa/disconnect`, `/v1/coa/change`, `/v1/coa/authorize-only`):

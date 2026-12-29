@@ -8,6 +8,15 @@ Rather than bolting on an untyped scripting language, Airdash exposes **`RadiusM
 
 ## 1. The Pure Operational `RadiusM` Monad & Open `PolicyExt` GADT
 
+![RadiusM free-monad dual interpreters for pure tests and IO production](../images/radiusm-dual-interpreters.svg)
+
+<details>
+<summary>Diagram description (screen-reader text)</summary>
+
+A branching architecture diagram showing a single pure Policy function (Packet -> RadiusM Decision using getRequestContext, forwardTo, incCounter, and logEvent with zero IO) interpreted along two paths. The top path uses runPolicyPure with stub upstreams and a fake clock for deterministic QuickCheck tests in microseconds, asserting AVPs, counters, and routing without network sockets. The bottom path uses runPolicyIO with the live MuxRuntime, sockets, and real OTLP telemetry to realise the PacketDecision into a signed wire response echoing Proxy-State and enforcing 4096-byte or 65535-byte MTU limits.
+
+</details>
+
 In `Airdash.Policy`, a policy is a pure function returning a `RadiusM` program:
 
 ```haskell

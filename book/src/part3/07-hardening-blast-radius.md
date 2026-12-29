@@ -41,6 +41,15 @@ You can override any individual field alongside `strict_profile: true` — for e
 
 ## 2. Enforcing `Message-Authenticator` & `limit_proxy_state`
 
+![Blast-RADIUS CVE-2024-3596 forgery versus Airdash Message-Authenticator defence](../images/blast-radius-defence.svg)
+
+<details>
+<summary>Diagram description (screen-reader text)</summary>
+
+A two-lane comparison diagram. The top lane depicts the Blast-RADIUS (CVE-2024-3596) attack: an unsigned UDP Access-Reject protected only by the MD5 Response Authenticator is intercepted by an on-path attacker who appends padded Proxy-State attributes to construct a chosen-prefix MD5 collision, flipping the packet code to Access-Accept so a legacy NAS grants arbitrary privileges. The bottom lane shows Airdash's defence with security.strict_profile and require_message_authenticator_all: Message-Authenticator (Attr 80) is enforced as the first AVP using collision-resistant HMAC-MD5 alongside limit_proxy_state, rejecting forged packets—or eliminating MD5 entirely via RadSec and RADIUS/1.1.
+
+</details>
+
 To eliminate Blast-RADIUS (CVE-2024-3596) on UDP deployments that cannot move to RadSec immediately:
 
 ```yaml

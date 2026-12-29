@@ -160,6 +160,15 @@ routes:
 
 ## 5. Multi-Round EAP & MFA Stickiness: `State` Pinning
 
+![Multi-round EAP and MFA stickiness via State pinning](../images/state-pinning-eap.svg)
+
+<details>
+<summary>Diagram description (screen-reader text)</summary>
+
+A two-row sequence diagram showing multi-round EAP stickiness. In Round 1 (top row), a Campus WLC sends an Access-Request without a State attribute; the Mux Load Balancer selects Backend B, which replies with an Access-Challenge carrying State 0x9f3a. Airdash stores the pin mapping (client, State 0x9f3a) to Backend B in sharded STM and Valkey with a bounded TTL. In Round 2 (bottom row), the follow-up Access-Request carrying State 0x9f3a hits the pin cache, bypasses load balancing, and routes directly to Backend B, which holds the in-progress TLS context and completes authentication with Access-Accept and MPPE keys.
+
+</details>
+
 Multi-round authentication protocols — **802.1X EAP** (EAP-TLS, PEAP, EAP-TTLS, EAP-PWD) and challenge-response MFA — span 4 to 15 sequential `Access-Request` / `Access-Challenge` round trips. Each `Access-Challenge` from an upstream carries an opaque **`State` (Attr 24)** token that the NAS echoes back in the next `Access-Request`.
 
 If round 2 of an EAP handshake were sent to a different upstream server (or fanned out to all targets again), the second server would reject the unknown `State` and break the handshake.

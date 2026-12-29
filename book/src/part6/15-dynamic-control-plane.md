@@ -33,6 +33,15 @@ Three design decisions keep the control plane safe by default:
 
 ## A Real-World Secret Rotation Walkthrough
 
+![Zero-downtime control plane and dual-secret rotation timeline](../images/control-plane-rotation.svg)
+
+<details>
+<summary>Diagram description (screen-reader text)</summary>
+
+A two-row diagram. The top row shows airdash-ctl authenticating with mTLS and a Bearer token to the HTTPS Admin API, which validates configs or certificates and performs an atomic STM TVar swap so live packet workers pick up the new ClientStore and TLS contexts on the next packet with zero dropped in-flight requests. The bottom row shows the dual-secret rotation timeline: at T0 rotate-secret sets primary to new_secret and secondary to old_secret; at T1 operators roll switches and WLCs gradually during grace_seconds while both secrets are accepted; at T2 the grace window expires, secondary_secret is pruned, and only new_secret is accepted.
+
+</details>
+
 Suppose you need to rotate the shared secret on `branch-09` (a subnet of 12 access points) during business hours without kicking anyone off Wi-Fi.
 
 Behind the scenes, `Airdash.ClientStore` holds an STM-backed client registry with an exact-IP index (`cssExactByHost`) alongside CIDR and certificate matchers. When you rotate a secret with a grace window, Airdash promotes the new secret to primary and keeps the old secret as a time-bounded **`SecondarySecret`**:
