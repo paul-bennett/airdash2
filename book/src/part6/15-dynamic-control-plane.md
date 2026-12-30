@@ -115,6 +115,34 @@ partner-radsec  idp.partner.example.com:2083   radsec     healthy  false    1
 
 A clean production split is to keep structural configuration (listeners, routes, `attr_filters`, upstreams, and core infrastructure NAS clients) in Git-tracked `airdash.yaml`, validated in CI with `airdash-server --check-config` and applied via `airdash-ctl reload`. Let your inventory or tenant provisioning system manage dynamic edge NAS clients through `/v1/clients`, and point your ACME/certbot or Vault Agent deploy hook at `airdash-ctl reload-tls`.
 
+## When the Control Plane Says No
+
+The Admin API is deliberately blunt about failures, so scripts and humans can tell what went wrong from the HTTP status alone:
+
+| Status | Where you see it | What it means | What to do |
+|---:|---|---|---|
+| `200` | Every successful call | The change is live. `reload` also returns the new `generation` number. | Compare `airdash-ctl status` to confirm the generation moved. |
+| `400` | `reload`, `reload-tls` | The file failed to parse or validate, or a certificate could not be loaded. The running configuration is **untouched**, because nothing is swapped until the new one is fully built. | Read the `error` text, fix the file, run `airdash-server --check-config`, then retry. |
+| `401` | Any `/v1/*` route | Missing or wrong Bearer token. The reply carries `WWW-Authenticate: Bearer realm="airdash-admin"`. | Check `--token-file` or the token environment variable. |
+| `403` | `/v1/clients/*` writes | `admin.allow_client_mutations` is `false`. | Enable it only if clients are meant to be managed at runtime. |
+| `404` | `upstreams/<id>/drain`, unknown routes | The upstream ID does not exist in the live configuration. | List IDs with `airdash-ctl status`. |
+| `408`, `413`, `431` | Any request | Slow, oversized (body over 64 KiB) or over-long-header (over 16 KiB) request. | These are guard rails; a well-behaved client never sees them. |
+| `503` | `GET /readyz` | The node is shutting down, or every configured upstream is dead or drained. | Un-drain an upstream or check upstream health before sending traffic here. |
+
+Reloads and TLS reloads are serialised behind a single lock, so two operators (or an operator and a deploy hook) cannot interleave half-applied changes.
+
+## A Safe Change Workflow for Thistle
+
+Putting those pieces together, this is the routine Thistle University's network team follows for any structural change, whether it is a new route or a renewed certificate:
+
+1. **Validate offline.** CI runs `airdash-server --check-config airdash.yaml` against the proposed file, exactly as it does for the book's own examples.
+2. **Drain, if the change touches an upstream.** `airdash-ctl upstream drain idp-primary` stops new traffic reaching it while in-flight requests finish, and the drain survives the reload that follows.
+3. **Reload.** `airdash-ctl reload` applies the file. A `400` means nothing changed; a `200` returns the new `generation`.
+4. **Verify.** `airdash-ctl ready` should return `ready`, and `airdash-ctl status` should show the incremented `generation` and healthy upstreams.
+5. **Undrain.** `airdash-ctl upstream undrain idp-primary` returns the upstream to rotation.
+
+Because step 3 either fully applies or fully refuses, the worst outcome of a typo is a failed deploy job, never a half-configured server.
+
 <details>
 <summary>Source modules referenced in this chapter</summary>
 

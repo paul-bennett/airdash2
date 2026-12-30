@@ -111,6 +111,23 @@ sampleCustomBackend =
     , abdClose = pure ()
     }
 
+-- Chapter 21: Health-aware failover worked example
+thistleFailover :: Policy
+thistleFailover pkt = do
+  primary <- queryTargetHealth (TargetId "idp-primary")
+  case primary of
+    TargetDead -> do
+      incCounter "thistle.failover.standby_used" 1 []
+      logEvent LogWarn "idp-primary is dead; using idp-standby" []
+      respondFrom (TargetId "idp-standby")
+    _ -> respondFrom (TargetId "idp-primary")
+  where
+    respondFrom tid = do
+      res <- forwardTo tid pkt
+      pure $ case res of
+        Right resp -> DecisionRespond resp
+        Left err -> DecisionDrop err
+
 bookSnippetTests :: Dictionary -> TestTree
 bookSnippetTests dict =
   testGroup
@@ -148,6 +165,28 @@ bookSnippetTests dict =
         case dec of
           DecisionReject _ -> pure ()
           other -> assertFailure ("Expected DecisionReject for risky device, got: " <> show other)
+    , testCase "Chapter 21 thistleFailover uses the standby only when the primary is dead" $ do
+        let reqPkt = Packet AccessRequest 11 (Authenticator (BS.replicate 16 3)) []
+            client = ClientDef (ClientId "test-nas") "Test NAS" "127.0.0.1" (SharedSecret "secret-16-octets!") Nothing False Nothing Nothing Nothing
+            ctx = RequestContext client (PeerAddr "127.0.0.1" 18120) TransportUDP RoleAuth Radius10 False
+            ts = UTCTime (fromGregorian 2026 12 29) 0
+            envWith health =
+              (defaultPureEnv dict ctx ts)
+                { peTargetHealth = Map.fromList [(TargetId "idp-primary", health)]
+                , peMockMux = \_ -> Right (reqPkt {pktCode = AccessAccept})
+                }
+            (decDead, trDead) = runPolicyPure (envWith TargetDead) thistleFailover reqPkt
+            (decOk, trOk) = runPolicyPure (envWith TargetHealthy) thistleFailover reqPkt
+        case decDead of
+          DecisionRespond resp -> pktCode resp @?= AccessAccept
+          other -> assertFailure ("Expected DecisionRespond, got: " <> show other)
+        map mpTargets (ptMuxPlans trDead) @?= [[TargetId "idp-standby"]]
+        assertBool "expected standby counter" (any (\(n, _, _) -> n == "thistle.failover.standby_used") (ptCounters trDead))
+        case decOk of
+          DecisionRespond _ -> pure ()
+          other -> assertFailure ("Expected DecisionRespond, got: " <> show other)
+        map mpTargets (ptMuxPlans trOk) @?= [[TargetId "idp-primary"]]
+        assertBool "standby counter must be absent" (not (any (\(n, _, _) -> n == "thistle.failover.standby_used") (ptCounters trOk)))
     , testCase "Chapter 21 custom AuthBackendDriver registers cleanly in BackendRegistry" $ do
         reg <- newBackendRegistry
         registerBackend reg (BackendId "book-demo") sampleCustomBackend

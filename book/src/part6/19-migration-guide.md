@@ -128,6 +128,42 @@ bash tests/interop/run-interop.sh
 
 The script spins up live FreeRADIUS, `radclient`, `radsecproxy`, and `airdash-server` instances to verify UDP, TCP, and mutual-TLS RadSec exchanges end to end.
 
+## 5. Differences That Catch Teams Out
+
+Most of a FreeRADIUS configuration maps across directly, but a few behaviours differ in ways that only show up under real traffic:
+
+| Area | In FreeRADIUS or `radsecproxy` | In Airdash | Practical advice |
+|---|---|---|---|
+| **Unknown senders** | Often answered or logged loudly. | Packets from addresses that match no `clients:` entry are dropped silently and counted as `airdash_packets_dropped{reason="unknown_client"}`. | Before cutover, list every NAS address in `clients:`, including management addresses and test rigs. |
+| **`Message-Authenticator`** | Optional on most deployments. | Opt-in enforcement through `security.require_message_authenticator` (Chapter 7). Once enabled, requests without it are discarded. | Enable it in **Phase 1** after confirming from metrics that your NAS fleet sends it. Old firmware is the usual culprit. |
+| **Shared secrets in files** | Stored in `clients.conf` in plain text. | `secret_env` or `secret_file` keeps them out of the YAML in Git. | Move every secret out of the config as you translate it, not afterwards. |
+| **Realm routing** | Ordered `realm` blocks, first match wins. | Ordered `routes:`; the first matching route wins. | Translate in the same order, and put specific realms before wildcard suffixes. |
+| **Reload semantics** | `SIGHUP` restarts modules; errors can leave a half-loaded server. | Validate-then-swap (Chapter 15): a bad file is refused and the old configuration keeps running. | Wire `airdash-server --check-config` into your deployment pipeline. |
+| **Accounting buffering** | `detail` files plus `buffered-sql` or `copy-acct-to-home-server`. | `detail_wal:` with replay (Chapter 13). | Run both for one billing cycle and reconcile record counts before retiring the old spool. |
+
+## 6. Thistle University's Migration, Realm by Realm
+
+Thistle does not move everything at once. Its realms migrate in order of risk, which is why the diagram above still shows `legacy.thistle.example.com` proxied to the old server after `thistle.example.com` has gone native:
+
+| Step | Scope | Exit criteria | Rollback |
+|---|---|---|---|
+| 1 | Airdash in front of FreeRADIUS, 100% forwarded (Phase 1). | Zero unexpected `unknown_client` or `auth_failed` drops for one week. | Repoint NAS devices at the legacy server. |
+| 2 | Shadow mux for the staff realm (Phase 2). | Accept/reject parity of 100% across a full working week of real traffic. | Remove the shadow target and reload. |
+| 3 | Weighted canary for staff, 20% then 50% then 100% (Phase 3). | p99 latency and reject rate no worse than legacy at each step. | Set the legacy weight back to 100 and reload (seconds). |
+| 4 | Repeat for the student realm, then the guest realm. | As above, plus a quiet term-start. | As above. |
+| 5 | Drain and decommission legacy (Phase 4). | 48 hours at zero legacy traffic. | Keep the legacy host powered off but intact until the next audit. |
+
+## 7. Before You Flip the Switch: A Cutover Checklist
+
+- [ ] `airdash-server --check-config` passes in CI for the exact file being deployed.
+- [ ] Every NAS appears in `clients:` and uses `secret_env` or `secret_file`.
+- [ ] `bash tests/interop/run-interop.sh` passes against the FreeRADIUS and `radsecproxy` versions you run.
+- [ ] Dashboards and alerts from Chapter 17 are live **before** traffic moves, so you can compare like with like.
+- [ ] A named person owns the rollback decision, and the rollback has been rehearsed with `airdash-ctl reload`.
+- [ ] The legacy server remains running and reachable for at least one full billing cycle.
+
+A migration that you can reverse in seconds is a migration you can afford to start. Treat the rollback column as seriously as the steps themselves.
+
 <details>
 <summary>Source modules referenced in this chapter</summary>
 

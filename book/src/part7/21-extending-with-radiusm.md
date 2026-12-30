@@ -118,6 +118,69 @@ data AuthBackendDriver = AuthBackendDriver
 
 Register your driver in a `BackendRegistry` via `registerBackend`: Airdash automatically reference-counts in-flight requests (`withBackend`) and invokes `abdClose` cleanly on shutdown or hot reload once active queries drain.
 
+## 5. A Complete Worked Example: Health-Aware Failover for Thistle
+
+Declarative `load_balance` already offers `failover: true`, but suppose Thistle's rule is stricter: *students must never be authenticated by the standby identity provider unless the primary is confirmed dead*, and every use of the standby must be counted so the security team hears about it. That is a small, pure policy:
+
+```haskell
+thistleFailover :: Policy
+thistleFailover pkt = do
+  primary <- queryTargetHealth (TargetId "idp-primary")
+  case primary of
+    TargetDead -> do
+      incCounter "thistle.failover.standby_used" 1 []
+      logEvent LogWarn "idp-primary is dead; using idp-standby" []
+      respondFrom (TargetId "idp-standby")
+    _ -> respondFrom (TargetId "idp-primary")
+  where
+    respondFrom tid = do
+      res <- forwardTo tid pkt
+      pure $ case res of
+        Right resp -> DecisionRespond resp
+        Left err -> DecisionDrop err
+```
+
+`queryTargetHealth` returns the same `Healthy` / `Zombie` / `Dead` state machine you met in Chapter 4, so the policy reacts to the live probe results without any `IO` of its own.
+
+Testing it needs no sockets. Build a `PureEnv`, tell it the primary is dead, and assert on both the decision and the trace:
+
+```haskell
+failoverUsesStandby :: Dictionary -> RequestContext -> UTCTime -> Packet -> Bool
+failoverUsesStandby dict ctx ts reqPkt =
+  let env =
+        (defaultPureEnv dict ctx ts)
+          { peTargetHealth = Map.fromList [(TargetId "idp-primary", TargetDead)]
+          , peMockMux = \_ -> Right (reqPkt {pktCode = AccessAccept})
+          }
+      (dec, tr) = runPolicyPure env thistleFailover reqPkt
+   in case dec of
+        DecisionRespond resp ->
+          pktCode resp == AccessAccept
+            && map mpTargets (ptMuxPlans tr) == [[TargetId "idp-standby"]]
+            && any (\(n, _, _) -> n == "thistle.failover.standby_used") (ptCounters tr)
+        _ -> False
+```
+
+A second test with `TargetHealthy` should assert the opposite: the plan targets `idp-primary` and the counter is absent. Both tests run in microseconds, so you can afford to write one for every branch.
+
+## 6. Choosing the Right Extension Point
+
+Airdash gives you three ways to go beyond YAML. Pick the lightest one that does the job:
+
+| You need to… | Use | Why |
+|---|---|---|
+| Change routing, transforms or load balancing | **YAML** (`routes:`, `transforms:`, `attr_filters:`) | Reloadable at runtime, validated by `--check-config`, no compilation. |
+| Add a new identity store but keep YAML routes | **`AuthBackendDriver`** | Routes keep using `action: { type: authenticate, backend: … }`; only the store is custom. |
+| Express decisions that depend on several packets, health, or business rules | **`RadiusM` policy** | Full Haskell control, pure and testable, compiled into your own server binary. |
+| Call out to a domain-specific service from policy code | **`PolicyExt` effect** | Keeps the policy itself pure; the interpreter performs the `IO`. |
+
+## 7. Pitfalls Worth Knowing About
+
+- **Purity is the point.** If you find yourself wanting `IO` inside a policy, model it as a `PolicyExt` effect instead. Tests will keep working, because they supply a pure interpreter.
+- **A custom policy replaces the YAML `routes:` policy entirely.** Listeners, clients, upstreams and backends still come from YAML (and still hot-reload; your policy survives each reload), but routing decisions are now yours alone. Decide deliberately what the policy handles, and document it for the next engineer.
+- **Test the failure branches.** A policy that only handles the happy path will mishandle the first timed-out upstream. Use `peMockMux` to return `Left` and assert on the `DecisionDrop` or `DecisionReject` you chose.
+- **Ship it like any other server.** Your policy is compiled into your own executable, so you own its upgrades. Pin the `airdash-server` library version in `cabal.project` and run the same `cabal test all` that CI runs.
+
 <details>
 <summary>Source modules referenced in this chapter</summary>
 

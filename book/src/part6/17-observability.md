@@ -38,7 +38,7 @@ In a lab or staging environment, leave `sampling_ratio: 1.0` so every request is
 
 Expose Prometheus metrics either on a dedicated listener (`prometheus_listen: 0.0.0.0:9090`) or through the Admin API (`airdash-ctl metrics`). Airdash exports:
 
-- **Core packet counters:** `airdash.packets.received`, `airdash.packets.sent`, `airdash.packets.dropped` (labelled by bounded `reason`: `unknown_client`, `bad_authenticator`, `rate_limited`, etc.), and `airdash.packets.rate_limited`.
+- **Core packet counters:** `airdash.packets.received`, `airdash.packets.sent`, `airdash.packets.dropped` (labelled by bounded `reason`: `unknown_client`, `auth_failed`, `rate_limited`, `malformed`, `overloaded`, and so on), and `airdash.packets.rate_limited`.
 - **RFC 4668–4673 MIB parity:** Standard RADIUS Auth/Acct Client and Server counters (`Access-Requests`, `Access-Accepts`, `Access-Rejects`, `Access-Challenges`, `Accounting-Requests`, `Accounting-Responses`, malformed packets, bad authenticators, timeouts, and unknown types) so existing NOC dashboards translate cleanly.
 - **Upstream health & pooling:** Per-target health state (`Healthy` / `Zombie` / `Dead`), active pool size, circuit-breaker trips, and per-leg latency histograms.
 - **Sessions & accounting WAL:** Active session count, WAL pending records, disk bytes used, and replay throughput.
@@ -70,10 +70,47 @@ If you are building your first Prometheus/Alertmanager ruleset for Airdash, star
 | Signal | Suggested Threshold | What It Usually Means |
 |---|---|---|
 | Upstream health | Any production upstream `Dead` for > 60 s | Upstream outage, firewall change, or expired RadSec cert. |
-| Packet drops | Spike in `bad_authenticator` or `unknown_client` | Shared secret mismatch or unconfigured NAS subnet after a network change. |
+| Packet drops | Spike in `airdash_packets_dropped` with `reason="auth_failed"` or `"unknown_client"` | Shared secret mismatch or unconfigured NAS subnet after a network change. |
 | Tail latency | p99 auth latency > 250 ms for 5 m | Slow LDAP/PostgreSQL query, saturated upstream pool, or GC pressure. |
 | Accounting WAL | `detail_wal` usage > 75% of `max_disk_bytes` | Billing upstream has been down long enough that the spool is filling up. |
 | Cluster fallback | Redis/Valkey circuit open for > 2 m | Valkey unreachable; nodes are running safely on local STM, but cross-node state is paused. |
+
+## Reading the Metrics: A Cheat Sheet
+
+OpenTelemetry names use dots; the Prometheus text rendering replaces every dot with an underscore and adds **no** `_total` suffix, so `airdash.packets.dropped` is scraped as `airdash_packets_dropped`. The counters you will reach for most often are:
+
+| Prometheus series | Key labels | Question it answers |
+|---|---|---|
+| `airdash_packets_received` / `airdash_packets_sent` | `client`, `code` | Is traffic flowing, and is every request being answered? |
+| `airdash_packets_dropped` | `client`, `code`, `reason` | *Why* was a packet discarded? (`unknown_client`, `auth_failed`, `rate_limited`, `malformed`, `too_many_avps`, `overloaded`, `policy_drop`…) |
+| `airdash_auth_rejected` | `reason` | Why did local authentication refuse a user? (`unknown_user`, `disabled`, `bad_credentials`, `missing_credentials`, `external_reject`) |
+| `airdash_dedup_cache_hit` / `airdash_dedup_inflight_drop` | `client`, `code` | How many retransmissions are NAS devices sending? |
+| `airdash_request_duration_ms` | `client` | Histogram of end-to-end latency (buckets from 0.5 ms to 1000 ms). |
+| `airdash_client_store_secondary_secret_used` | `client` | Which NAS devices are still using the *old* secret during a rotation grace window? |
+| `airdash_cluster_fallback` | `op` | Is the cluster circuit breaker open (Chapter 16)? |
+| `airdash_acct_wal_queue_depth` / `airdash_acct_wal_spooled_bytes` | — | Is the accounting spool filling up (Chapter 13)? |
+| `airdash_tls_reload_failed` | — | Did a certificate reload fail and leave the old certificate in place? |
+
+## Worked Example: "Wi-Fi Keeps Asking for My Password"
+
+A Thistle University student reports repeated password prompts on the eduroam SSID. Rather than reading logs line by line, work down the metrics in a fixed order. Each step rules something out:
+
+1. **Are requests arriving?** Compare `airdash_packets_received` with `airdash_packets_sent` for the student residence's wireless controller. If received is flat, the problem is upstream of Airdash (a firewall, a controller fault, or a changed NAS address).
+2. **Are they being discarded?** Query `airdash_packets_dropped` by `reason`. A steady rise of `unknown_client` means the controller's source address no longer matches a `clients:` entry. A rise of `auth_failed` means its shared secret disagrees with Airdash's. If the secret was rotated recently, `airdash_client_store_secondary_secret_used` will show whether the controller is still using the old one.
+3. **Is local authentication refusing?** `airdash_auth_rejected` by `reason` separates a mistyped password (`bad_credentials`) from a disabled or unknown account.
+4. **Is a backend slow or failing?** Look at `airdash_auth_backend_error` and `airdash_backend_errors`, then the p99 of `airdash_request_duration_ms`. Latency creeping towards the 500 ms and 1000 ms buckets points to LDAP or PostgreSQL rather than to Airdash.
+5. **Still stuck? Follow one login.** Take the `trace_id` from the failed access-log line, open it in your trace viewer, and read the waterfall: which EAP round stopped, which upstream leg timed out, and which filter removed which attribute.
+
+Notice that the answer was reached without enabling debug logging, and without ever putting a username in a metric label.
+
+## Telemetry Settings Worth Knowing
+
+| Key | Default behaviour | When to change it |
+|---|---|---|
+| `sampling_ratio` | Fraction of requests traced; metrics and logs always cover everything. | Lower it on busy servers; keep `1.0` in staging. |
+| `queue_capacity` | Bounded queue between packet workers and exporters (default `4096`). | Raise it if you see dropped telemetry during collector hiccups; memory use is capped by this number. |
+| `pii_mode` | `raw`, `hash` or `redact` for usernames, MAC addresses and IPs in logs and spans. | Use `hash` in production so support staff can correlate one user's attempts without seeing identities. |
+| `prometheus_listen` | Dedicated scrape port. | Bind to a management address; the scrape endpoint has no authentication of its own. |
 
 <details>
 <summary>Source modules referenced in this chapter</summary>
