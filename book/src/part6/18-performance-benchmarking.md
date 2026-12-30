@@ -90,10 +90,50 @@ On a 4-vCPU `x86_64` Linux host (server + 128 client workers + mock upstreams al
 
 Watch **p99 / p99.9 latency**, **Max Residency**, and **GC Productivity** (healthy production runs stay at 88–95% productivity). If p99 climbs while throughput plateaus, try raising `-A` (e.g., `-A32m` or `-A64m`) or increasing `max_pool_size` on your upstreams so threads are not queuing for free packet IDs.
 
-Once you have verified that Airdash comfortably meets your throughput and latency targets, the final operational step is moving live traffic off your legacy servers. Chapter 19 shows how to migrate from FreeRADIUS or `radsecproxy` without a midnight cutover.
+## 5. Reading the Reference Table Properly
 
-## Key Source References
+The four workloads exercise different parts of the server, so their numbers should never be compared as if they measured the same thing:
+
+| Workload | What dominates the cost | How to read the result |
+|---|---|---|
+| `acct-ingest` | Decode, shared-secret check, `SessionTable` update, reply. | The ceiling for pure packet handling with no network hop to another server. |
+| `local-auth` | The above plus a File-backend lookup and `Message-Authenticator` verification. | Roughly the same throughput as accounting, so local verification adds little. Expect LDAP or PostgreSQL to cost far more. |
+| `udp-proxy` | A second UDP round trip to a mock upstream, plus re-keying. | Latency now includes the upstream, so p50 is an order of magnitude higher. Throughput is bounded by the number of upstream packet IDs in flight. |
+| `mux-fanout` (`f=2`) | Two upstream legs per client request. | Client-visible throughput is **half** of upstream packets per second (5,212 against 10,424), and latency tracks the slower leg. |
+
+These runs share four vCPUs between the server, 128 load-generating workers and the mock upstreams. A real deployment gives the server the whole machine and talks to real upstreams, so use the table for *relative* conclusions (what is cheap, what is expensive) and run `./scripts/benchmark.sh` on your own hardware for absolute capacity.
+
+## 6. A Capacity Plan for Thistle University
+
+Thistle's busiest moment is the first Monday of term, when thousands of students join Wi-Fi within minutes. The network team plans for that peak, not for the daily average:
+
+1. **Measure a baseline** on the production hardware class with `./scripts/benchmark.sh --native --markdown`, and keep the output in the change record.
+2. **Find the peak.** From `airdash_packets_received` in Prometheus, take last term's highest one-minute rate, then multiply by the number of EAP rounds per login your methods need (Chapter 11), since each round is a separate request.
+3. **Leave headroom.** Plan for peak load to use no more than about half of the benchmarked `local-auth` or `udp-proxy` figure, whichever matches your deployment. Retransmissions during an outage multiply load, so headroom is what stops a small fault becoming a large one.
+4. **Add nodes, not just cores.** Two nodes behind the load balancer (Chapter 16) give resilience as well as capacity. The cluster example in `book/examples/06-production-ha.yaml` already assumes this.
+
+## 7. When Throughput Plateaus: A Tuning Checklist
+
+Change **one** thing at a time and repeat the same benchmark after each, otherwise you will not know which change helped.
+
+| Symptom | Likely cause | Try |
+|---|---|---|
+| Throughput flat while only one core is busy | A single UDP receive loop | `security.udp_listener_workers: 0` to run one `SO_REUSEPORT` socket per core. |
+| p99 climbs but p50 is fine | Frequent minor garbage collections | Raise the nursery, for example `+RTS -A32m` then `-A64m`. |
+| `airdash_packets_dropped{reason="overloaded"}` rising | The in-flight limit (`max_inflight_requests`) is reached, so new packets are shed | Raise it on high-core machines, but first check whether a slow backend is holding requests open. |
+| Proxy latency climbs under load while upstream CPU is idle | Requests queuing for free packet IDs | Increase `max_pool_size` on the upstream (default `8`). |
+| Kernel drops datagrams before Airdash sees them | Small socket receive buffers | Raise `net.core.rmem_max` and `net.core.rmem_default` as shown earlier, then check `netstat -su` for receive errors. |
+| p99 high only on the Mux workload | One slow upstream leg dominates fan-out latency | Fix or drain that upstream; consider a different `strategy` from Chapter 6. |
+
+If none of these moves the numbers, stop tuning and look at what the server is waiting for. Chapter 17's latency histogram and traces will show whether the time is going to a backend rather than to Airdash itself.
+
+<details>
+<summary>Source modules referenced in this chapter</summary>
 
 - `docs/benchmarks.md` — Full benchmark methodology, optimisation deltas, and script reference
 - `scripts/benchmark.sh` — Cross-platform Docker & native benchmark runner
 - `packages/airdash-server/bench/Main.hs` — `airdash-bench` 4-workload harness
+
+</details>
+
+Once you have verified that Airdash comfortably meets your throughput and latency targets, the final operational step is moving live traffic off your legacy servers. Chapter 19 shows how to migrate from FreeRADIUS or `radsecproxy` without a midnight cutover.

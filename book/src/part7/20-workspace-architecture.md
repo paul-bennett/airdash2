@@ -110,11 +110,53 @@ checkUser = do
   print eRes
 ```
 
-Now that you know how the six packages fit together, the final chapter puts `radius-prime`, `Network.Radius'.TH`, and `airdash-server` to work writing custom programmable policies in `RadiusM` and testing them without a single socket.
+## 5. Following One Packet Through the Packages
 
-## Key Source References
+The easiest way to learn where code lives is to follow a single `Access-Request` from the wire to the reply. Each row below names the module that does the work, and the package it belongs to:
+
+| Step | What happens | Module (package) |
+|---:|---|---|
+| 1 | A datagram arrives on a `SO_REUSEPORT` socket, or a frame arrives on a TCP or RadSec stream. | `Airdash.Transport.UDP`, `Airdash.Transport.TCP`, `Airdash.Transport.RadSec` (`airdash-server`) |
+| 2 | The bytes are decoded into a `Packet` whose attributes stay as raw bytes until needed. | `Network.Radius'.Wire` (`radius-prime`) |
+| 3 | The sender is matched to a configured client by exact IP, CIDR or certificate, and its shared secret is chosen. | `Airdash.ClientStore` (`airdash-server`) |
+| 4 | Duplicates are suppressed and `State` pins are looked up. | `Airdash.Mux.Dedup`, `Airdash.Mux.ChallengePin` (`airdash-server`) |
+| 5 | `attr_filters` strip or clamp attributes, and routes select an action. | `Airdash.AttrFilter`, `Airdash.Pipeline` (`airdash-server`) |
+| 6 | The action runs: forward or fan out to upstreams, or authenticate locally against a backend or the EAP engine. | `Airdash.Mux`, `Airdash.Transport`, `Airdash.Auth.Backend`, `Airdash.EAP.Server` (`airdash-server`) |
+| 7 | The reply is re-signed with the client's secret and encoded back to bytes. | `Network.Radius'.Wire` and `Network.Radius'.Crypto` (`radius-prime`) |
+| 8 | Counters, spans and logs are queued for export. | `Airdash.Telemetry` (`airdash-server`) |
+
+Dictionaries (`proto-dict`) and TLS and dialling helpers (`airdash-common`) sit underneath all of this, which is why `airdash-client` and `airdash-ctl` can reuse them without depending on the server.
+
+## 6. Where Would My Change Go?
+
+Because dependencies only flow downwards, a good rule of thumb is to place new code in the *lowest* package that can host it without importing anything it should not.
+
+| You want to… | Put it in | Why |
+|---|---|---|
+| Support a new vendor attribute or value name | A dictionary under `packages/proto-dict/dictionaries/` (or `proto_dict_datadir` at runtime) | Pure data, no code change. Needs no rebuild at runtime. |
+| Add a new password or crypto primitive | `radius-prime` | It must stay free of I/O and testable with properties and fuzzing. |
+| Change how connections are dialled or TLS is configured | `airdash-common` | The client, control CLI and server all share it. |
+| Add a new YAML key | `Airdash.Types` and `Airdash.Config` in `airdash-server` | Parsing, defaults and `--check-config` validation live together. |
+| Add a new authentication source | An `AuthBackendDriver` in `airdash-server` (Chapter 21) | Backends are registered by `BackendId` and referenced from routes. |
+| Add a new operator command | `airdash-ctl`, plus an Admin API route in `Airdash.Admin` | The CLI is a thin client of the Admin API. |
+
+Every package also carries its own test suite, and the dictionary and wire codecs have fuzz suites, so a change at the bottom of the graph is checked by the layers above it as well as by its own tests.
+
+## 7. A Short Tour for New Contributors
+
+1. Read `cabal.project` to see the six packages and the shared compiler flags (the project builds with warnings as errors in CI).
+2. Run `cabal build all` and `cabal test all`, as described in Appendix D.
+3. Start from `Airdash.Server`, the module that wires listeners to the rest, and follow a request through the table above.
+4. Read `examples/CustomMux.hs` next. It is the smallest complete program that uses the server as a library.
+
+<details>
+<summary>Source modules referenced in this chapter</summary>
 
 - `cabal.project` — Six-package workspace layout and compiler flags
 - `packages/proto-dict/proto-dict.cabal` & `packages/radius-prime/src/Network/Radius'/TH.hs` — Dictionary compiler and Template Haskell codegen
 - `packages/airdash-client/src/Airdash/Client.hs` — Embeddable RADIUS client API
 - `examples/CustomMux.hs` — End-to-end Haskell library usage example
+
+</details>
+
+Now that you know how the six packages fit together, the final chapter puts `radius-prime`, `Network.Radius'.TH`, and `airdash-server` to work writing custom programmable policies in `RadiusM` and testing them without a single socket.

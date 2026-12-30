@@ -100,11 +100,14 @@ Read Offset     12840
 
 Prometheus also exposes WAL queue depth, replay throughput, and append/failure counters on `/metrics` so you can alert before `max_disk_bytes` is approached (Chapter 17).
 
-Accounting records do more than feed billing databases: they also tell Airdash who is online right now and which NAS owns each session. Chapter 14 puts that live session table to work with RFC 5176 CoA/Disconnect, RFC 8559 CoA proxying, and Reverse CoA over RadSec.
-
-## Key Source References
+<details>
+<summary>Source modules referenced in this chapter</summary>
 
 - `packages/airdash-server/src/Airdash/Accounting/Detail.hs` — `DetailWalConfig`, `ADW1` CRC-32 framing, atomic checkpointing, and `startDetailWalReplayer`
 - `packages/airdash-client/src/Airdash/Retransmit.hs` — `applyAcctDelayTime` RFC 2866 §4.1 delay computation
 - `packages/airdash-server/src/Airdash/Config.hs` — `detail_wal:` and `type: acct_spool` YAML parsers
 - `packages/airdash-ctl/src/Airdash/Ctl.hs` — `acct-wal status` (`GET /v1/acct-wal`) and `acct-wal flush` (`POST /v1/acct-wal/flush`)
+
+</details>
+
+Accounting records do more than feed billing databases: they also tell Airdash who is online right now and which NAS owns each session. Chapter 14 puts that live session table to work with RFC 5176 CoA/Disconnect, RFC 8559 CoA proxying, and Reverse CoA over RadSec.
