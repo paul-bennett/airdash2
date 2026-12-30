@@ -15,7 +15,6 @@ module BookSnippets
 
 import Airdash.Auth.Backend
 import Airdash.Client
-import Airdash.Common.Types (TransportKind (..))
 import Airdash.Policy
 import Airdash.Retransmit (defaultClientRetransmitPolicy)
 import Airdash.Types

@@ -5,10 +5,12 @@ on:
     branches: [main]
     paths:
       - "book/**"
+      - "scripts/check-book.py"
       - ".github/workflows/book.yml"
   pull_request:
     paths:
       - "book/**"
+      - "scripts/check-book.py"
       - ".github/workflows/book.yml"
   workflow_dispatch:
 
@@ -26,6 +28,9 @@ jobs:
         uses: peaceiris/actions-mdbook@v2
         with:
           mdbook-version: "0.4.43"
+
+      - name: Install PyYAML
+        run: python3 -m pip install --user pyyaml
 
       - name: Validate book structure, SVGs, accessibility & YAML
         run: python3 scripts/check-book.py

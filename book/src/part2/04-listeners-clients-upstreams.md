@@ -12,7 +12,7 @@ This chapter walks through each block in detail, showing how the wire-level mech
 
 ## 1. Listeners: Roles, Transports & Dual-Stack IPv6
 
-A listener binds a `(host, port, transport, role)` tuple. Every inbound packet is immediately checked against the listener's **role** so that authentication, accounting, and dynamic authorization traffic cannot accidentally cross-pollinate on the wrong port.
+A listener binds a `(host, port, transport, role)` tuple. Every inbound packet is immediately checked against the listener's **role** so that authentication, accounting, and dynamic authorisation traffic cannot accidentally cross-pollinate on the wrong port.
 
 ```yaml
 listeners:
