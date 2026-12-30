@@ -13,7 +13,6 @@ create-missing = false
 default-theme = "navy"
 preferred-dark-theme = "navy"
 git-repository-url = "https://github.com/paul-bennett/airdash"
-git-repository-icon = "fa-github"
 edit-url-template = "https://github.com/paul-bennett/airdash/edit/main/book/{path}"
 site-url = "/airdash/"
 no-section-label = false
