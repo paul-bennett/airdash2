@@ -84,11 +84,14 @@ When running the multi-stage `Dockerfile` image in Kubernetes:
 
 > **Gotcha:** On a Kubernetes `LoadBalancer` Service (or MetalLB), always set `externalTrafficPolicy: Local` for UDP RADIUS listeners. Without it, kube-proxy SNATs inbound packets to the cluster node IP, breaking `clients[].address` CIDR matching and causing Airdash to drop NAS traffic as `unknown_client`.
 
-Running multiple nodes is only half the operational story: you also need to know what those nodes are doing at 3 a.m. In the next chapter, we wire up OpenTelemetry traces, structured logs, and Prometheus metrics so every packet leaves a clear trail.
-
-## Key Source References
+<details>
+<summary>Source modules referenced in this chapter</summary>
 
 - `packages/airdash-server/src/Airdash/Cluster/Redis.hs` — Pure-Haskell RESP2 + TLS client
 - `packages/airdash-server/src/Airdash/Cluster/State.hs` — `ClusterConfig`, `ClusterStateStore`, fail-open circuit breaker
 - `packaging/airdash-server.service` — Hardened systemd unit file
 - `examples/enterprise-ldap-postgres-cluster.yaml` — Multi-node Valkey clustering example
+
+</details>
+
+Running multiple nodes is only half the operational story: you also need to know what those nodes are doing at 3 a.m. In the next chapter, we wire up OpenTelemetry traces, structured logs, and Prometheus metrics so every packet leaves a clear trail.

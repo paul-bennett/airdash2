@@ -115,11 +115,14 @@ partner-radsec  idp.partner.example.com:2083   radsec     healthy  false    1
 
 A clean production split is to keep structural configuration (listeners, routes, `attr_filters`, upstreams, and core infrastructure NAS clients) in Git-tracked `airdash.yaml`, validated in CI with `airdash-server --check-config` and applied via `airdash-ctl reload`. Let your inventory or tenant provisioning system manage dynamic edge NAS clients through `/v1/clients`, and point your ACME/certbot or Vault Agent deploy hook at `airdash-ctl reload-tls`.
 
-One server is easy to manage with `airdash-ctl`. In the next chapter, we scale out to an active-active cluster of Airdash nodes behind a load balancer and keep EAP sessions, deduplication, and accounting state in sync across them.
-
-## Key Source References
+<details>
+<summary>Source modules referenced in this chapter</summary>
 
 - `packages/airdash-server/src/Airdash/Admin.hs` — HTTPS/mTLS Admin API router and handlers
 - `packages/airdash-server/src/Airdash/ClientStore.hs` — Live client registry, `cssExactByHost`, and `SecondarySecret` grace-window rotation
 - `packages/airdash-server/src/Airdash/Types.hs` — `AdminConfig`
 - `packages/airdash-ctl/src/Airdash/Ctl.hs` & `packages/airdash-ctl/src/Airdash/Ctl/Cli.hs` — `airdash-ctl` CLI commands and formatters
+
+</details>
+
+One server is easy to manage with `airdash-ctl`. In the next chapter, we scale out to an active-active cluster of Airdash nodes behind a load balancer and keep EAP sessions, deduplication, and accounting state in sync across them.

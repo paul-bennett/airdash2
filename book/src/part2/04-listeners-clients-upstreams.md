@@ -266,9 +266,8 @@ Even with a 5-second active probe interval, a sudden upstream crash can hit thou
 
 Operators can also gracefully take an upstream out of service without editing YAML using the Admin API / `airdash-ctl` (`drainTarget` / `undrainTarget`, covered in Chapter 15). When you reload configuration (`SIGHUP` or Admin API), `syncHealthTracker` reconciles probe workers cleanly and **preserves administrative drain state** for surviving upstreams.
 
-With listeners, clients, and healthy upstream pools in place, the next step is deciding what happens to each packet once it arrives. Chapter 5 covers declarative route matching, attribute transforms, NAI normalisation, and trust-boundary filtering.
-
-## Key Source References
+<details>
+<summary>Source modules referenced in this chapter</summary>
 
 - `packages/airdash-server/src/Airdash/Config.hs` — `ListenerConfig`, `effectiveListenerMaxPacketLen`, and config validation
 - `packages/airdash-server/src/Airdash/Types.hs` — `ListenerRole`, `ClientDef`, `UpstreamDef`, `HealthCheckConfig`, `SecurityConfig`
@@ -277,3 +276,7 @@ With listeners, clients, and healthy upstream pools in place, the next step is d
 - `packages/airdash-common/src/Airdash/Common/Dial.hs` — RFC 8305 Happy Eyeballs TCP/UDP dialer
 - `packages/airdash-server/src/Airdash/StatusServer.hs` — Inbound RFC 5997 handler, `HealthTracker`, and passive circuit breaker
 - `examples/airdash.yaml` — Complete multi-transport listener, client, and upstream example
+
+</details>
+
+With listeners, clients, and healthy upstream pools in place, the next step is deciding what happens to each packet once it arrives. Chapter 5 covers declarative route matching, attribute transforms, NAI normalisation, and trust-boundary filtering.

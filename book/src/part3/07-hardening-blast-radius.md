@@ -135,11 +135,14 @@ Even outside FIPS mode, `forbid_plaintext_fallback: true` and `strict_radsec_por
 - **`forbid_plaintext_fallback: true`** — Fails config validation if any route mixes RadSec upstreams with plaintext UDP or TCP upstreams.
 - **`strict_radsec_ports: true`** — Fails config validation if a RadSec listener is bound to legacy plaintext ports `1812`, `1813`, or `3799` instead of dedicated RadSec ports such as `2083`.
 
-Hardening UDP buys you time, but moving traffic onto TLS solves the underlying transport problem for good. Chapter 8 walks through mutual-TLS RadSec, X.509 identity matching, certificate rotation, and zero-MD5 RADIUS/1.1.
-
-## Key Source References
+<details>
+<summary>Source modules referenced in this chapter</summary>
 
 - `packages/airdash-server/src/Airdash/Types.hs` — `SecurityConfig`, `defaultSecurityConfig`, `strictSecurityConfig`
 - `packages/airdash-server/src/Airdash/Config.hs` — Startup and `--check-config` validation for `strict_profile`, `fips_mode`, `disable_udp`, `min_udp_secret_bytes`, `forbid_plaintext_fallback`, and `strict_radsec_ports`
 - `packages/airdash-server/src/Airdash/Server.hs` — Rate limiting, in-flight caps, and Blast-RADIUS enforcement
 - `docs/operations-guide.md` — Production hardening checklist
+
+</details>
+
+Hardening UDP buys you time, but moving traffic onto TLS solves the underlying transport problem for good. Chapter 8 walks through mutual-TLS RadSec, X.509 identity matching, certificate rotation, and zero-MD5 RADIUS/1.1.

@@ -175,9 +175,8 @@ Three components appear from left to right with bidirectional arrows between the
 
 </details>
 
-Static RadSec peering works well when you know every partner ahead of time. Chapter 9 puts RadSec together with RFC 7585 DNS discovery to connect dynamically to eduroam and WBA OpenRoaming federations.
-
-## Key Source References
+<details>
+<summary>Source modules referenced in this chapter</summary>
 
 - `packages/airdash-common/src/Airdash/Common/Types.hs` — `TlsConfig`, `TlsMinVersion`, `OcspFailMode`, `defaultRadSecAlpn`
 - `packages/airdash-common/src/Airdash/Common/Tls.hs` — Pure-Haskell TLS 1.2/1.3 parameter builder and ALPN negotiation
@@ -185,3 +184,7 @@ Static RadSec peering works well when you know every partner ahead of time. Chap
 - `packages/airdash-server/src/Airdash/Transport/CertMatch.hs` — X.509 CN, DNS/URI/IP SAN, and SHA-256 fingerprint matching
 - `packages/airdash-server/src/Airdash/Transport/Revocation.hs` — CRL signature verification and cached RFC 6960 HTTP OCSP client
 - `packages/radius-prime/src/Network/Radius'/Crypto.hs` — RFC 9765 RADIUS/1.1 ↔ RADIUS/1.0 bridging
+
+</details>
+
+Static RadSec peering works well when you know every partner ahead of time. Chapter 9 puts RadSec together with RFC 7585 DNS discovery to connect dynamically to eduroam and WBA OpenRoaming federations.

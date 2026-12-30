@@ -155,11 +155,14 @@ routes:
 
 If `client_id` is omitted, Airdash resolves the target client automatically from the packet's `Acct-Session-Id` affinity entry. If no live Reverse-CoA RadSec tunnel exists for the target client, Airdash returns a clean `CoA-NAK` / `Disconnect-NAK` with `Error-Cause = 502` (`Request Not Routable`).
 
-That completes the protocol and AAA feature stack. In **Part VI**, we shift focus to day-two production operations: the Dynamic Control Plane, multi-node Valkey clustering, observability, carrier-scale benchmarking, and migrating safely from FreeRADIUS and `radsecproxy`.
-
-## Key Source References
+<details>
+<summary>Source modules referenced in this chapter</summary>
 
 - `packages/airdash-server/src/Airdash/Accounting/Session.hs` — `SessionRecord`, sharded `SessionTable`, `ingestAccountingPacket`, `AuthorizeOnlyStore`
 - `packages/airdash-server/src/Airdash/Transport/ReverseCoa.hs` — `ReverseCoaRegistry`, session affinity, round-robin tunnel dispatch, and `Error-Cause = 502` NAK builder
 - `packages/airdash-server/src/Airdash/Config.hs` — `sessions:`, `DynAuthProxyActionConfig`, `ActionReverseCoa`
 - `packages/airdash-ctl/src/Airdash/Ctl.hs` — `session list/get` and `coa disconnect/change/authorize-only` CLI commands
+
+</details>
+
+That completes the protocol and AAA feature stack. In **Part VI**, we shift focus to day-two production operations: the Dynamic Control Plane, multi-node Valkey clustering, observability, carrier-scale benchmarking, and migrating safely from FreeRADIUS and `radsecproxy`.

@@ -118,11 +118,14 @@ data AuthBackendDriver = AuthBackendDriver
 
 Register your driver in a `BackendRegistry` via `registerBackend`: Airdash automatically reference-counts in-flight requests (`withBackend`) and invokes `abdClose` cleanly on shutdown or hot reload once active queries drain.
 
-That concludes the main chapters of *The Airdash Book*. Keep **Appendices A–D** nearby as quick references for the YAML schema, RFC compliance matrix, packet-capture debugging commands, and the GHC/Cabal toolchain.
-
-## Key Source References
+<details>
+<summary>Source modules referenced in this chapter</summary>
 
 - `packages/airdash-server/src/Airdash/Policy.hs` — `RadiusM`, `RadiusInstr`, `PolicyExt`, `PureEnv`, `runPolicyPure`, `runPolicyPureWith`
 - `packages/airdash-server/src/Airdash/Mux.hs` — `runPolicyIO` and `runPolicyIOWith` production interpreters
 - `packages/airdash-server/src/Airdash/Auth/Backend.hs` — `AuthBackendDriver` and `BackendRegistry`
 - `examples/CustomMux.hs` — Complete runnable custom policy server
+
+</details>
+
+That concludes the main chapters of *The Airdash Book*. Keep **Appendices A–E** nearby as quick references for the YAML schema, RFC compliance matrix, packet-capture debugging commands, the GHC/Cabal toolchain, and the glossary.

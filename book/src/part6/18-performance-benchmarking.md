@@ -90,10 +90,13 @@ On a 4-vCPU `x86_64` Linux host (server + 128 client workers + mock upstreams al
 
 Watch **p99 / p99.9 latency**, **Max Residency**, and **GC Productivity** (healthy production runs stay at 88–95% productivity). If p99 climbs while throughput plateaus, try raising `-A` (e.g., `-A32m` or `-A64m`) or increasing `max_pool_size` on your upstreams so threads are not queuing for free packet IDs.
 
-Once you have verified that Airdash comfortably meets your throughput and latency targets, the final operational step is moving live traffic off your legacy servers. Chapter 19 shows how to migrate from FreeRADIUS or `radsecproxy` without a midnight cutover.
-
-## Key Source References
+<details>
+<summary>Source modules referenced in this chapter</summary>
 
 - `docs/benchmarks.md` — Full benchmark methodology, optimisation deltas, and script reference
 - `scripts/benchmark.sh` — Cross-platform Docker & native benchmark runner
 - `packages/airdash-server/bench/Main.hs` — `airdash-bench` 4-workload harness
+
+</details>
+
+Once you have verified that Airdash comfortably meets your throughput and latency targets, the final operational step is moving live traffic off your legacy servers. Chapter 19 shows how to migrate from FreeRADIUS or `radsecproxy` without a midnight cutover.

@@ -88,11 +88,14 @@ VPN concentrators (PPTP/L2TP/IPsec) and 802.1X wireless controllers need per-ses
 
 On successful MS-CHAPv2 (and EAP in Chapter 11), Airdash derives the master and asymmetric send/receive session keys per **RFC 3079 §3.3**, encrypts them with the **RFC 2548 §2.4.2 / §2.4.3** salt-encrypted tunnel key format using the client's shared secret and `Request Authenticator` (or delivers them directly over TLS 1.3 in RADIUS/1.1), and attaches them automatically to the `Access-Accept` reply.
 
-Direct PAP, CHAP, and MS-CHAPv2 cover VPNs, switches, and broadband gateways. For enterprise Wi-Fi and wired 802.1X, devices speak EAP — which is where Chapter 11 picks up.
-
-## Key Source References
+<details>
+<summary>Source modules referenced in this chapter</summary>
 
 - `packages/radius-prime/src/Network/Radius'/Auth.hs` — `constTimePasswordEq`, `verifyPap`, `verifyPapRadius11`, `verifyChap`, `verifyPasswordHash` (Argon2id, scrypt, PBKDF2, bcrypt, SHA-256)
 - `packages/radius-prime/src/Network/Radius'/MSCHAP.hs` — Pure-Haskell MD4/DES/SHA-1, RFC 2433 MS-CHAPv1, RFC 2759 MS-CHAPv2, and RFC 3079 MPPE key derivation
 - `packages/airdash-server/src/Airdash/Policy.hs` — `authenticate` policy combinator
 - `examples/local-eap.yaml` — Combined local EAP and non-EAP PAP/CHAP/MS-CHAPv2 configuration
+
+</details>
+
+Direct PAP, CHAP, and MS-CHAPv2 cover VPNs, switches, and broadband gateways. For enterprise Wi-Fi and wired 802.1X, devices speak EAP — which is where Chapter 11 picks up.

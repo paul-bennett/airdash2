@@ -128,10 +128,13 @@ bash tests/interop/run-interop.sh
 
 The script spins up live FreeRADIUS, `radclient`, `radsecproxy`, and `airdash-server` instances to verify UDP, TCP, and mutual-TLS RadSec exchanges end to end.
 
-That wraps up production operations and migration. If declarative YAML covers everything your network needs, you can stop here and keep Appendices A–C handy as field references. If you want to reuse Airdash's libraries in your own Haskell services or write custom programmable AAA policies, **Part VII** takes you inside the codebase.
-
-## Key Source References
+<details>
+<summary>Source modules referenced in this chapter</summary>
 
 - `docs/migration-guide.md` — Extended migration checklists and feature-parity notes
 - `tests/interop/run-interop.sh` — Automated FreeRADIUS & `radsecproxy` wire interoperability suite
 - `examples/airdash.yaml` — Multi-transport shadow multiplexing reference configuration
+
+</details>
+
+That wraps up production operations and migration. If declarative YAML covers everything your network needs, you can stop here and keep Appendices A–C handy as field references. If you want to reuse Airdash's libraries in your own Haskell services or write custom programmable AAA policies, **Part VII** takes you inside the codebase.

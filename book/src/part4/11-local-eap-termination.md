@@ -121,11 +121,14 @@ When client certificates are impractical (BYOD devices, guest onboarding, or pas
 
 When a supplicant connects, Airdash offers `default_method` (for example, `eap-tls`) after receiving `EAP-Response/Identity`. If the supplicant does not support `default_method`, it replies with an **`EAP-Response/NAK` (Type 3)** listing its preferred EAP type(s). Airdash selects the first mutually supported method in `allowed_methods` and starts that handshake cleanly, or responds with `EAP-Failure` + `Access-Reject` if no allowed method matches.
 
-Both local non-EAP auth and tunneled EAP methods need somewhere to look up users and reply attributes. Chapter 12 covers Airdash's File, REST, LDAPS, and PostgreSQL backends.
-
-## Key Source References
+<details>
+<summary>Source modules referenced in this chapter</summary>
 
 - `packages/airdash-server/src/Airdash/EAP/Types.hs` — RFC 3748 EAP codec, `EapConfig`, TLS-EAP framing, RFC 5216/9190 MSK key export
 - `packages/airdash-server/src/Airdash/EAP/Server.hs` — Bounded EAP session store, in-memory TLS pipes, EAP-TLS, EAP-TTLSv0, PEAPv0/EAP-MSCHAPv2, EAP-NAK negotiation
 - `packages/airdash-server/src/Airdash/EAP/PWD.hs` — Pure-Haskell RFC 5931 EAP-PWD (Group 19 NIST P-256)
 - `examples/local-eap.yaml` — Ready-to-validate local 802.1X EAP configuration
+
+</details>
+
+Both local non-EAP auth and tunneled EAP methods need somewhere to look up users and reply attributes. Chapter 12 covers Airdash's File, REST, LDAPS, and PostgreSQL backends.

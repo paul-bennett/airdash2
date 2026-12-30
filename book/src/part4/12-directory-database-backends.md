@@ -134,12 +134,15 @@ backends:
 - **`lookup_query`** (takes `$1` = `User-Name`): Column 1 is the stored password or KDF hash; optionally, column 2 (`attr_name`) and column 3 (`attr_value`) can return reply attributes in a single round trip.
 - **`attrs_query`** *(optional, takes `$1` = `User-Name`)*: Returns zero or more `(attr_name, attr_value)` rows mapped directly into RADIUS reply attributes.
 
-With authentication and identity backends covered, **Part V** turns to what happens *after* a user logs in: durable disk-backed accounting, live session tracking, and dynamic CoA/Disconnect control.
-
-## Key Source References
+<details>
+<summary>Source modules referenced in this chapter</summary>
 
 - `packages/airdash-server/src/Airdash/Auth/Backend.hs` — `AuthBackendDriver`, `BackendRegistry`, and File/REST drivers
 - `packages/airdash-server/src/Airdash/Auth/LDAP.hs` — `LdapBackendConfig`, RFC 4511 BER codec, RFC 4514/4515 escaping, LDAPS/StartTLS
 - `packages/airdash-server/src/Airdash/Auth/Postgres.hs` — `PostgresBackendConfig`, `SSLRequest`, `SCRAM-SHA-256`, Extended Query codec
 - `packages/airdash-server/src/Airdash/Config.hs` — `BackendConfig` YAML parser
 - `examples/enterprise-ldap-postgres-cluster.yaml` — Production LDAPS + PostgreSQL `SCRAM-SHA-256` configuration
+
+</details>
+
+With authentication and identity backends covered, **Part V** turns to what happens *after* a user logs in: durable disk-backed accounting, live session tracking, and dynamic CoA/Disconnect control.

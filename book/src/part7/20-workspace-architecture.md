@@ -110,11 +110,14 @@ checkUser = do
   print eRes
 ```
 
-Now that you know how the six packages fit together, the final chapter puts `radius-prime`, `Network.Radius'.TH`, and `airdash-server` to work writing custom programmable policies in `RadiusM` and testing them without a single socket.
-
-## Key Source References
+<details>
+<summary>Source modules referenced in this chapter</summary>
 
 - `cabal.project` — Six-package workspace layout and compiler flags
 - `packages/proto-dict/proto-dict.cabal` & `packages/radius-prime/src/Network/Radius'/TH.hs` — Dictionary compiler and Template Haskell codegen
 - `packages/airdash-client/src/Airdash/Client.hs` — Embeddable RADIUS client API
 - `examples/CustomMux.hs` — End-to-end Haskell library usage example
+
+</details>
+
+Now that you know how the six packages fit together, the final chapter puts `radius-prime`, `Network.Radius'.TH`, and `airdash-server` to work writing custom programmable policies in `RadiusM` and testing them without a single socket.

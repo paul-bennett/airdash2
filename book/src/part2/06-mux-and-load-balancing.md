@@ -188,12 +188,15 @@ state_pinning:
   max_entries_per_shard: 4096
 ```
 
-You now have the full proxying and multiplexing toolkit. In **Part III**, we harden that proxy for hostile networks: defending against Blast-RADIUS, deploying mutual-TLS RadSec and zero-MD5 RADIUS/1.1, and peering dynamically with global roaming federations.
-
-## Key Source References
+<details>
+<summary>Source modules referenced in this chapter</summary>
 
 - `packages/airdash-server/src/Airdash/Mux.hs` — `stepResponsePolicy`, `mergeReplyAttrs`, `executeMux`
 - `packages/airdash-server/src/Airdash/Mux/ChallengePin.hs` — `ChallengePinCache`, sharded `(ClientId, State)` pinning, and cluster hooks
 - `packages/airdash-server/src/Airdash/Policy.hs` — `defaultHashAttrs`, `consistentHashOrder`, `consistentHashTargets`, weighted selection
 - `packages/airdash-server/src/Airdash/Config.hs` — `ResponsePolicyConfig`, `AttrMergeConfig`, `PostDecisionConfig`, `ForwardActionConfig`, `LoadBalanceActionConfig`, `StatePinConfig`
 - `examples/airdash.yaml` — Multi-transport fan-out, shadow accounting, and CoA multiplexing configuration
+
+</details>
+
+You now have the full proxying and multiplexing toolkit. In **Part III**, we harden that proxy for hostile networks: defending against Blast-RADIUS, deploying mutual-TLS RadSec and zero-MD5 RADIUS/1.1, and peering dynamically with global roaming federations.

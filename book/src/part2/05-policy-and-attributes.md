@@ -182,12 +182,15 @@ You can attach a named profile with `attr_filter: <profile-name>` at three layer
 
 This onion-layered model lets you enforce global NAS hygiene on `clients:`, service-specific policies on `routes:`, and strict federation boundaries on individual `upstreams:`. Every stripped attribute is recorded in structured audit logs and telemetry counters so you can see immediately when a peer tries to inject forbidden AVPs.
 
-Now that you can match, rewrite, and sanitise packets cleanly, Chapter 6 introduces Airdash's signature feature: fanning requests out concurrently across multiple upstreams and load-balancing stateful EAP traffic with `Airdash.Mux`.
-
-## Key Source References
+<details>
+<summary>Source modules referenced in this chapter</summary>
 
 - `packages/airdash-server/src/Airdash/Config.hs` — `RouteMatchConfig`, `AttrMutation`, `RouteConfig`
 - `packages/airdash-server/src/Airdash/Pipeline.hs` — Route evaluation order and `applyAttrFilterPolicy`
 - `packages/airdash-server/src/Airdash/Policy.hs` — Declarative `Predicate` and `Policy` combinators
 - `packages/airdash-server/src/Airdash/AttrFilter.hs` — `AttrMatcher`, `AttrFilterRuleSet`, `AttrFilterProfile`, `applyAttrFilter`
 - `packages/radius-prime/src/Network/Radius'/NAI.hs` — RFC 7542 `parseNai`, `naiRoutingRealm`, `stripDecoration`
+
+</details>
+
+Now that you can match, rewrite, and sanitise packets cleanly, Chapter 6 introduces Airdash's signature feature: fanning requests out concurrently across multiple upstreams and load-balancing stateful EAP traffic with `Airdash.Mux`.

@@ -75,11 +75,14 @@ If you are building your first Prometheus/Alertmanager ruleset for Airdash, star
 | Accounting WAL | `detail_wal` usage > 75% of `max_disk_bytes` | Billing upstream has been down long enough that the spool is filling up. |
 | Cluster fallback | Redis/Valkey circuit open for > 2 m | Valkey unreachable; nodes are running safely on local STM, but cross-node state is paused. |
 
-Good observability also tells you *where* every millisecond goes under load. In the next chapter, we look under the hood at how Airdash sustains 50k+ packets per second and how to benchmark your own hardware.
-
-## Key Source References
+<details>
+<summary>Source modules referenced in this chapter</summary>
 
 - `packages/airdash-server/src/Airdash/Telemetry.hs` — Non-blocking batch exporter, spans, and access logs
 - `packages/airdash-server/src/Airdash/Telemetry/Types.hs` — `TelemetryConfig`, `PiiMode`, deterministic trace sampler
 - `packages/airdash-server/src/Airdash/Telemetry/Prometheus.hs` — Prometheus exposition and RFC 4668–4673 counters
 - `packages/airdash-server/src/Airdash/Telemetry/OTLPGrpc.hs` — Pure-Haskell OTLP/gRPC exporter
+
+</details>
+
+Good observability also tells you *where* every millisecond goes under load. In the next chapter, we look under the hood at how Airdash sustains 50k+ packets per second and how to benchmark your own hardware.

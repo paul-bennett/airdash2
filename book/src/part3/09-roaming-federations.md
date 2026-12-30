@@ -143,12 +143,15 @@ airdash-server --check-config examples/openroaming-proxy.yaml
 
 Airdash also ships an automated cross-implementation interoperability suite (`tests/interop/run-interop.sh`, run in GitHub Actions on every PR) that tests Airdash directly against **FreeRADIUS** (`freeradius` / `radclient`) and **`radsecproxy`** over UDP, TCP, and mutual-TLS RadSec, verifying shared secrets, `Message-Authenticator` placement, `Proxy-State` echo, and X.509 certificate authentication end to end.
 
-So far, Airdash has acted as a hardened proxy and federation edge. In **Part IV**, we turn Airdash into a standalone identity server: authenticating PAP, CHAP, MS-CHAPv2, and 802.1X EAP locally against files, REST APIs, LDAPS, and PostgreSQL.
-
-## Key Source References
+<details>
+<summary>Source modules referenced in this chapter</summary>
 
 - `packages/airdash-server/src/Airdash/Transport/Discovery.hs` — `DiscoveryConfig`, pure RFC 1035/2782/3403 DNS codecs, TTL/negative cache, and `DynamicPeerManager`
 - `packages/airdash-server/src/Airdash/Roaming.hs` — `RoamingProfileConfig`, `validateOperatorName`, `isAnonymousOuterNai`, `generateCuiPseudonym`, `eduroamPolicy`, `openRoamingPolicy`
 - `examples/eduroam-proxy.yaml` — Complete eduroam RadSec edge proxy example
 - `examples/openroaming-proxy.yaml` — Complete WBA OpenRoaming / Passpoint proxy example
 - `tests/interop/run-interop.sh` — Cross-implementation FreeRADIUS and `radsecproxy` interop test suite
+
+</details>
+
+So far, Airdash has acted as a hardened proxy and federation edge. In **Part IV**, we turn Airdash into a standalone identity server: authenticating PAP, CHAP, MS-CHAPv2, and 802.1X EAP locally against files, REST APIs, LDAPS, and PostgreSQL.
